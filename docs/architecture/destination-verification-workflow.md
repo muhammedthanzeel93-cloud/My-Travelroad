@@ -1,6 +1,6 @@
 # Destination Verification Architecture & Workflow Specification
 
-**Document Version:** 1.1.0 (Task 12.1-R1 Consistency & Schema Alignment)
+**Document Version:** 1.2.0 (Task 12.1-R2 Final Consistency Correction)
 **Phase:** Stage A Production Core
 **Domain:** Destination Verification, Fact Auditing & Evidentiary Proof
 **Reference Schema:** `prisma/schema.prisma`, `prisma/migrations/20261114000003_phase3_verification_audit/migration.sql`
@@ -34,7 +34,7 @@ The My Travelroad destination verification engine guarantees factual trustworthi
 2. **Four-Eyes Principle (Anti-Self-Approval)**: Contributors and Curators who submit evidence for a destination are strictly prohibited from certifying facts substantiated by that evidence (`actor.accountId !== evidence.submittedBy`). For destination authors, anti-self-verification represents an **unresolved schema dependency** (see Section 1.2).
 3. **Preservation of Certified Facts**: Rejecting or disputing a new submission or update MUST NEVER overwrite or purge previously verified facts. Historical verifications remain permanently recorded in the append-only ledger `verification_records`.
 4. **Cryptographic Drift Detection (Future Implementation Contract)**: When administrative PATCH updates modify destination fields, the future Task 12.2 implementation must atomically compare the SHA-256 hash of the canonical JSON field value against `verified_value_snapshot_hash`. Any mismatch automatically flags that field as `needs_update` while leaving other verified facts intact.
-5. **Real-Time Expiration Evaluation**: Expired verifications (`valid_until < CURRENT_TIMESTAMP`) must not continue to be presented as verified if a background cron job has not executed. Applications evaluate validity dynamically on read.
+5. **Real-Time Expiration Evaluation**: Expired verifications (`valid_until IS NOT NULL AND valid_until < CURRENT_TIMESTAMP`) must not continue to be presented as verified if a background cron job has not executed. Applications evaluate validity dynamically on read.
 6. **Fail-Closed Evidence Privacy**: Evidentiary documents, gazette scans, GPS telemetry, and submitter accounts are confidential by default. Evidence is never exposed to public consumers or unauthenticated callers.
 7. **Restricted Coordinate Protection**: Evidence supporting restricted destinations (e.g., GPS track logs of sensitive ecological sites) must strictly adhere to the 3-Tier Coordinate Privacy model and never expose unmasked coordinates.
 
@@ -47,7 +47,8 @@ The My Travelroad destination verification engine guarantees factual trustworthi
 >
 > **Architectural Policy**:
 > 1. Native anti-self-approval IS immediately enforceable between evidence submitters (`verification_evidence.submitted_by`) and fact verifiers (`verification_records.verified_by`).
-> 2. Enforcing anti-self-approval between *destination creators* and *fact verifiers* requires an explicit future schema migration adding `created_by UUID NOT NULL REFERENCES accounts(id)` to the `destinations` table. Until that migration is approved and applied, author anti-self-verification remains an **unresolved schema dependency**.
+> 2. Enforcing anti-self-approval between *destination creators* and *fact verifiers* (as well as author-specific self-disputes) requires an explicit future schema migration adding `created_by UUID NOT NULL REFERENCES accounts(id)` to the `destinations` table. Until that migration is approved and applied, author-specific verification and dispute workflows remain an **unresolved schema dependency**.
+> 3. In Stage A, dispute capabilities on `POST /admin/verification/:destinationId/dispute-field` are strictly administrative, restricted to `curator` and `super_admin` in exact accordance with `api-authorization-matrix.md` Module G.
 
 ---
 
@@ -175,14 +176,14 @@ My Travelroad audits 8 discrete, authoritative factual fields. Factual claims ar
 
 | Canonical Field Identifier (`field`) | Underlying Target Data Model | Evidence Requirement | Mandatory / Recommended Validity TTL | Null `validUntil` Policy |
 | :--- | :--- | :--- | :--- | :--- |
-| `location_coordinates` | `destination_locations.coordinates`, altitude, accuracy | **Mandatory Evidence** (`on_site_gps_track`, `field_survey_sheet`, `official_website`) | Permanent (No mandatory expiry) | Permanent fact. NULL permitted. Valid indefinitely unless physically relocated. |
+| `location_coordinates` | `destination_locations.coordinates`, altitude, accuracy | **Mandatory Evidence** (`on_site_gps_track`, `field_survey_sheet`, `official_website`) | Permanent (No mandatory expiry) | Permanent fact. NULL represents perpetual validity unless physically relocated. |
 | `opening_hours` | `destination_opening_hours.weeklySchedule`, seasonal | **Discretionary** (Evidence preferred; on-site inspection permitted with notes) | **Recommended**: 12 Months | NULL permitted for perpetually open public sites (`always_open`). Otherwise 12m recommended. |
 | `entry_fees` | `destination_opening_hours.feeStructure`, policy | **Mandatory Evidence** (`department_circular`, `government_gazette`, `official_website`) | **MANDATORY**: 12 Months (Fiscal tariff review) | Prohibited for paid sites. Must supply expiration <= 12m. NULL permitted only for `entryFeePolicy = 'free'`. |
 | `safety_advisories` | `destination_opening_hours.advisoryNote`, restrictions | **Mandatory Evidence** (`department_circular`, `government_gazette`, `curator_affidavit`) | **MANDATORY**: 6 Months (Pre-monsoon hazard review) | Prohibited. Must supply seasonal expiration date <= 6m. Expired advisories force immediate re-audit. |
 | `accessibility` | Physical accessibility, wheelchair/pathway info | **Discretionary** (On-site survey preferred; notes mandatory if evidence omitted) | **Recommended**: 24 Months | Permitted if certified as permanent terrain attribute. |
 | `contact_info` | Official phone numbers, email, managing office | **Discretionary** (Direct telephone/in-person check permitted with notes) | **Recommended**: 12 Months | Permitted, but queue triage recommends annual verification check. |
-| `historical_facts` | Heritage background, monuments, ASI status | **Mandatory Evidence** (`government_gazette`, `official_website`, `curator_affidavit`) | Permanent (No mandatory expiry) | Permanent fact. NULL permitted. Valid indefinitely. |
-| `governing_authority` | Legal custodian (Forest Dept, DTPC, ASI, Panchayat) | **Mandatory Evidence** (`government_gazette`, `department_circular`) | Permanent (No mandatory expiry) | Permanent fact. NULL permitted. Valid until legal gazette changes. |
+| `historical_facts` | Heritage background, monuments, ASI status | **Mandatory Evidence** (`government_gazette`, `official_website`, `curator_affidavit`) | Permanent (No mandatory expiry) | Permanent fact. NULL represents perpetual validity. |
+| `governing_authority` | Legal custodian (Forest Dept, DTPC, ASI, Panchayat) | **Mandatory Evidence** (`government_gazette`, `department_circular`) | Permanent (No mandatory expiry) | Permanent fact. NULL represents perpetual validity until legal gazette changes. |
 
 ### 3.1 Field Status vs. Record Status Domains
 
@@ -207,6 +208,9 @@ $$\text{EffectiveStatus}(field) = \begin{cases}
 status & \text{otherwise}
 \end{cases}$$
 
+- **NULL `valid_until` Policy**: When `valid_until` IS NULL, no time-based expiration is evaluated. The field remains in its certified status indefinitely unless modified or explicitly disputed.
+- **Background Cron Role**: A background job may periodically sweep expired fields and append a historical `needs_update` record, but immediate consumer read correctness does NOT depend on cron execution.
+
 ### 3.3 Authoritative Aggregate Status Computation Algorithm
 
 ```
@@ -218,7 +222,9 @@ Algorithm: ComputeOverallVerificationStatus(fieldStatuses, validUntilMap, modera
 2. Let coreFields = ['location_coordinates', 'opening_hours', 'entry_fees', 'governing_authority']
 
 3. For each field in fieldStatuses:
-     If fieldStatuses[field] == 'verified' AND validUntilMap[field] < CURRENT_TIMESTAMP:
+     If fieldStatuses[field] == 'verified'
+        AND validUntilMap[field] IS NOT NULL
+        AND validUntilMap[field] < CURRENT_TIMESTAMP:
        effectiveFieldStatus[field] = 'needs_update'
      Else:
        effectiveFieldStatus[field] = fieldStatuses[field]
@@ -248,7 +254,7 @@ Algorithm: ComputeOverallVerificationStatus(fieldStatuses, validUntilMap, modera
 
 ### 4.1 Master State Transition Table
 
-The following table is the single authoritative specification governing all lifecycle state transitions across containers, fields, and records:
+The following table is the single authoritative specification governing all lifecycle state transitions across containers, fields, and records, strictly matching `docs/architecture/api-authorization-matrix.md` Module G:
 
 | # | Current State | Target State | Scope | Trigger / Endpoint | Authorized Actor | Preconditions & Guard Checks | Emitted Audit Action | Historical Record Behavior |
 | :-: | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -258,12 +264,12 @@ The following table is the single authoritative specification governing all life
 | **TR-04** | `in_review` | `verified` | Field & Record | `POST /verify-field` | `curator`, `super_admin` | Evidence attached if mandatory; Four-eyes check (`actor.id !== evidence.submittedBy`); Snapshot hash computed. | `verification.field_verify` | **Appends `VerificationRecord`** (`status: 'verified'`, `hash`, `valid_until`). |
 | **TR-05** | `in_review` | `partially_verified` | Container | `POST /verify-field` | `curator`, `super_admin` | At least 1 field certified `verified`; core fields < 4; 0 fields `disputed`. | `verification.field_verify` | Driven by field certifications. |
 | **TR-06** | `in_review` / `partially_verified` | `verified` | Container | `POST /verify-field` | `curator`, `super_admin` | All 4 core fields certified `verified`; 0 fields `needs_update` or `disputed`. | `verification.field_verify` | Driven by field certifications. |
-| **TR-07** | `in_review` / `verified` | `disputed` | Field & Record | `POST /dispute-field` | `curator`, `super_admin`, Destination Author | Dispute justification notes provided (min 10 chars); Author permitted to self-dispute. | `verification.field_dispute` | **Appends `VerificationRecord`** (`status: 'disputed'`). Prior verified records preserved. |
+| **TR-07** | `in_review` / `verified` | `disputed` | Field & Record | `POST /dispute-field` | `curator`, `super_admin` | Dispute justification notes provided (min 10 chars). Curators/Admins only per Module G. | `verification.field_dispute` | **Appends `VerificationRecord`** (`status: 'disputed'`). Prior verified records preserved. |
 | **TR-08** | Any | `flagged` | Container | `POST /dispute-field` OR Moderator Flag | `curator`, `moderator`, `super_admin` | Safety advisory disputed OR active moderator safety report received. | `verification.flagged` | Container marked `flagged`. Public safety warning activated. |
 | **TR-09** | `verified` | `needs_update` | Field & Record | Automated Content Drift on `PATCH /destinations/:id` | Task 12.2 Service Trigger | Destination update modifies certified field; SHA-256 canonical hash mismatch detected. | `destination.field_drift` | **Appends `VerificationRecord`** (`status: 'needs_update'`). Previous records preserved. |
 | **TR-10** | `verified` / `partially_verified` | `needs_update` | Container | Automated Content Drift on `PATCH` | Task 12.2 Service Trigger | At least one certified field downgraded to `needs_update` due to hash drift. | `destination.field_drift` | Driven by field drift. |
 | **TR-11** | `verified` | `needs_update` | Field (Query-Time / Cron) | Expiration Trigger | Automated Read / Cron | `valid_until IS NOT NULL` AND `valid_until < CURRENT_TIMESTAMP`. | `verification.field_expired` | Dynamic read evaluation; cron appends record on maintenance cycle. |
-| **TR-12** | `disputed` / `needs_update` | `in_review` | Field (JSONB) | Content Resubmission / Curator Re-Audit | `contributor`, `curator`, `super_admin` | Author submits revised content via PATCH or curator attaches fresh evidence. | `verification.reopened` | No record appended; status reset to `in_review` in JSONB map. |
+| **TR-12** | `disputed` / `needs_update` | `in_review` | Field (JSONB) | Fresh Evidence / Curator Re-Audit | `curator`, `super_admin` | Fresh evidence attached or queue item reassigned for re-audit. | `verification.reopened` | No record appended; status reset to `in_review` in JSONB map. |
 | **TR-13** | `flagged` | `in_review` | Container | Formal Dispute Resolution | `curator`, `moderator`, `super_admin` | Critical safety report resolved or disputed data corrected. | `verification.dispute_resolved` | Container re-evaluated via algorithm. |
 
 ### 4.2 State Machine Diagram (Unified Container & Field Flow)
@@ -285,7 +291,7 @@ stateDiagram-v2
     verified --> needs_update : Drift (TR-09) or Expiry (TR-11)
     verified --> disputed : Fact Contradicted (TR-07)
 
-    disputed --> in_review : Revision Submitted (TR-12)
+    disputed --> in_review : Re-Audit Assigned (TR-12)
     needs_update --> in_review : Fresh Evidence / Re-Audit (TR-12)
 
     state "Safety / Injunction Flag" as FlaggedGroup {
@@ -302,15 +308,19 @@ stateDiagram-v2
 
 To protect platform integrity and prevent conflicts of interest, My Travelroad enforces the following explicit rules:
 
-### 5.1 Self-Authorship & Self-Dispute Rules
-- **Fact Certification (`verify-field`)**: An author MUST NOT certify their own submission. (Enforcement boundary: Native checking against evidence submitters; future schema migration for destination creators).
-- **Self-Dispute (`dispute-field`)**: Authors ARE permitted to dispute a fact on their own destination. If an author discovers that previously submitted information is inaccurate, reporting or disputing it serves consumer safety and triggers an audit without granting self-approval power.
+### 5.1 Authorship, Evidence Submitter & Dispute Rules
+- **Stage A Current Capabilities**:
+  - `POST /admin/verification/:destinationId/dispute-field` is strictly an administrative endpoint reserved for `curator` and `super_admin`.
+  - Evidence submitters are natively barred from certifying facts citing their own evidence (`actor.accountId !== evidence.submittedBy`).
+- **Future Capabilities Requiring Schema Migration**:
+  - Adding `created_by UUID REFERENCES accounts(id)` to `destinations` will enable native author tracking, enabling:
+    1. Author anti-self-certification enforcement.
+    2. Author-specific self-dispute workflows.
+- **Non-Administrative Contributor Reporting**:
+  - Contributors who observe factual inaccuracies or wish to dispute data in Stage A submit content revisions via standard editorial routes (`PATCH /destinations/:id`), which causes drift detection (TR-09).
+  - General community and contributor error reporting will be implemented as a separate non-administrative public endpoint (e.g. `POST /api/v1/destinations/:id/reports` in Stage B), NEVER as an administrative verification route.
 
-### 5.2 Evidence Submitter Rules
-- **Fact Certification**: A curator who submitted an evidence document (`verification_evidence.submitted_by === actor.accountId`) MUST NOT be the verifier certifying a fact that cites that evidence (`verification_records.evidence_id`). Any such attempt is rejected with `403 Forbidden` (`SELF_VERIFICATION_PROHIBITED`).
-- **Disputing Facts**: An evidence submitter IS permitted to dispute an existing fact if newer findings or circulars invalidate earlier submissions.
-
-### 5.3 Super Admin Governance & Break-Glass Policy
+### 5.2 Super Admin Governance & Break-Glass Policy
 - Super Admins are bound by the Four-Eyes Principle during routine operations.
 - **Break-Glass Override**: If an urgent public safety hazard requires immediate verification override by a single super administrator (e.g. disaster closure), the request must supply an explicit `breakGlassOverride: true` parameter accompanied by mandatory `breakGlassRationale` (minimum 50 characters). The action emits a high-priority `SECURITY_ALERT` audit log entry.
 
@@ -448,4 +458,4 @@ Public consumers receive a sanitized summary:
 
 ## 10. Summary & Sign-off
 
-This architectural workflow directly aligns with the actual Stage A database schema, eliminates all unsupported schema assumptions, establishes one authoritative lifecycle state machine, and specifies complete security boundaries for Task 12.1-R1.
+This architectural workflow directly aligns with the actual Stage A database schema, eliminates all unsupported schema assumptions, establishes one authoritative lifecycle state machine, and specifies complete security boundaries for Task 12.1-R2.
