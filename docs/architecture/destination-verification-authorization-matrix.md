@@ -1,9 +1,9 @@
 # Destination Verification Authorization & Security Matrix
 
-**Document Version:** 1.2.0 (Task 12.1-R2 Final Consistency Correction)
+**Document Version:** 1.3.0 (Task 12.1-R3 Moderation & Contributor Authorization Consistency)
 **Phase:** Stage A Production Core
 **Domain:** Security Engineering, Access Control & Authorization Boundaries
-**Reference Document:** `docs/architecture/api-authorization-matrix.md` (Module G)
+**Reference Document:** `docs/architecture/api-authorization-matrix.md` (Module G & Module F)
 
 ---
 
@@ -18,9 +18,9 @@ The Destination Verification subsystem enforces strict Role-Based Access Control
    |         EDITORIAL ROLES           |             |        VERIFICATION ROLES         |
    |                                   |             |                                   |
    |   contributor                     |             |   curator                         |
-   |   - Draft destinations            |   STRICT    |   - Triage verification queue     |
-   |   - Submit content updates        |  SEPARATION |   - Inspect documentary evidence  |
-   |   - Suggest evidence artifacts    |  OF DUTIES  |   - Certify / dispute facts       |
+   |   - Draft destinations (POST)     |   STRICT    |   - Triage verification queue     |
+   |   - Draft media submission        |  SEPARATION |   - Inspect documentary evidence  |
+   |   * CANNOT mutate destinations    |  OF DUTIES  |   - Certify / dispute facts       |
    |   * CANNOT verify / dispute facts | ──────────> |   * CANNOT self-verify evidence   |
    +───────────────────────────────────+             +───────────────────────────────────+
                      │                                                 │
@@ -31,20 +31,21 @@ The Destination Verification subsystem enforces strict Role-Based Access Control
    |   moderator                       |             |   super_admin                     |
    |   - Review user safety reports    |             |   - Final escalation authority    |
    |   - Flag critical safety hazards  |             |   - Override queue assignments    |
-   |   * CANNOT certify facts          |             |   - Full immutable audit logging  |
+   |   * CANNOT access Module G        |             |   - Full immutable audit logging  |
+   |   * CANNOT certify / dispute      |             |                                   |
    +───────────────────────────────────+             +───────────────────────────────────+
 ```
 
 ### 1.1 Core Security Principles
 
 1. **Discrete Non-Inheriting Roles**: Platform roles (`traveler`, `contributor`, `curator`, `moderator`, `super_admin`) are discrete and non-overlapping. Roles do not automatically inherit permissions from other roles:
-   - A `moderator` cannot verify facts, triage verification queues, or view confidential evidence.
+   - A `moderator` cannot verify facts, triage verification queues, view confidential evidence, or resolve verification disputes. All Module G administrative routes strictly deny moderators.
    - A `curator` cannot moderate accounts, process user reports, or manage account suspensions.
-   - A `contributor` cannot access curator queues, certify verification records, or invoke administrative dispute endpoints.
+   - A `contributor` cannot mutate destinations via PATCH, access curator queues, certify verification records, or invoke administrative dispute endpoints.
 2. **Four-Eyes Principle (Anti-Self-Approval)**:
    - An evidence submitter MUST NOT certify a factual claim using their own submitted evidence (`actor.accountId !== evidence.submittedBy`).
    - For destination authors, anti-self-approval represents an **unresolved schema dependency** (see Section 1.2).
-3. **Confidentiality by Default**: Evidentiary documents, field survey sheets, and official reference records are internal operational assets. They are completely inaccessible to public consumers (`traveler`, unauthenticated users) and general `contributor` accounts.
+3. **Confidentiality by Default**: Evidentiary documents, field survey sheets, and official reference records are internal operational assets. They are completely inaccessible to public consumers (`traveler`, unauthenticated users), `contributor`, and `moderator` accounts.
 4. **Append-Only Non-Repudiation**: Verification decisions produce immutable audit records in `verification_records` and operational events in `audit_logs`. The API exposes no UPDATE or DELETE routes for `verification_records`.
 
 ### 1.2 Unresolved Schema Dependency: Destination Authorship Tracking
@@ -66,9 +67,9 @@ The Destination Verification subsystem enforces strict Role-Based Access Control
 | Platform Role (`UserRole`) | Account Type | Verification Queue Access | Evidence Submission | Fact Certification (`verify-field`) | Dispute Fact (`dispute-field`) | Read Evidence Artifacts |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Traveler** (`traveler`) | `individual` | ❌ Denied | ❌ Denied | ❌ Denied | ❌ Denied | ❌ Denied (Public summary only) |
-| **Contributor** (`contributor`) | `individual` | ❌ Denied | Suggest only via draft | ❌ Denied (Separation of duties) | ❌ Denied (Admin route denied) | ❌ Denied |
+| **Contributor** (`contributor`) | `individual` | ❌ Denied | Suggest only via draft | ❌ Denied (Separation of duties) | ❌ Denied (Module G denied) | ❌ Denied |
 | **Curator** (`curator`) | `individual` | ✅ Permitted (Queue / Assigned) | ✅ Permitted | ✅ Permitted (Except self-submitted evidence) | ✅ Permitted | ✅ Permitted (15m Presigned URL) |
-| **Moderator** (`moderator`) | `individual` | ❌ Denied | ❌ Denied | ❌ Denied | ❌ Denied (Safety flag only) | ❌ Denied |
+| **Moderator** (`moderator`) | `individual` | ❌ Denied | ❌ Denied | ❌ Denied | ❌ Denied (Module G denied) | ❌ Denied |
 | **Super Admin** (`super_admin`) | `individual` | ✅ Permitted (Global) | ✅ Permitted | ✅ Permitted (Except self-submitted evidence) | ✅ Permitted | ✅ Permitted (15m Presigned URL) |
 | **System Account** (`system`) | `system` | ❌ Blocked | ❌ Blocked | ❌ Blocked | ❌ Blocked | ❌ Blocked |
 
@@ -94,23 +95,23 @@ This matrix strictly matches `docs/architecture/api-authorization-matrix.md` Mod
 
 ## 4. Master State Transition Authorization Matrix
 
-The following authoritative transition table defines every permissible transition across the verification container, in-memory/JSONB field statuses, and database `verification_records`, strictly matching `docs/architecture/api-authorization-matrix.md` Module G:
+The following authoritative transition table defines every permissible transition across the verification container, in-memory/JSONB field statuses, and database `verification_records`, strictly matching `docs/architecture/api-authorization-matrix.md` Module G and Module F:
 
 | # | Current State | Target State | Scope | Trigger / Endpoint | Authorized Actor | Preconditions & Guard Checks | Emitted Audit Action | Historical Record Behavior |
 | :-: | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **TR-01** | `[*] / None` | `unverified` | Container | `destination.create` | `contributor`, `curator`, `super_admin` | Destination draft created. Initial container inserted. | `destination.create` | No `VerificationRecord` appended. |
-| **TR-02** | `unverified` | `in_review` | Container | `POST /assign` | `curator`, `super_admin` | Destination exists; curator account is active. | `verification.assign` | No `VerificationRecord` appended. |
-| **TR-03** | `unverified` | `in_review` | Field (JSONB) | `POST /assign` | `curator`, `super_admin` | Container transitions to `in_review`. | `verification.assign` | No `VerificationRecord` appended. |
-| **TR-04** | `in_review` | `verified` | Field & Record | `POST /verify-field` | `curator`, `super_admin` | Evidence attached if mandatory; Four-eyes check (`actor.id !== evidence.submittedBy`); Snapshot hash computed. | `verification.field_verify` | **Appends `VerificationRecord`** (`status: 'verified'`, `hash`, `valid_until`). |
-| **TR-05** | `in_review` | `partially_verified` | Container | `POST /verify-field` | `curator`, `super_admin` | At least 1 field certified `verified`; core fields < 4; 0 fields `disputed`. | `verification.field_verify` | Driven by field certifications. |
-| **TR-06** | `in_review` / `partially_verified` | `verified` | Container | `POST /verify-field` | `curator`, `super_admin` | All 4 core fields certified `verified`; 0 fields `needs_update` or `disputed`. | `verification.field_verify` | Driven by field certifications. |
-| **TR-07** | `in_review` / `verified` | `disputed` | Field & Record | `POST /dispute-field` | `curator`, `super_admin` | Dispute justification notes provided (min 10 chars). Curators/Admins only per Module G. | `verification.field_dispute` | **Appends `VerificationRecord`** (`status: 'disputed'`). Prior verified records preserved. |
-| **TR-08** | Any | `flagged` | Container | `POST /dispute-field` OR Moderator Flag | `curator`, `moderator`, `super_admin` | Safety advisory disputed OR active moderator safety report received. | `verification.flagged` | Container marked `flagged`. Public safety warning activated. |
-| **TR-09** | `verified` | `needs_update` | Field & Record | Automated Content Drift on `PATCH /destinations/:id` | Task 12.2 Service Trigger | Destination update modifies certified field; SHA-256 canonical hash mismatch detected. | `destination.field_drift` | **Appends `VerificationRecord`** (`status: 'needs_update'`). Previous records preserved. |
-| **TR-10** | `verified` / `partially_verified` | `needs_update` | Container | Automated Content Drift on `PATCH` | Task 12.2 Service Trigger | At least one certified field downgraded to `needs_update` due to hash drift. | `destination.field_drift` | Driven by field drift. |
+| **TR-01** | `[*] / None` | `unverified` | Container | `destination.create` (`POST /admin/destinations`) | `contributor`, `curator`, `super_admin` | Destination draft created. Initial container inserted. | `destination.create` | No `VerificationRecord` appended. |
+| **TR-02** | `unverified` | `in_review` | Container | `POST /admin/verification/:id/assign` | `curator`, `super_admin` | Destination exists; curator account is active. | `verification.assign` | No `VerificationRecord` appended. |
+| **TR-03** | `unverified` | `in_review` | Field (JSONB) | `POST /admin/verification/:id/assign` | `curator`, `super_admin` | Container transitions to `in_review`. | `verification.assign` | No `VerificationRecord` appended. |
+| **TR-04** | `in_review` | `verified` | Field & Record | `POST /admin/verification/:id/verify-field` | `curator`, `super_admin` | Evidence attached if mandatory; Four-eyes check (`actor.id !== evidence.submittedBy`); Snapshot hash computed. | `verification.field_verify` | **Appends `VerificationRecord`** (`status: 'verified'`, `hash`, `valid_until`). |
+| **TR-05** | `in_review` | `partially_verified` | Container | `POST /admin/verification/:id/verify-field` | `curator`, `super_admin` | At least 1 field certified `verified`; core fields < 4; 0 fields `disputed`. | `verification.field_verify` | Driven by field certifications. |
+| **TR-06** | `in_review` / `partially_verified` | `verified` | Container | `POST /admin/verification/:id/verify-field` | `curator`, `super_admin` | All 4 core fields certified `verified`; 0 fields `needs_update` or `disputed`. | `verification.field_verify` | Driven by field certifications. |
+| **TR-07** | `in_review` / `verified` | `disputed` | Field & Record | `POST /admin/verification/:id/dispute-field` | `curator`, `super_admin` | Dispute justification notes provided (min 10 chars). Curators/Admins only per Module G. | `verification.field_dispute` | **Appends `VerificationRecord`** (`status: 'disputed'`). Prior verified records preserved. |
+| **TR-08** | Any | `flagged` | Container | `POST /admin/verification/:id/dispute-field` (Safety field) OR External Moderation Flag | `curator`, `super_admin` (Verification) / Moderation Domain Event | Safety advisory disputed OR active external moderation safety flag. (Moderators do NOT call Module G). | `verification.flagged` / `moderation.flagged` | Container marked `flagged`. Public safety warning activated. |
+| **TR-09** | `verified` | `needs_update` | Field & Record | Automated Content Drift on `PATCH /admin/destinations/:id` | Task 12.2 Service Trigger (Triggered by `curator`, `super_admin` update) | Administrative destination update modifies certified field; SHA-256 hash mismatch detected. | `destination.field_drift` | **Appends `VerificationRecord`** (`status: 'needs_update'`). Previous records preserved. |
+| **TR-10** | `verified` / `partially_verified` | `needs_update` | Container | Automated Content Drift on `PATCH /admin/destinations/:id` | Task 12.2 Service Trigger | At least one certified field downgraded to `needs_update` due to administrative update hash drift. | `destination.field_drift` | Driven by field drift. |
 | **TR-11** | `verified` | `needs_update` | Field (Query-Time / Cron) | Expiration Trigger | Automated Read / Cron | `valid_until IS NOT NULL` AND `valid_until < CURRENT_TIMESTAMP`. | `verification.field_expired` | Dynamic read evaluation; cron appends record on maintenance cycle. |
-| **TR-12** | `disputed` / `needs_update` | `in_review` | Field (JSONB) | Fresh Evidence / Curator Re-Audit | `curator`, `super_admin` | Fresh evidence attached or queue item reassigned for re-audit. | `verification.reopened` | No record appended; status reset to `in_review` in JSONB map. |
-| **TR-13** | `flagged` | `in_review` | Container | Formal Dispute Resolution | `curator`, `moderator`, `super_admin` | Critical safety report resolved or disputed data corrected. | `verification.dispute_resolved` | Container re-evaluated via algorithm. |
+| **TR-12** | `disputed` / `needs_update` | `in_review` | Field (JSONB) | Fresh Evidence / Curator Re-Audit Assignment | `curator`, `super_admin` | Fresh evidence attached or queue item reassigned for re-audit. | `verification.reopened` | No record appended; status reset to `in_review` in JSONB map. |
+| **TR-13** | `flagged` | `in_review` | Container | Verification Dispute Resolution (`curator`, `super_admin`) | `curator`, `super_admin` | Verification dispute resolved by authorized curator. (Moderators do NOT resolve verification disputes). | `verification.dispute_resolved` | Container re-evaluated via algorithm. |
 
 ---
 
@@ -122,13 +123,17 @@ The following authoritative transition table defines every permissible transitio
    `actor.accountId !== evidence.submittedBy`
    A curator who uploaded an evidence document (e.g. surveyor GPS track, gazette scan, or self-signed affidavit) CANNOT certify a factual claim substantiated by that evidence. Violation returns `403 Forbidden` (`SELF_VERIFICATION_PROHIBITED`).
 2. **Rule 2 — Administrative Dispute Boundary (Module G Alignment)**:
-   `POST /admin/verification/:destinationId/dispute-field` is strictly an administrative endpoint reserved for `curator` and `super_admin`. Contributors are denied access (`403 FORBIDDEN_ACCESS`).
-3. **Rule 3 — Author Self-Certification & Self-Dispute (Future Schema Dependency)**:
+   `POST /admin/verification/:destinationId/dispute-field` is strictly an administrative endpoint reserved for `curator` and `super_admin`. Contributors and moderators are denied access (`403 FORBIDDEN_ACCESS`).
+3. **Rule 3 — Administrative Destination Mutation Boundary (Module F Alignment)**:
+   `PATCH /admin/destinations/:id` is strictly an administrative route reserved for `curator` and `super_admin` (`requireRole("curator", "super_admin")`). Contributors cannot edit or revise destination records after initial draft creation.
+4. **Rule 4 — Moderator Domain Separation**:
+   Moderators resolve safety reports and account flags in the moderation subsystem, but have zero access to administrative verification routes (`/admin/verification/*`). Moderation-driven safety flags updating verification state represent an external future integration dependency.
+5. **Rule 5 — Author Self-Certification (Future Schema Dependency)**:
    A destination author MUST NOT certify facts on their own destination. Because `destinations` in Stage A lacks a `created_by` column:
    - Neither author anti-self-verification nor author self-dispute can be enforced authoritatively in Stage A.
    - Adding `created_by UUID NOT NULL REFERENCES accounts(id)` is an explicit future schema migration dependency.
    - Any contributor/community error-reporting capability will be designed as a separate non-administrative public endpoint (e.g. `POST /api/v1/destinations/:id/reports` in Stage B), never as an administrative verification route.
-4. **Rule 4 — Super Admin Governance & Break-Glass**:
+6. **Rule 6 — Super Admin Governance & Break-Glass**:
    Super Admins are bound by the Four-Eyes Principle during routine operations. Emergency override requires passing `breakGlassOverride: true` and `breakGlassRationale` (minimum 50 characters), which emits a high-priority `SECURITY_ALERT` audit log.
 
 ---
@@ -147,6 +152,7 @@ Evidentiary assets are classified as **Confidential Verification Artifacts**.
 | Traveler                 | ❌ Prohibited         | ❌ Prohibited         | ❌ No CDN Mapping     |
 | Contributor              | ❌ Prohibited         | ❌ Prohibited         | ❌ No CDN Mapping     |
 | Curator                  | ✅ Upload Ticket Gated| ✅ Presigned 15m Link | ❌ No CDN Mapping     |
+| Moderator                | ❌ Prohibited         | ❌ Prohibited         | ❌ No CDN Mapping     |
 | Super Admin              | ✅ Upload Ticket Gated| ✅ Presigned 15m Link | ❌ No CDN Mapping     |
 +--------------------------+-----------------------+-----------------------+-----------------------+
 ```
@@ -228,4 +234,4 @@ All verification mutations are wrapped in database transactions (`$transaction`)
 
 ## 10. Verification & Compliance Sign-off
 
-This authorization matrix strictly enforces least privilege matching `api-authorization-matrix.md` Module G, separates moderation from verification, identifies the destination authorship schema dependency, and defines comprehensive controls for Task 12.1-R2.
+This authorization matrix strictly enforces least privilege matching `api-authorization-matrix.md` Module G and Module F, isolates moderation from verification, identifies the destination authorship schema dependency, and defines comprehensive controls for Task 12.1-R3.
