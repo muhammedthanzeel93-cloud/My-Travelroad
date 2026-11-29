@@ -1,6 +1,6 @@
 # Destination Verification Architecture & Workflow Specification
 
-**Document Version:** 1.3.0 (Task 12.1-R3 Moderation & Contributor Authorization Consistency)
+**Document Version:** 1.4.0 (Task 12.1-R4 Moderation Flag Resolution & Dual-Source Guard)
 **Phase:** Stage A Production Core
 **Domain:** Destination Verification, Fact Auditing & Evidentiary Proof
 **Reference Schema:** `prisma/schema.prisma`, `prisma/migrations/20261114000003_phase3_verification_audit/migration.sql`
@@ -49,6 +49,25 @@ The My Travelroad destination verification engine guarantees factual trustworthi
 > 1. Native anti-self-approval IS immediately enforceable between evidence submitters (`verification_evidence.submitted_by`) and fact verifiers (`verification_records.verified_by`).
 > 2. Enforcing anti-self-approval between *destination creators* and *fact verifiers* requires an explicit future schema migration adding `created_by UUID NOT NULL REFERENCES accounts(id)` to the `destinations` table. Until that migration is approved and applied, author-specific verification and dispute workflows remain an **unresolved schema dependency**.
 > 3. In Stage A, dispute capabilities on `POST /admin/verification/:destinationId/dispute-field` are strictly administrative, restricted to `curator` and `super_admin` in exact accordance with `api-authorization-matrix.md` Module G.
+
+### 1.3 Dual-Source Flag Model & Moderation Schema Dependency
+
+The `flagged` container status can be triggered by two separate and independent sources:
+1. **Verification-Originated Safety Dispute**:
+   - Raised via `POST /admin/verification/:destinationId/dispute-field` (TR-08) when `field = 'safety_advisories'` (or a critical safety/hazard fact) is disputed.
+   - Handled and resolved by curators / super administrators (`curator`, `super_admin`) via TR-13.
+   - Stored at field level: `field_statuses['safety_advisories'] == 'disputed'` and recorded in `verification_records`.
+2. **Moderation-Originated Safety Flag**:
+   - Raised by moderators (`moderator` role) handling community safety reports, user complaints, regulatory injunctions, or emergency content takedowns in the moderation domain (TR-08).
+   - Handled and resolved exclusively by moderators in the moderation domain (TR-14). Curators have **zero jurisdiction** over moderation-domain safety actions.
+
+> [!WARNING]
+> **Stage A Schema Boundary & Resolution Invariant**:
+> 1. In Stage A (`prisma/schema.prisma` and migration `20261114000003_phase3_verification_audit`), `destination_verifications` contains only a single `overall_status VARCHAR(32)` column. It has **no** `moderation_flag_active` boolean column, incident identifier, or moderation table foreign key.
+> 2. Therefore, the Stage A database schema **cannot natively persist** separate flag origins. The distinction is an architectural and service-level integration contract. Distinguishing and persisting these states in the database requires an explicit future schema migration (adding `moderation_flag_active BOOLEAN NOT NULL DEFAULT FALSE` or provisioning a `destination_moderation_incidents` table).
+> 3. **The TR-13 Resolution Guard**: A curator resolving a verification-level factual dispute (TR-13) **MUST NOT** clear an active moderation-originated flag. If an external moderation safety flag is active, TR-13 resolves the field dispute (`field_statuses['safety_advisories']` transitions from `'disputed'` to `'in_review'` or `'verified'`), but the container `overall_status` **MUST REMAIN `'flagged'`**.
+> 4. **The TR-14 Moderation Release Guard**: A moderator releasing a moderation safety flag (TR-14) **MUST NOT** clear an active verification factual dispute. If `field_statuses['safety_advisories'] == 'disputed'`, the container **MUST REMAIN `'flagged'`**.
+> 5. **Dual-Resolution Invariant**: A destination flagged by *both* sources exits `'flagged'` if and only if **both** independent authorities have explicitly resolved their respective flags.
 
 ---
 
@@ -213,15 +232,18 @@ status & \text{otherwise}
 
 ### 3.3 Authoritative Aggregate Status Computation Algorithm
 
-```
-Algorithm: ComputeOverallVerificationStatus(fieldStatuses, validUntilMap, moderatorSafetyFlag)
+```text
+Algorithm: ComputeOverallVerificationStatus(fieldStatuses, validUntilMap, moderationFlagActive)
 ---------------------------------------------------------------------------------------------
-1. If moderatorSafetyFlag IS TRUE OR ANY field in fieldStatuses == 'disputed':
-     RETURN 'flagged'
+1. If moderationFlagActive IS TRUE:
+     RETURN 'flagged'   // Active moderation safety hold takes strict precedence
 
-2. Let coreFields = ['location_coordinates', 'opening_hours', 'entry_fees', 'governing_authority']
+2. If ANY field in fieldStatuses == 'disputed':
+     RETURN 'flagged'   // Active factual verification dispute locks container to 'flagged'
 
-3. For each field in fieldStatuses:
+3. Let coreFields = ['location_coordinates', 'opening_hours', 'entry_fees', 'governing_authority']
+
+4. For each field in fieldStatuses:
      If fieldStatuses[field] == 'verified'
         AND validUntilMap[field] IS NOT NULL
         AND validUntilMap[field] < CURRENT_TIMESTAMP:
@@ -229,23 +251,23 @@ Algorithm: ComputeOverallVerificationStatus(fieldStatuses, validUntilMap, modera
      Else:
        effectiveFieldStatus[field] = fieldStatuses[field]
 
-4. Let verifiedCount = count(fields where effectiveFieldStatus == 'verified')
-5. Let needsUpdateCount = count(fields where effectiveFieldStatus == 'needs_update')
-6. Let coreVerifiedCount = count(coreFields where effectiveFieldStatus == 'verified')
+5. Let verifiedCount = count(fields where effectiveFieldStatus == 'verified')
+6. Let needsUpdateCount = count(fields where effectiveFieldStatus == 'needs_update')
+7. Let coreVerifiedCount = count(coreFields where effectiveFieldStatus == 'verified')
 
-7. If coreVerifiedCount == 4 AND needsUpdateCount == 0:
+8. If coreVerifiedCount == 4 AND needsUpdateCount == 0:
      RETURN 'verified'
 
-8. If needsUpdateCount > 0:
+9. If needsUpdateCount > 0:
      RETURN 'needs_update'
 
-9. If verifiedCount > 0:
+10. If verifiedCount > 0:
      RETURN 'partially_verified'
 
-10. If ANY field in fieldStatuses == 'in_review':
+11. If ANY field in fieldStatuses == 'in_review':
      RETURN 'in_review'
 
-11. RETURN 'unverified'
+12. RETURN 'unverified'
 ```
 
 ---
@@ -265,12 +287,13 @@ The following table is the single authoritative specification governing all life
 | **TR-05** | `in_review` | `partially_verified` | Container | `POST /admin/verification/:id/verify-field` | `curator`, `super_admin` | At least 1 field certified `verified`; core fields < 4; 0 fields `disputed`. | `verification.field_verify` | Driven by field certifications. |
 | **TR-06** | `in_review` / `partially_verified` | `verified` | Container | `POST /admin/verification/:id/verify-field` | `curator`, `super_admin` | All 4 core fields certified `verified`; 0 fields `needs_update` or `disputed`. | `verification.field_verify` | Driven by field certifications. |
 | **TR-07** | `in_review` / `verified` | `disputed` | Field & Record | `POST /admin/verification/:id/dispute-field` | `curator`, `super_admin` | Dispute justification notes provided (min 10 chars). Curators/Admins only per Module G. | `verification.field_dispute` | **Appends `VerificationRecord`** (`status: 'disputed'`). Prior verified records preserved. |
-| **TR-08** | Any | `flagged` | Container | `POST /admin/verification/:id/dispute-field` (Safety field) OR External Moderation Flag | `curator`, `super_admin` (Verification) / Moderation Domain Event | Safety advisory disputed OR active external moderation safety flag. (Moderators do NOT call Module G). | `verification.flagged` / `moderation.flagged` | Container marked `flagged`. Public safety warning activated. |
+| **TR-08** | Any | `flagged` | Container | `POST /admin/verification/:id/dispute-field` (Safety field) OR External Moderation Flag | `curator`, `super_admin` (Verification) / Moderation Domain Event | Dual Triggers: Safety advisory disputed (Verification) OR active moderation safety flag (Moderation). Moderators do NOT call Module G. | `verification.flagged` / `moderation.flagged` | Container marked `flagged`. Public safety warning activated. |
 | **TR-09** | `verified` | `needs_update` | Field & Record | Automated Content Drift on `PATCH /admin/destinations/:id` | Task 12.2 Service Trigger (Triggered by `curator`, `super_admin` update) | Administrative destination update modifies certified field; SHA-256 hash mismatch detected. | `destination.field_drift` | **Appends `VerificationRecord`** (`status: 'needs_update'`). Previous records preserved. |
 | **TR-10** | `verified` / `partially_verified` | `needs_update` | Container | Automated Content Drift on `PATCH /admin/destinations/:id` | Task 12.2 Service Trigger | At least one certified field downgraded to `needs_update` due to administrative update hash drift. | `destination.field_drift` | Driven by field drift. |
 | **TR-11** | `verified` | `needs_update` | Field (Query-Time / Cron) | Expiration Trigger | Automated Read / Cron | `valid_until IS NOT NULL` AND `valid_until < CURRENT_TIMESTAMP`. | `verification.field_expired` | Dynamic read evaluation; cron appends record on maintenance cycle. |
 | **TR-12** | `disputed` / `needs_update` | `in_review` | Field (JSONB) | Fresh Evidence / Curator Re-Audit Assignment | `curator`, `super_admin` | Fresh evidence attached or queue item reassigned for re-audit. | `verification.reopened` | No record appended; status reset to `in_review` in JSONB map. |
-| **TR-13** | `flagged` | `in_review` | Container | Verification Dispute Resolution (`curator`, `super_admin`) | `curator`, `super_admin` | Verification dispute resolved by authorized curator. (Moderators do NOT resolve verification disputes). | `verification.dispute_resolved` | Container re-evaluated via algorithm. |
+| **TR-13** | `flagged` | `in_review` / computed | Field (JSONB) & Container | Verification Dispute Resolution (`curator`, `super_admin`) | `curator`, `super_admin` | Verification dispute resolved by authorized curator. **Resolution Guard**: Can ONLY resolve verification-originated disputes. If `moderationFlagActive == TRUE`, field resolves but container MUST REMAIN `flagged` (`409 ACTIVE_MODERATION_FLAG_EXISTS` if direct unflagging attempted). | `verification.dispute_resolved` | Field updated. Container re-evaluated; exits `flagged` only if no active moderation flag. |
+| **TR-14** | `flagged` | `in_review` / computed | Container (Moderation Lock) | Moderation Safety Flag Release (Moderation Domain Event / Interlock) | `moderator` (Moderation Domain Event; NOT Module G) | Moderation incident/ticket resolved in moderation subsystem. **Dual-Flag Guard**: If any field in `field_statuses` is `disputed`, container MUST REMAIN `flagged` until curator resolves dispute via TR-13. | `moderation.flag_released` | Moderation safety lock released. Container re-evaluated via algorithm; exits `flagged` only if no active verification dispute. |
 
 ### 4.2 State Machine Diagram (Unified Container & Field Flow)
 
@@ -294,11 +317,12 @@ stateDiagram-v2
     disputed --> in_review : Re-Audit Assigned (TR-12)
     needs_update --> in_review : Fresh Evidence / Re-Audit (TR-12)
 
-    state "Safety / Injunction Flag" as FlaggedGroup {
+    state "Safety / Injunction Flag (Dual-Source)" as FlaggedGroup {
         disputed --> flagged : Critical Safety Dispute (TR-08)
-        verified --> flagged : Moderation Safety Action (Future Integration)
-        partially_verified --> flagged : Moderation Safety Action (Future Integration)
-        flagged --> in_review : Curator Verification Resolution (TR-13)
+        verified --> flagged : Moderation Safety Action (Future Integration TR-08)
+        partially_verified --> flagged : Moderation Safety Action (Future Integration TR-08)
+        flagged --> in_review : Curator Verification Resolution (TR-13)\n[Guard: Blocked if Moderation Flag Active]
+        flagged --> in_review : Moderation Flag Release (TR-14)\n[Guard: Blocked if Factual Dispute Active]
     }
 ```
 
@@ -413,16 +437,35 @@ This guarantees that:
   - Moderators have **zero access** to Module G endpoints (`/api/v1/admin/verification/*`).
   - When a moderator resolves an emergency safety report or flags a destination in the moderation domain, the interlock updating `destination_verifications.overall_status = 'flagged'` represents a **future moderation-subsystem integration dependency**.
   - No existing Stage A moderation endpoint or automatic interlock exists today. It must not be represented as an administrative verification route.
-  - When `overall_status = 'flagged'`, public endpoints display a prominent safety advisory warning and suspend public verified badges until an authorized curator audits and certifies the resolution.
+  - The Stage A schema persists only a single `overall_status VARCHAR(32)` column and lacks native flag-source tracking (`moderation_flag_active BOOLEAN`). Natively tracking dual flag origins requires an explicit future schema migration.
+- **Authoritative Resolution Guard & Dual-Resolution Invariant**:
+  - The moderation domain remains solely authoritative for its own flag lifecycle. A curator cannot unflag a destination flagged by moderation.
+  - **TR-13 Guard**: Curators executing TR-13 resolve verification-level factual disputes (transitioning `field_statuses['safety_advisories']`), but TR-13 **MUST NOT** clear an active moderation-originated flag. If a moderation safety flag is active, the container `overall_status` **MUST REMAIN `'flagged'`** (`409 ACTIVE_MODERATION_FLAG_EXISTS`).
+  - **TR-14 Guard**: Moderation domain flag release (TR-14) releases the moderation safety lock, but **MUST NOT** clear an active verification dispute. If `field_statuses['safety_advisories'] == 'disputed'`, the container **MUST REMAIN `'flagged'`**.
+  - **Dual-Resolution Invariant**: A destination flagged by *both* sources exits `'flagged'` if and only if **both** independent authorities have explicitly resolved their respective flags.
 
 ### 8.2 Public Verification Response Projection
-Public consumers receive a sanitized summary:
+When `overall_status == 'flagged'` (originating from a verification dispute, moderation safety flag, or both), public consumers receive a sanitized summary with all verified badges suppressed:
+
+```json
+{
+  "verificationSummary": {
+    "overallStatus": "flagged",
+    "lastAuditedAt": "2026-11-15T16:10:00.000Z",
+    "safetyAdvisoryWarning": true,
+    "verifiedBadges": []
+  }
+}
+```
+
+When no safety flags are active, public consumers receive the standard verified badges:
 
 ```json
 {
   "verificationSummary": {
     "overallStatus": "verified",
     "lastAuditedAt": "2026-11-15T16:10:00.000Z",
+    "safetyAdvisoryWarning": false,
     "verifiedBadges": [
       {
         "field": "location_coordinates",
@@ -442,6 +485,7 @@ Public consumers receive a sanitized summary:
 ### 8.3 Public Suppression & Masking Invariants
 - **Evidence Documents**: `document_url`, evidence file IDs, and upload tickets are strictly suppressed.
 - **Operational Notes**: `curator_queue_notes`, dispute justifications, and auditor account IDs are suppressed.
+- **Safety Flags & Badge Suppression**: Whenever `overall_status == 'flagged'`, `verifiedBadges` is projected as an empty array `[]`. Absolutely zero public verified badges may be rendered while any safety flag remains active.
 - **Disputed / Expired Facts**: Disputed or expired facts (`needs_update`) are stripped from `verifiedBadges` and may display a cautionary note.
 - **Restricted Coordinates**: For restricted destinations (`is_restricted = true`), public endpoints return only masked centroids or NULL coordinates, regardless of whether coordinates are verified.
 
@@ -456,6 +500,7 @@ Public consumers receive a sanitized summary:
 | **Silent Overwrite on Mutation** | Administrative editor alters admission fees or coordinates, inheriting existing verified status. | Cryptographic Snapshot Hashing: Task 12.2 atomic transaction detects drift and downgrades field to `needs_update`. | Service `$transaction` |
 | **Contributor Mutation Exploitation** | Contributor attempts to modify destination records directly or bypass verification. | Strict RBAC: `PATCH /admin/destinations/:id` protected by `requireRole("curator", "super_admin")`. Contributors denied with `403`. | Middleware RBAC |
 | **Moderator Verification Overreach** | Moderator attempts to verify or resolve factual verification disputes. | Strict Module G Denial: All `/admin/verification/*` endpoints deny `moderator` with `403 FORBIDDEN_ACCESS`. | Middleware RBAC |
+| **Curator Moderation Flag Bypass** | Curator attempts to unflag container while active moderation safety report exists. | TR-13 Guard: System evaluates `moderationFlagActive`. If true, unflagging blocked with `409 ACTIVE_MODERATION_FLAG_EXISTS`. | Service / API Layer |
 | **Sensitive Coordinate Leakage** | GPX track logs of ecologically restricted tiger reserve or nesting site uploaded as evidence. | Confidential Evidence Barrier: Private storage, no CDN, presigned URLs require `curator`/`super_admin`. Public location view masks coordinates. | Storage / Middleware / SQL View |
 | **Stale Verification Exposure** | Seasonal monsoon waterfall closed or fees increased, but background cron hasn't executed. | Query-Time Real-Time Evaluation: Dynamic read resolution converts expired verifications to `needs_update` immediately. | Service Read Layer |
 | **Evidence Tampering / Forgery** | Uploaded document swapped or tampered post-verification. | Private Storage Object Lock & S3 Versioning: VersionId and ETag captured on ingestion. | Storage Provider Layer |
@@ -466,4 +511,9 @@ Public consumers receive a sanitized summary:
 
 ## 10. Summary & Sign-off
 
-This architectural workflow directly aligns with the actual Stage A database schema, eliminates all unsupported schema and route assumptions, establishes one authoritative lifecycle state machine, and specifies complete security boundaries for Task 12.1-R3.
+This architectural workflow directly aligns with the actual Stage A database schema, eliminates all unsupported schema and route assumptions, establishes one authoritative lifecycle state machine, and specifies complete security boundaries for Task 12.1-R4:
+1. Distinct separation between verification-originated safety disputes and moderation-originated safety flags.
+2. Guarded TR-13 preventing curators from clearing active moderation safety flags.
+3. Dedicated TR-14 moderation release event with dual-resolution guards.
+4. Comprehensive public badge suppression whenever `overall_status == 'flagged'`.
+5. Explicit documentation of the unresolved schema dependency for native moderation flag tracking.
