@@ -1,19 +1,19 @@
 # Destination Verification Authorization & Security Matrix
 
-**Document Version:** 1.0.0  
-**Phase:** Stage A Production Core  
-**Domain:** Security Engineering, Access Control & Authorization Boundaries  
-**Reference Document:** `docs/architecture/api-authorization-matrix.md` (Module G)  
+**Document Version:** 1.1.0 (Task 12.1-R1 Consistency & Schema Alignment)
+**Phase:** Stage A Production Core
+**Domain:** Security Engineering, Access Control & Authorization Boundaries
+**Reference Document:** `docs/architecture/api-authorization-matrix.md` (Module G)
 
 ---
 
 ## 1. Executive Summary & Authorization Architecture
 
-The Destination Verification subsystem enforces strict Role-Based Access Control (RBAC) and separation of duties to ensure that factual tourism data published on My Travelroad is accurate, independently audited, and uncompromised by conflicts of interest.
+The Destination Verification subsystem enforces strict Role-Based Access Control (RBAC), separation of duties, and non-repudiation across factual certification workflows in Kerala tourism data.
 
 ```
                                   AUTHORIZATION BOUNDARIES
-                                  
+
    +───────────────────────────────────+             +───────────────────────────────────+
    |         EDITORIAL ROLES           |             |        VERIFICATION ROLES         |
    |                                   |             |                                   |
@@ -21,7 +21,7 @@ The Destination Verification subsystem enforces strict Role-Based Access Control
    |   - Draft destinations            |   STRICT    |   - Triage verification queue     |
    |   - Submit content updates        |  SEPARATION |   - Inspect documentary evidence  |
    |   - Suggest evidence artifacts    |  OF DUTIES  |   - Certify / dispute facts       |
-   |   * CANNOT verify own work        | ──────────> |   * CANNOT self-verify own drafts |
+   |   * CANNOT verify own work        | ──────────> |   * CANNOT self-verify evidence   |
    +───────────────────────────────────+             +───────────────────────────────────+
                      │                                                 │
                      ▼                                                 ▼
@@ -29,111 +29,101 @@ The Destination Verification subsystem enforces strict Role-Based Access Control
    |         MODERATION ROLES          |             |        GOVERNANCE ROLES           |
    |                                   |             |                                   |
    |   moderator                       |             |   super_admin                     |
-   |   - Review user reports           |             |   - Final escalation authority    |
-   |   - Flag safety hazards           |             |   - Override queue assignments    |
+   |   - Review user safety reports    |             |   - Final escalation authority    |
+   |   - Flag critical safety hazards  |             |   - Override queue assignments    |
    |   * CANNOT certify facts          |             |   - Full immutable audit logging  |
    +───────────────────────────────────+             +───────────────────────────────────+
 ```
 
 ### 1.1 Core Security Principles
 
-1. **Discrete Non-Inheriting Roles**: Platform roles (`traveler`, `contributor`, `curator`, `moderator`, `super_admin`) are non-overlapping. Roles do not automatically inherit capabilities from other roles. A `moderator` has zero authority to certify facts or view confidential verification evidence, and a `curator` has zero authority to moderate accounts or manage suspensions.
-2. **Four-Eyes Principle (Anti-Self-Approval)**: Under no circumstances may an actor verify, certify, or dispute a destination or evidence submission that they created, edited, or submitted. Even if an account holds the `curator` or `super_admin` role, if `actor.accountId === destination.createdBy` or `actor.accountId === evidence.submittedBy`, any attempt to certify that fact is blocked with HTTP `403 Forbidden` (`SELF_VERIFICATION_PROHIBITED`).
+1. **Discrete Non-Inheriting Roles**: Platform roles (`traveler`, `contributor`, `curator`, `moderator`, `super_admin`) are discrete and non-overlapping. Roles do not automatically inherit permissions from other roles:
+   - A `moderator` cannot verify facts, triage verification queues, or view confidential evidence.
+   - A `curator` cannot moderate accounts, process user reports, or manage account suspensions.
+   - A `contributor` cannot access curator queues or certify verification records.
+2. **Four-Eyes Principle (Anti-Self-Approval)**:
+   - An evidence submitter MUST NOT certify a factual claim using their own submitted evidence (`actor.accountId !== evidence.submittedBy`).
+   - For destination authors, anti-self-approval represents an **unresolved schema dependency** (see Section 1.2).
 3. **Confidentiality by Default**: Evidentiary documents, field survey sheets, and official reference records are internal operational assets. They are completely inaccessible to public consumers (`traveler`, unauthenticated users) and general `contributor` accounts.
-4. **Append-Only Non-Repudiation**: Verification decisions produce immutable audit records in `verification_records` and operational events in `audit_logs`. Once recorded, verification records cannot be updated or deleted by any user or administrator.
+4. **Append-Only Non-Repudiation**: Verification decisions produce immutable audit records in `verification_records` and operational events in `audit_logs`. The API exposes no UPDATE or DELETE routes for `verification_records`.
+
+### 1.2 Unresolved Schema Dependency: Destination Authorship Tracking
+
+> [!WARNING]
+> **Schema Boundary Finding**: The existing `destinations` table in `prisma/schema.prisma` contains no `created_by` or `author_id` column.
+>
+> **Security Implication & Enforcement**:
+> - Native anti-self-approval IS immediately enforceable between evidence submitters (`verification_evidence.submitted_by`) and fact verifiers (`verification_records.verified_by`).
+> - Restricting destination authors from self-verifying cannot be enforced via permanent foreign keys in Stage A because the schema lacks an author relation.
+> - While `audit_logs` records `destination.create`, audit telemetry is subject to retention expiration and cannot replace a database relation.
+> - Adding `created_by UUID NOT NULL REFERENCES accounts(id)` is documented as an **unresolved schema dependency** for a future schema migration.
 
 ---
 
 ## 2. Role Definitions & Verification Capabilities
 
-| Platform Role (`UserRole`) | Account Type | Verification Queue Access | Evidence Submission | Fact Certification (`verify-field`) | Dispute Fact (`dispute-field`) | Historical Audit Trail |
+| Platform Role (`UserRole`) | Account Type | Verification Queue Access | Evidence Submission | Fact Certification (`verify-field`) | Dispute Fact (`dispute-field`) | Read Evidence Artifacts |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **Traveler** (`traveler`) | `individual` | ❌ Denied | ❌ Denied | ❌ Denied | ❌ Denied | ❌ Denied (Public summary only) |
-| **Contributor** (`contributor`) | `individual` | ❌ Denied | Suggest only via draft | ❌ Denied (Separation of duties) | ❌ Denied | ❌ Denied |
-| **Curator** (`curator`) | `individual` | ✅ Permitted (Assigned / Queue) | ✅ Permitted | ✅ Permitted (Except self-created) | ✅ Permitted | ✅ Permitted |
+| **Contributor** (`contributor`) | `individual` | ❌ Denied | Suggest only via draft | ❌ Denied (Separation of duties) | ✅ Permitted (Self-dispute only) | ❌ Denied |
+| **Curator** (`curator`) | `individual` | ✅ Permitted (Queue / Assigned) | ✅ Permitted | ✅ Permitted (Except self-submitted evidence) | ✅ Permitted | ✅ Permitted (15m Presigned URL) |
 | **Moderator** (`moderator`) | `individual` | ❌ Denied | ❌ Denied | ❌ Denied | ❌ Denied (Safety flag only) | ❌ Denied |
-| **Super Admin** (`super_admin`) | `individual` | ✅ Permitted (Global) | ✅ Permitted | ✅ Permitted (Except self-created) | ✅ Permitted | ✅ Permitted |
+| **Super Admin** (`super_admin`) | `individual` | ✅ Permitted (Global) | ✅ Permitted | ✅ Permitted (Except self-submitted evidence) | ✅ Permitted | ✅ Permitted (15m Presigned URL) |
 | **System Account** (`system`) | `system` | ❌ Blocked | ❌ Blocked | ❌ Blocked | ❌ Blocked | ❌ Blocked |
 
 ---
 
 ## 3. Comprehensive Endpoint-Level Authorization Matrix
 
-Every verification endpoint requires an authenticated Bearer JWT token issued to an active individual account. System accounts (`type = 'system'`) and pending-verification accounts (`status = 'pending_verification'`) are strictly rejected.
+Every verification endpoint requires an authenticated Bearer JWT token issued to an active individual account (`status = 'active'`). System accounts (`type = 'system'`) and pending-verification accounts (`status = 'pending_verification'`) are strictly rejected.
 
 | Method & Endpoint | Public | Traveler | Contributor | Curator | Moderator | Super Admin | Ownership & Guard Checks | Input Validation & Preconditions | Rejection Codes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- | :--- |
 | `GET /api/v1/admin/verification/queue` | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | Filter by `assignedCuratorId` or unassigned items. | Query params: `status`, `assignedCuratorId`, `page`, `limit`. | `401 UNAUTHORIZED`<br/>`403 FORBIDDEN_ACCESS` |
 | `GET /api/v1/admin/verification/:destinationId` | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | None. Read-only access to verification container. | `destinationId` must be a valid UUID. Destination must exist. | `401 UNAUTHORIZED`<br/>`403 FORBIDDEN_ACCESS`<br/>`404 NOT_FOUND` |
-| `POST /api/v1/admin/verification/:destinationId/assign` | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | Self-assignment or reassignment. Curators cannot assign self to self-created drafts. | Body: `{ "curatorId": UUID }`. Target curator must have active `curator` or `super_admin` role. | `401 UNAUTHORIZED`<br/>`403 FORBIDDEN_ACCESS`<br/>`404 NOT_FOUND` |
-| `POST /api/v1/admin/verification/:destinationId/evidence` | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | Direct-to-storage upload ticket validation (`ticket.accountId === actor.accountId`). | Validated upload ticket; allowed MIME types; valid `evidenceType` enum. | `401 UNAUTHORIZED`<br/>`403 FORBIDDEN_ACCESS`<br/>`400 BAD_REQUEST`<br/>`422 UNPROCESSABLE_ENTITY` |
-| `POST /api/v1/admin/verification/:destinationId/verify-field` | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | **Anti-Self-Approval**: Assert `actor.accountId !== destination.createdBy` and `actor.accountId !== evidence.submittedBy`. | Body: `field`, `confidenceLevel`, `evidenceId` (optional), `validUntil` (optional), `notes`. Valid field enum. | `401 UNAUTHORIZED`<br/>`403 FORBIDDEN_ACCESS`<br/>`400 BAD_REQUEST`<br/>`404 NOT_FOUND`<br/>`409 CONFLICT` |
-| `POST /api/v1/admin/verification/:destinationId/dispute-field` | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | Permitted for all authorized curators to flag discrepancies. | Body: `field`, `notes` (mandatory, min 10 chars). Valid field enum. | `401 UNAUTHORIZED`<br/>`403 FORBIDDEN_ACCESS`<br/>`400 BAD_REQUEST`<br/>`404 NOT_FOUND` |
-| `GET /api/v1/admin/verification/:destinationId/history` | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | Complete historical audit log of all `VerificationRecord` entries. | `destinationId` must be a valid UUID. | `401 UNAUTHORIZED`<br/>`403 FORBIDDEN_ACCESS`<br/>`404 NOT_FOUND` |
+| `POST /api/v1/admin/verification/:destinationId/assign` | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | Self-assignment or reassignment. Curators cannot assign self to self-authored drafts (future dependency). | Body: `{ "curatorId": UUID }`. Target curator must have active `curator` or `super_admin` role. | `401 UNAUTHORIZED`<br/>`403 FORBIDDEN_ACCESS`<br/>`404 NOT_FOUND` |
+| `POST /api/v1/admin/verification/:destinationId/evidence` | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | Upload ticket validation (`ticket.accountId === actor.accountId`). | Validated upload ticket; allowed MIME types; valid `evidenceType` enum. | `401 UNAUTHORIZED`<br/>`403 FORBIDDEN_ACCESS`<br/>`400 BAD_REQUEST`<br/>`422 UNPROCESSABLE_ENTITY` |
+| `POST /api/v1/admin/verification/:destinationId/verify-field` | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | **Anti-Self-Approval**: Assert `actor.accountId !== evidence.submittedBy`. Assert evidence attached if field is mandatory. | Body: `field`, `confidenceLevel`, `evidenceId` (optional per schema, mandatory per policy for 5 fields), `validUntil`, `notes`. | `401 UNAUTHORIZED`<br/>`403 FORBIDDEN_ACCESS`<br/>`400 BAD_REQUEST`<br/>`404 NOT_FOUND`<br/>`409 CONFLICT` |
+| `POST /api/v1/admin/verification/:destinationId/dispute-field` | ❌ | ❌ | ✅ | ✅ | ❌ | ✅ | Contributor permitted to self-dispute. Curators permitted to dispute any fact. | Body: `field`, `notes` (mandatory, min 10 chars). Valid field enum. | `401 UNAUTHORIZED`<br/>`403 FORBIDDEN_ACCESS`<br/>`400 BAD_REQUEST`<br/>`404 NOT_FOUND` |
+| `GET /api/v1/admin/verification/:destinationId/history` | ❌ | ❌ | ❌ | ✅ | ❌ | ✅ | Full historical audit log of all `VerificationRecord` entries. | `destinationId` must be a valid UUID. | `401 UNAUTHORIZED`<br/>`403 FORBIDDEN_ACCESS`<br/>`404 NOT_FOUND` |
 
 ---
 
-## 4. State Transition Authorization Matrix
+## 4. Master State Transition Authorization Matrix
 
-Every state transition on the verification container (`destination_verifications`) and individual factual fields (`field_statuses`) is governed by an explicit authorization rule, invariant checks, and side effects.
+The following authoritative transition table defines every permissible transition across the verification container, in-memory/JSONB field statuses, and database `verification_records`:
 
-### 4.1 Container-Level State Transitions (`overall_status`)
-
-| Transition | From State | To State | Trigger Event | Permitted Roles | Preconditions & Guard Checks | Side Effects & Audit Emitted |
-| :---: | :--- | :--- | :--- | :--- | :--- | :--- |
-| **T-1** | `unverified` | `in_review` | `POST /assign` | `curator`, `super_admin` | Destination exists; assigned curator is an active `curator` or `super_admin`. | Sets `assigned_curator_id`; records `audit_log('verification.assign')`. |
-| **T-2** | `in_review` | `partially_verified` | `POST /verify-field` | `curator`, `super_admin` | At least 1 field certified as `verified`; zero fields `disputed`. | Updates `last_audited_at`; records `audit_log('verification.field_verify')`. |
-| **T-3** | `in_review` | `verified` | `POST /verify-field` | `curator`, `super_admin` | All 4 core fields (`location_coordinates`, `opening_hours`, `entry_fees`, `governing_authority`) certified `verified`. | Sets `last_audited_at`; sets `next_audit_due_at` (minimum of field `valid_until` values). |
-| **T-4** | Any | `flagged` | Safety Dispute / Moderation Flag | `moderator`, `super_admin` | Critical safety advisory disputed or formal moderation notice recorded. | Emits `audit_log('verification.flagged')`; surfaces public safety alert banner. |
-| **T-5** | `verified` | `needs_update` | Content Drift on PATCH | Automated Service Trigger | Editor updated destination field; SHA-256 snapshot hash mismatch detected. | Downgrades field to `needs_update`; recomputes `overall_status`; logs `audit_log('destination.field_drift')`. |
-| **T-6** | `verified` | `needs_update` | Scheduled Expiry | Background Audit Cron | Field `valid_until < CURRENT_TIMESTAMP`. | Downgrades field to `needs_update`; updates queue triage priority. |
-| **T-7** | `needs_update` | `in_review` | `POST /assign` or Re-Review | `curator`, `super_admin` | Updated evidence or field correction submitted for review. | Reopens queue item; preserves prior historical audit records. |
-
-### 4.2 Field-Level State Transitions (`field_statuses[field]`)
-
-| Transition | From State | To State | Permitted Roles | Guard Conditions | Invariant Guarantees |
-| :---: | :--- | :--- | :--- | :--- | :--- |
-| **F-1** | `unverified` | `in_review` | `curator`, `super_admin` | Destination container is `in_review`. | Field status updated to `in_review`. |
-| **F-2** | `in_review` | `verified` | `curator`, `super_admin` | **Four-Eyes Guard**: `actor.id !== destination.created_by` AND `actor.id !== evidence.submitted_by`. | Appends `VerificationRecord`; captures SHA-256 canonical snapshot hash; sets `valid_until`. |
-| **F-3** | `in_review` | `disputed` | `curator`, `super_admin` | Mandatory dispute justification note (minimum 10 characters). | Appends `VerificationRecord` with `status: 'disputed'`; prior verified records preserved. |
-| **F-4** | `verified` | `needs_update` | Automated System | Target field in `destinations`, `destination_locations`, or `destination_opening_hours` changed. | Hash comparison mismatch; field status reset to `needs_update`; other fields untouched. |
-| **F-5** | `disputed` | `in_review` | `contributor`, `curator` | Contributor submits revised data or supporting documentation. | Prior dispute preserved in audit history; field status reset to `in_review`. |
+| # | Current State | Target State | Scope | Trigger / Endpoint | Authorized Actor | Preconditions & Guard Checks | Emitted Audit Action | Historical Record Behavior |
+| :-: | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **TR-01** | `[*] / None` | `unverified` | Container | `destination.create` | `contributor`, `curator`, `super_admin` | Destination draft created. Initial container inserted. | `destination.create` | No `VerificationRecord` appended. |
+| **TR-02** | `unverified` | `in_review` | Container | `POST /assign` | `curator`, `super_admin` | Destination exists; curator account is active. | `verification.assign` | No `VerificationRecord` appended. |
+| **TR-03** | `unverified` | `in_review` | Field (JSONB) | `POST /assign` | `curator`, `super_admin` | Container transitions to `in_review`. | `verification.assign` | No `VerificationRecord` appended. |
+| **TR-04** | `in_review` | `verified` | Field & Record | `POST /verify-field` | `curator`, `super_admin` | Evidence attached if mandatory; Four-eyes check (`actor.id !== evidence.submittedBy`); Snapshot hash computed. | `verification.field_verify` | **Appends `VerificationRecord`** (`status: 'verified'`, `hash`, `valid_until`). |
+| **TR-05** | `in_review` | `partially_verified` | Container | `POST /verify-field` | `curator`, `super_admin` | At least 1 field certified `verified`; core fields < 4; 0 fields `disputed`. | `verification.field_verify` | Driven by field certifications. |
+| **TR-06** | `in_review` / `partially_verified` | `verified` | Container | `POST /verify-field` | `curator`, `super_admin` | All 4 core fields certified `verified`; 0 fields `needs_update` or `disputed`. | `verification.field_verify` | Driven by field certifications. |
+| **TR-07** | `in_review` / `verified` | `disputed` | Field & Record | `POST /dispute-field` | `curator`, `super_admin`, Destination Author | Dispute justification notes provided (min 10 chars); Author permitted to self-dispute. | `verification.field_dispute` | **Appends `VerificationRecord`** (`status: 'disputed'`). Prior verified records preserved. |
+| **TR-08** | Any | `flagged` | Container | `POST /dispute-field` OR Moderator Flag | `curator`, `moderator`, `super_admin` | Safety advisory disputed OR active moderator safety report received. | `verification.flagged` | Container marked `flagged`. Public safety warning activated. |
+| **TR-09** | `verified` | `needs_update` | Field & Record | Automated Content Drift on `PATCH /destinations/:id` | Task 12.2 Service Trigger | Destination update modifies certified field; SHA-256 canonical hash mismatch detected. | `destination.field_drift` | **Appends `VerificationRecord`** (`status: 'needs_update'`). Previous records preserved. |
+| **TR-10** | `verified` / `partially_verified` | `needs_update` | Container | Automated Content Drift on `PATCH` | Task 12.2 Service Trigger | At least one certified field downgraded to `needs_update` due to hash drift. | `destination.field_drift` | Driven by field drift. |
+| **TR-11** | `verified` | `needs_update` | Field (Query-Time / Cron) | Expiration Trigger | Automated Read / Cron | `valid_until IS NOT NULL` AND `valid_until < CURRENT_TIMESTAMP`. | `verification.field_expired` | Dynamic read evaluation; cron appends record on maintenance cycle. |
+| **TR-12** | `disputed` / `needs_update` | `in_review` | Field (JSONB) | Content Resubmission / Curator Re-Audit | `contributor`, `curator`, `super_admin` | Author submits revised content via PATCH or curator attaches fresh evidence. | `verification.reopened` | No record appended; status reset to `in_review` in JSONB map. |
+| **TR-13** | `flagged` | `in_review` | Container | Formal Dispute Resolution | `curator`, `moderator`, `super_admin` | Critical safety report resolved or disputed data corrected. | `verification.dispute_resolved` | Container re-evaluated via algorithm. |
 
 ---
 
-## 5. Anti-Self-Approval Enforcement (Four-Eyes Principle)
-
-To eliminate collusion, self-promotion, and unchecked errors, My Travelroad enforces the **Four-Eyes Principle**:
-
-```
-                                ANTI-SELF-APPROVAL RULE
-                                
-   Contributor / Curator A creates draft destination (A is Author)
-   ───────────────────────────────────────────────────────────────
-   Curator A attempts to call POST /admin/verification/:id/verify-field
-   
-   EVALUATION:
-   IF (actor.accountId === destination.createdBy) THEN
-       REJECT with 403 Forbidden (Code: SELF_VERIFICATION_PROHIBITED)
-       Message: "Curators cannot verify or certify destinations they authored."
-   END IF
-   
-   RESULT:
-   Must be audited and certified by independent Curator B or Super Admin C.
-```
+## 5. Separation-of-Duties & Four-Eyes Policy
 
 ### 5.1 Enforced Separation Rules
 
-1. **Rule 1 — Author Verification Prohibition**:
-   `actor.accountId !== destination.createdBy`  
-   An author (contributor or curator) who created the destination record is permanently prohibited from certifying any of its fields.
-2. **Rule 2 — Submitter Evidence Certification Prohibition**:
-   `actor.accountId !== evidence.submittedBy`  
-   A curator who uploaded an evidence document (e.g. self-signed affidavit or surveyor track) cannot be the sole certifying authority for a fact substantiated by that evidence.
-3. **Rule 3 — Assignment Neutrality**:
-   A curator cannot assign themselves (`curatorId = actor.accountId`) to a destination that they authored. The API rejects self-assignment with `403 FORBIDDEN_ACCESS`.
-4. **Rule 4 — Super Admin Policy**:
-   Super Admins have platform-wide oversight, but the four-eyes rule remains binding: if a Super Admin created a destination draft, another Super Admin or independent Curator must execute the certification.
+1. **Rule 1 — Evidence Submitter Certification Prohibition (Natively Enforced)**:
+   `actor.accountId !== evidence.submittedBy`
+   A curator who uploaded an evidence document (e.g. surveyor GPS track, gazette scan, or self-signed affidavit) CANNOT certify a factual claim substantiated by that evidence. Violation returns `403 Forbidden` (`SELF_VERIFICATION_PROHIBITED`).
+2. **Rule 2 — Author Self-Dispute Permission**:
+   An author IS permitted to call `POST /api/v1/admin/verification/:destinationId/dispute-field` on their own destination. Self-disputing signals that submitted data contains errors and triggers re-audit without granting self-approval powers.
+3. **Rule 3 — Author Self-Certification Prohibition (Future Schema Dependency)**:
+   A destination author MUST NOT certify facts on their own destination. Because `destinations` in Stage A lacks a `created_by` column, this remains an **unresolved schema dependency** requiring future migration before database-level enforcement is active.
+4. **Rule 4 — Super Admin Governance & Break-Glass**:
+   Super Admins are bound by the Four-Eyes Principle during routine operations. Emergency override requires passing `breakGlassOverride: true` and `breakGlassRationale` (minimum 50 characters), which emits a high-priority `SECURITY_ALERT` audit log.
 
 ---
 
@@ -157,54 +147,72 @@ Evidentiary assets are classified as **Confidential Verification Artifacts**.
 
 ### 6.1 Upload & Ingestion Controls
 1. **Presigned Ticket Authentication**:
-   - Callers invoke an authenticated ticket generation endpoint. The ticket is bound to `actor.accountId`, `destinationId`, expected file size, and permitted MIME types (`image/jpeg`, `image/png`, `image/webp`, `application/pdf`, `application/gpx+xml`).
-   - S3/R2 direct uploads write to an isolated `verification-evidence/` prefix with Object Lock / Versioning enabled.
-2. **Atomic Ingestion**:
-   - The API verifies that `actualObjectSize === ticket.fileSizeBytes` and `actualObjectSize <= 25MB`.
-   - The S3 `VersionId`, `ETag`, and `ChecksumSHA256` are permanently bound to the `verification_evidence` row.
+   - Tickets are stored ephemeral in Redis (`upload_ticket:{id}`) with 15-minute TTL.
+   - Bound to `actor.accountId`, `destinationId`, expected file size (max 25MB), and permitted MIME types (`image/*`, `application/pdf`, `application/gpx+xml`).
+2. **Atomic Single-Use Check**:
+   - Ingestion API executes `GETDEL upload_ticket:{id}`.
+   - S3 `HeadObject` validates object size, MIME type, and captures `ETag` and `VersionId`.
+   - Inserts 9 persisted fields into `verification_evidence` in PostgreSQL.
 
-### 6.2 Coordinate Leakage Prevention on Restricted Destinations
-- If an evidentiary file (e.g. GPX track or field survey sheet) contains raw coordinates for a destination flagged `is_restricted = true`:
-  - The evidence record is marked `isRestricted = true`.
-  - Evidence files are strictly excluded from all public API endpoints.
-  - Public location endpoints (`GET /api/v1/destinations/:slug/location`) continue to project only masked centroids or NULL coordinates via the database view `v_public_destination_locations`.
+### 6.2 Restricted Destination Coordinate Sequestration
+- Evidence files (e.g. raw GPX tracks) for ecologically restricted destinations (`is_restricted = true`) are strictly internal.
+- Presigned download URLs are restricted exclusively to `curator` and `super_admin`.
+- Public APIs never expose evidence URLs, document IDs, or unmasked coordinates.
 
 ---
 
-## 7. Immutable Audit Trail & Non-Repudiation Architecture
+## 7. Mandatory Evidence Strictness Policy
+
+While `verification_records.evidence_id` is defined as nullable (`evidence_id UUID NULL`) in PostgreSQL to support offline inspections, the application policy enforces strict evidence requirements:
+
+| Canonical Field | Evidence Policy | Allowed Exceptions & Requirements |
+| :--- | :--- | :--- |
+| `location_coordinates` | **MANDATORY** | No exceptions. Must cite `on_site_gps_track`, `field_survey_sheet`, or `official_website`. |
+| `entry_fees` | **MANDATORY** | No exceptions for paid sites. Must cite `department_circular`, `government_gazette`, or `official_website`. |
+| `governing_authority` | **MANDATORY** | No exceptions. Must cite `government_gazette` or `department_circular`. |
+| `safety_advisories` | **MANDATORY** | No exceptions. Must cite `department_circular`, `government_gazette`, or `curator_affidavit`. |
+| `historical_facts` | **MANDATORY** | No exceptions. Must cite `government_gazette`, `official_website`, or `curator_affidavit`. |
+| `opening_hours` | **Discretionary** | On-site physical audit permitted without evidence file only if `notes` contains detailed on-site audit rationale (min 30 chars). |
+| `accessibility` | **Discretionary** | On-site terrain inspection permitted without evidence file only if `notes` contains detailed inspection observations (min 30 chars). |
+| `contact_info` | **Discretionary** | Direct telephone/in-person verification permitted without evidence file only if `notes` records contact timestamp and official officer name (min 30 chars). |
+
+---
+
+## 8. Immutable Audit Trail & Non-Repudiation Architecture
 
 Every verification action produces an immutable audit record in PostgreSQL.
 
-### 7.1 Mandatory Audit Log Mapping
+### 8.1 Mandatory Audit Log Mapping
 
 | Operational Action | Emitted `audit_logs.action` | Entity Type | Telemetry Snapshot Scope |
 | :--- | :--- | :--- | :--- |
 | Assign Curator | `verification.assign` | `verification` | `previousCuratorId`, `newCuratorId`, `destinationId` |
-| Attach Evidence | `verification.evidence_attach` | `verification` | `evidenceId`, `evidenceType`, `sourceOrganization`, `documentRef` |
+| Attach Evidence | `verification.evidence_attach` | `verification` | `evidenceId`, `evidenceType`, `sourceOrganization`, `officialReferenceCode` |
 | Verify Field | `verification.field_verify` | `verification` | `field`, `confidenceLevel`, `evidenceId`, `snapshotHash`, `validUntil` |
 | Dispute Field | `verification.field_dispute` | `verification` | `field`, `disputeNotes`, `previousStatus` |
-| Automated Drift Detected | `destination.field_drift` | `destination` | `field`, `previousHash`, `newHash`, `statusChange` |
-| Scheduled Expiry Flagged | `verification.field_expired` | `verification` | `field`, `expiredAt`, `scheduledReauditDue` |
+| Content Drift Invalidation | `destination.field_drift` | `destination` | `field`, `previousHash`, `newHash`, `statusChange` |
+| Expiration Downgrade | `verification.field_expired` | `verification` | `field`, `expiredAt`, `scheduledReauditDue` |
 
-### 7.2 Database Transaction & Fail-Closed Guarantee
+### 8.2 Database Transaction & Fail-Closed Guarantee
 All verification mutations are wrapped in database transactions (`$transaction`):
 1. Insert into `verification_records`.
 2. Update JSONB `field_statuses` and `overall_status` on `destination_verifications`.
 3. Insert into `audit_logs` and `audit_log_telemetry`.
-4. **Fail-Closed Security**: If any step (including audit logging) fails, the entire transaction rolls back. No unrecorded verification or un-audited state change can persist in PostgreSQL.
+4. **Fail-Closed Security**: If any step (including audit logging) fails, the entire transaction rolls back fail-closed.
 
 ---
 
-## 8. Error Codes & Rejection Taxonomy
+## 9. Error Codes & Rejection Taxonomy
 
 | Error Code | HTTP Status | Description & Security Context |
 | :--- | :---: | :--- |
 | `AUTHENTICATION_REQUIRED` | `401` | Missing, expired, or invalid Bearer access token. |
-| `FORBIDDEN_ACCESS` | `403` | Caller role lacks permission for the verification endpoint (e.g. traveler or contributor attempting to access curator queue). |
-| `SELF_VERIFICATION_PROHIBITED` | `403` | Violation of the Four-Eyes Principle. Author or evidence submitter attempted to verify own submission. |
+| `FORBIDDEN_ACCESS` | `403` | Caller role lacks permission for the verification endpoint. |
+| `SELF_VERIFICATION_PROHIBITED` | `403` | Four-Eyes Principle violation. Submitter attempted to certify fact citing own evidence. |
 | `EMAIL_VERIFICATION_REQUIRED` | `403` | Account is in `pending_verification` state. Mutations are barred. |
 | `RESOURCE_NOT_FOUND` | `404` | Destination or verification container does not exist. |
 | `EVIDENCE_NOT_FOUND` | `404` | Referenced `evidenceId` does not exist or does not belong to this destination. |
+| `EVIDENCE_REQUIRED` | `400` | Mandatory evidence missing for field requiring documentary proof. |
 | `INVALID_FIELD_SELECTION` | `400` | Target field is not one of the 8 canonical fields defined in `ck_records_field`. |
 | `DISPUTE_NOTES_REQUIRED` | `400` | Attempted to dispute a field without providing minimum required justification notes. |
 | `VERIFICATION_CONFLICT` | `409` | Concurrent verification conflict or state machine transition violation. |
@@ -212,6 +220,6 @@ All verification mutations are wrapped in database transactions (`$transaction`)
 
 ---
 
-## 9. Verification & Compliance Sign-off
+## 10. Verification & Compliance Sign-off
 
-This authorization matrix strictly enforces the principle of least privilege, eliminates single-operator collusion risks via the four-eyes rule, protects confidential evidentiary documents, and guarantees non-repudiation across all factual certification workflows in My Travelroad.
+This authorization matrix strictly enforces least privilege, separates moderation from verification, identifies the destination authorship schema dependency, and defines comprehensive controls for Task 12.1-R1.
