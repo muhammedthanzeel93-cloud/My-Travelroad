@@ -1,6 +1,6 @@
 # Destination Verification Architecture & Workflow Specification
 
-**Document Version:** 1.7.0 (Task 12.1-R7 TR-13 Transition Semantics & Error Mapping)
+**Document Version:** 1.8.0 (Task 12.1-R8 Complete TR-13 Aggregate Exit States in State Machine Diagram)
 **Phase:** Stage A Production Core
 **Domain:** Destination Verification, Fact Auditing & Evidentiary Proof
 **Reference Schema:** `prisma/schema.prisma`, `prisma/migrations/20261114000003_phase3_verification_audit/migration.sql`
@@ -69,7 +69,7 @@ The `flagged` container status can be triggered by two separate and independent 
 >    - **Phase 1 (Target Field Resolution)**: The target field dispute successfully resolves (`field_statuses[targetField]` transitions to `'in_review'` or `'verified'`) without error upon valid curator submission.
 >    - **Phase 2 (Container Status Evaluation)**: Following target field resolution, the container status is evaluated against `updatedFieldStatuses`. If `moderationFlagActive === true` or any field in `updatedFieldStatuses` remains disputed (`any(fieldStatus === 'disputed' for fieldStatus in updatedFieldStatuses)`), the container `overall_status` **MUST REMAIN `'flagged'`**.
 >    - **Error-Code Separation**: The error code `409 ACTIVE_MODERATION_FLAG_EXISTS` is returned strictly if an operation attempts to bypass or clear an active moderation safety hold; it is **never** returned merely because another verification field remains disputed. Conversely, `409 VERIFICATION_CONFLICT` applies if an operation attempts an invalid container-level status override while verification fields remain disputed in `updatedFieldStatuses`. Normal curator dispute resolution succeeds (HTTP 200) and updates the field while the container remains `flagged`.
->    - Only when BOTH `moderationFlagActive === false` AND zero fields remain disputed in `updatedFieldStatuses` may the container exit `'flagged'` and recompute its aggregate status.
+>    - Only when BOTH `moderationFlagActive === false` AND zero fields remain disputed in `updatedFieldStatuses` may the container exit `'flagged'` and transition to its recomputed aggregate status (`verified`, `partially_verified`, `needs_update`, or `in_review` via `ComputeOverallVerificationStatus`).
 > 4. **The TR-14 Moderation Release Guard**: A moderator releasing a moderation safety flag (TR-14) **MUST NOT** clear an active verification factual dispute. If ANY field remains disputed (`any(fieldStatus === 'disputed' for fieldStatus in fieldStatuses)`), the container `overall_status` **MUST REMAIN `'flagged'`**.
 > 5. **Dual-Resolution Invariant**: A destination flagged exits `'flagged'` if and only if **both** independent safety hold conditions are cleared:
 >    - `moderationFlagActive == FALSE` (TR-14), AND
@@ -280,6 +280,7 @@ Algorithm: ComputeOverallVerificationStatus(fieldStatuses, validUntilMap, modera
 > **Post-Resolution Evaluation & Error Decoupling**:
 > Following a TR-13 curator field resolution, `ComputeOverallVerificationStatus` is evaluated with `updatedFieldStatuses` (the map after target field resolution).
 > - If Step 1 returns `'flagged'` (because `moderationFlagActive == TRUE`), or Step 2 returns `'flagged'` (because another field in `updatedFieldStatuses` is `'disputed'`), leaving the container in `'flagged'` is the **expected deterministic aggregate result**, not an application error. The field resolution operation completes successfully (HTTP 200).
+> - When zero fields are disputed and the moderation flag is inactive, the container exits `'flagged'` into its recomputed aggregate status, which evaluates to exactly one of the four operational aggregate states: `'verified'` (all core verified, zero expired), `'partially_verified'` (1+ verified, core < 4, zero expired), `'needs_update'` (expired or drifted facts present), or `'in_review'` (pending verification audit).
 > - Explicit error codes (`409 ACTIVE_MODERATION_FLAG_EXISTS` or `409 VERIFICATION_CONFLICT`) are emitted only if an API request explicitly attempts an invalid container-level transition or attempts to clear a hold that the caller lacks jurisdiction to modify.
 
 ---
@@ -304,7 +305,7 @@ The following table is the single authoritative specification governing all life
 | **TR-10** | `verified` / `partially_verified` | `needs_update` | Container | Automated Content Drift on `PATCH /admin/destinations/:id` | Task 12.2 Service Trigger | At least one certified field downgraded to `needs_update` due to administrative update hash drift. | `destination.field_drift` | Driven by field drift. |
 | **TR-11** | `verified` | `needs_update` | Field (Query-Time / Cron) | Expiration Trigger | Automated Read / Cron | `valid_until IS NOT NULL` AND `valid_until < CURRENT_TIMESTAMP`. | `verification.field_expired` | Dynamic read evaluation; cron appends record on maintenance cycle. |
 | **TR-12** | `disputed` / `needs_update` | `in_review` | Field (JSONB) | Fresh Evidence / Curator Re-Audit Assignment | `curator`, `super_admin` | Fresh evidence attached or queue item reassigned for re-audit. | `verification.reopened` | No record appended; status reset to `in_review` in JSONB map. |
-| **TR-13** | `flagged` | `in_review` / computed | Field (JSONB) & Container | Verification Dispute Resolution (`curator`, `super_admin`) | `curator`, `super_admin` | **Two-Phase Operation**: 1) Target field dispute successfully resolved by authorized curator; field updates in JSONB map (`field_statuses[targetField]` transitions to `'in_review'` or `'verified'`). 2) Container re-evaluated against `updatedFieldStatuses`: remains `flagged` if `moderationFlagActive === true` or any field in `updatedFieldStatuses` remains disputed. **Error Mapping**: `409 ACTIVE_MODERATION_FLAG_EXISTS` returned only if an operation attempts to clear a moderation-originated flag; `409 VERIFICATION_CONFLICT` returned only if an operation attempts an invalid container-level status override while verification disputes remain. Exits `flagged` if and only if moderation flag is inactive AND zero fields remain disputed in `updatedFieldStatuses`. | `verification.dispute_resolved` | Field updated in JSONB map. Container re-evaluated via aggregate algorithm; exits `flagged` only if moderation flag is inactive AND zero fields remain disputed after resolution. |
+| **TR-13** | `flagged` | `in_review` / `verified` / `partially_verified` / `needs_update` (computed) | Field (JSONB) & Container | Verification Dispute Resolution (`curator`, `super_admin`) | `curator`, `super_admin` | **Two-Phase Operation**: 1) Target field dispute successfully resolved by authorized curator; field updates in JSONB map (`field_statuses[targetField]` transitions to `'in_review'` or `'verified'`). 2) Container re-evaluated against `updatedFieldStatuses`: remains `flagged` if `moderationFlagActive === true` or any field in `updatedFieldStatuses` remains disputed. **Error Mapping**: `409 ACTIVE_MODERATION_FLAG_EXISTS` returned only if an operation attempts to clear a moderation-originated flag; `409 VERIFICATION_CONFLICT` returned only if an operation attempts an invalid container-level status override while verification disputes remain. Exits `flagged` if and only if moderation flag is inactive AND zero fields remain disputed in `updatedFieldStatuses`, transitioning to `verified`, `partially_verified`, `needs_update`, or `in_review` via `ComputeOverallVerificationStatus`. | `verification.dispute_resolved` | Field updated in JSONB map. Container re-evaluated via aggregate algorithm; exits `flagged` into recomputed status (`verified`, `partially_verified`, `needs_update`, or `in_review`) only if moderation flag is inactive AND zero fields remain disputed after resolution. |
 | **TR-14** | `flagged` | `in_review` / computed | Container (Moderation Lock) | Moderation Safety Flag Release (Moderation Domain Event / Interlock) | `moderator` (Moderation Domain Event; NOT Module G) | Moderation incident/ticket resolved in moderation subsystem. **Dual-Flag Guard**: If any field in `field_statuses` is `disputed` (`any(fieldStatus === 'disputed' for fieldStatus in fieldStatuses)`), container MUST REMAIN `flagged` until curator resolves dispute via TR-13. | `moderation.flag_released` | Moderation safety lock released. Container re-evaluated via algorithm; exits `flagged` only if zero fields remain disputed. |
 
 ### 4.2 State Machine Diagram (Unified Container & Field Flow)
@@ -334,16 +335,23 @@ stateDiagram-v2
         verified --> flagged : Moderation Safety Action (Future Integration TR-08)
         partially_verified --> flagged : Moderation Safety Action (Future Integration TR-08)
         flagged --> flagged : Target Field Resolved (TR-13 Field Scope)\n[Field status updated in JSONB; container remains flagged if Moderation Flag Active OR Other Field Disputed]
-        flagged --> in_review : Container Status Recomputed (TR-13 Container Scope)\n[Condition: Moderation Flag Inactive AND Zero Fields Disputed After Resolution]
+        flagged --> verified : All Core Facts Verified (TR-13 Container Exit)\n[Condition: Moderation Inactive, Zero Disputed, 4 Core Verified, Zero Expired]
+        flagged --> partially_verified : Partial Facts Verified (TR-13 Container Exit)\n[Condition: Moderation Inactive, Zero Disputed, Core < 4, Zero Expired]
+        flagged --> needs_update : Stale or Drifted Facts (TR-13 Container Exit)\n[Condition: Moderation Inactive, Zero Disputed, Needs-Update Count > 0]
+        flagged --> in_review : Pending Verification Audit (TR-13 Container Exit)\n[Condition: Moderation Inactive, Zero Disputed, In-Review Count > 0]
         flagged --> in_review : Moderation Flag Release (TR-14)\n[Guard: Blocked if Any Field Disputed]
     }
 ```
 
 **Two-Phase Semantics of TR-13 in `flagged` State:**
-1. **Target Field Resolution (Field Scope)**: When a curator resolves a factual dispute on a destination currently in `flagged` status, the specific field status in `field_statuses` successfully transitions from `'disputed'` to `'in_review'` or `'verified'`. This field-level operation succeeds unconditionally for authorized curators (represented as the self-transition on `flagged`).
-2. **Container Status Recomputation (Container Scope)**: Following field resolution, the container status is evaluated against `updatedFieldStatuses`:
-   - If `moderationFlagActive === true` or any other field in `updatedFieldStatuses` remains `'disputed'`, the container **remains in `flagged`**.
-   - If both the moderation flag is inactive AND zero fields remain disputed in `updatedFieldStatuses`, the container successfully exits `flagged` (transitioning to `in_review` or its computed aggregate status via `ComputeOverallVerificationStatus`).
+1. **Target Field Resolution (Field Scope)**: When a curator resolves a factual dispute on a destination currently in `flagged` status, the specific field status in `field_statuses` successfully transitions from `'disputed'` to `'in_review'` or `'verified'`. This field-level operation succeeds unconditionally for authorized curators (represented by the self-transition `flagged --> flagged`).
+2. **Container Status Recomputation (Container Scope)**: Following target field resolution, the container status is evaluated against `updatedFieldStatuses` via `ComputeOverallVerificationStatus`:
+   - **Holds Active (Container Remains `flagged`)**: If `moderationFlagActive === true` or any other field in `updatedFieldStatuses` remains `'disputed'`, the container **remains in `'flagged'`** (represented by the self-transition `flagged --> flagged`).
+   - **All Holds Cleared (Container Exits `'flagged'`)**: If `moderationFlagActive === false` AND zero fields remain disputed in `updatedFieldStatuses`, the container exits `'flagged'` into its deterministic computed aggregate status:
+     - `flagged --> verified`: When all 4 core fields are certified `'verified'` and zero certified fields have expired or drifted (`coreVerifiedCount == 4 && needsUpdateCount == 0`).
+     - `flagged --> partially_verified`: When at least 1 field is verified, core fields < 4, and zero certified fields have expired or drifted (`verifiedCount > 0 && coreVerifiedCount < 4 && needsUpdateCount == 0`).
+     - `flagged --> needs_update`: When at least one certified field has expired or drifted (`needsUpdateCount > 0`).
+     - `flagged --> in_review`: When zero certified facts exist or remaining fields are awaiting initial curator verification (`in_review`).
 
 ---
 
@@ -491,7 +499,7 @@ Consider a destination where both `entry_fees` and `opening_hours` are disputed:
 | **Moderation flag active, verification disputes clear** | ⚠️ Active (`true`) | ❌ None (zero disputed fields) | `flagged` | Factual verifications are clear, but active moderation safety hold persists. Step 1 of `ComputeOverallVerificationStatus` locks container to `flagged`. Any attempt to clear the container via verification routes is rejected with `ACTIVE_MODERATION_FLAG_EXISTS`. |
 | **Both moderation flag and verification dispute active** | ⚠️ Active (`true`) | ⚠️ `safety_advisories` is `'disputed'` | `flagged` | Both safety holds active; distinct reasons preserved. Curator resolves target field successfully, but container remains `flagged` due to both holds. Attempting to clear the moderation hold returns `ACTIVE_MODERATION_FLAG_EXISTS`. |
 | **Two fields disputed; curator resolves one; another remains disputed; moderation flag is inactive** | ❌ Inactive (`false`) | ⚠️ 1 resolved, 1 disputed (e.g. `entry_fees` resolved, `opening_hours` disputed) | `flagged` | Curator resolves `entry_fees` successfully (HTTP 200). Check against `updatedFieldStatuses` detects `opening_hours` remains disputed. Container remains `flagged`. No active moderation flag error reported. Invalid container override rejected with `VERIFICATION_CONFLICT`. |
-| **Both moderation flag released and all verification disputes resolved** | ❌ Inactive (`false`) | ❌ None (zero disputed fields in `updatedFieldStatuses`) | **Recomputed Aggregate Status** | Both independent safety holds are cleared (`moderationFlagActive == FALSE` and zero disputed fields). Container exits `flagged` and evaluates aggregate status via standard rules (`verified`, `partially_verified`, `needs_update`, or `in_review`). |
+| **Both moderation flag released and all verification disputes resolved** | ❌ Inactive (`false`) | ❌ None (zero disputed fields in `updatedFieldStatuses`) | **Recomputed Aggregate Status** (`verified`, `partially_verified`, `needs_update`, or `in_review`) | Both independent safety holds are cleared (`moderationFlagActive == FALSE` and zero disputed fields). Container exits `flagged` and evaluates aggregate status via standard rules: `verified` (all core verified, zero expired), `partially_verified` (1+ verified, core < 4), `needs_update` (expired/drifted present), or `in_review` (pending certification). |
 
 ### 8.2 Public Verification Response Projection
 When `overall_status == 'flagged'` (originating from a verification dispute, moderation safety flag, or both), public consumers receive a sanitized summary with all verified badges suppressed:
@@ -561,10 +569,10 @@ When no safety flags are active, public consumers receive the standard verified 
 
 ## 10. Summary & Sign-off
 
-This architectural workflow directly aligns with the actual Stage A database schema, eliminates all unsupported schema and route assumptions, establishes one authoritative lifecycle state machine, and specifies complete security boundaries for Task 12.1-R7:
+This architectural workflow directly aligns with the actual Stage A database schema, eliminates all unsupported schema and route assumptions, establishes one authoritative lifecycle state machine, and specifies complete security boundaries for Task 12.1-R8:
 1. Distinct separation between verification-originated safety disputes and moderation-originated safety flags.
 2. Two-phase TR-13 semantics separating target field resolution (which succeeds unconditionally for authorized curators) from container aggregate status evaluation.
-3. Updated Mermaid state diagram distinguishing field-level dispute resolution (self-transition on `flagged`) from container exit to `in_review`.
+3. Updated Mermaid state diagram comprehensively representing all four container aggregate exit states (`verified`, `partially_verified`, `needs_update`, `in_review`) alongside the field resolution self-transition on `flagged`.
 4. Dedicated TR-14 moderation release event with generalized dual-resolution guards across all 8 canonical fields (`any(fieldStatus === 'disputed' for fieldStatus in fieldStatuses)`).
 5. Disentangled error-code mapping between `ACTIVE_MODERATION_FLAG_EXISTS` (moderation hold bypass) and `VERIFICATION_CONFLICT` (invalid container transition with remaining disputes).
 6. Comprehensive documentation of multi-field dispute partial resolution (`entry_fees` and `opening_hours`).
