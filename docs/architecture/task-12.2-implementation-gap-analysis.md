@@ -2,42 +2,42 @@
 
 ## 1. Executive Summary
 
-This document establishes the official Design-to-Code Gap Analysis for **Task 12.2: Verification Backend Foundation**. It compares the approved Stage A Destination Verification architecture (`docs/architecture/destination-verification-workflow.md` v1.9.0 and `docs/architecture/destination-verification-authorization-matrix.md` v1.9.0, finalized in baseline commit `41b681f1a973a19a1d3e2a349c2c45c5d99b98b5`) against the current production codebase of My Travelroad (`muhammedthanzeel93-cloud/My-Travelroad` on branch `feat/task-12-destination-verification`).
+This document establishes the official Design-to-Code Gap Analysis for **Task 12.2: Verification Backend Foundation**. It systematically evaluates the approved Stage A Destination Verification architecture (`docs/architecture/destination-verification-workflow.md` v1.9.0 and `docs/architecture/destination-verification-authorization-matrix.md` v1.9.0, established in Task 12.1-R9 baseline commit `41b681f1a973a19a1d3e2a349c2c45c5d99b98b5`) against the current production codebase of My Travelroad (`muhammedthanzeel93-cloud/My-Travelroad` on branch `feat/task-12-destination-verification`).
 
 ### 1.1 Scope and Execution Boundaries
 In strict adherence to the project execution directives:
 - **Phase 1 Only:** This deliverable is documentation-only.
 - **Zero Schema Modifications:** `prisma/schema.prisma` remains completely unmodified in this phase.
-- **Zero Database Migrations:** No migration files are created or applied to PostgreSQL.
+- **Zero Database Migrations:** No migration files or SQL DDL statements are created or applied to PostgreSQL.
 - **Zero Backend Routes or Services:** No verification endpoints, service methods, or business logic are introduced in this phase.
 - **Stopping Invariant:** Phase 2 implementation will not begin until this gap analysis is formally reviewed and approved.
 
 ### 1.2 Summary of Readiness Metrics
-An exhaustive evaluation of the 43 discrete verification architectural requirements against current repository primitives yields the following readiness distribution:
+An exhaustive evaluation of the 45 discrete verification architectural requirements against current repository primitives yields the following readiness distribution:
 
 | Classification | Count | Percentage | Primary Architectural Areas |
 |---|---|---|---|
-| **`SUPPORTED`** | 14 | 32.6% | Core Prisma models (`destination_verifications`, `verification_evidence`, `verification_records`), RBAC middleware (`requireRole`), JWT/session authentication, discrete role definitions, fail-closed audit logging (`AuditLog`, `AuditLogTelemetry`), transaction patterns, evidence submitter self-approval prevention. |
-| **`PARTIALLY_SUPPORTED`** | 12 | 27.9% | Destination verification container JSONB field tracking, verification record fields, cascade deletion behavior, private coordinate protection, public API response projection, optimistic locking capabilities. |
-| **`NOT_SUPPORTED`** | 14 | 32.6% | Module G API endpoints (40–46), verification Zod schemas, verification domain types, verification service classes, 11 verification-specific error codes, direct S3/R2 presigned upload ticket validation engine, PostgreSQL append-only DB triggers. |
-| **`FUTURE_DEPENDENCY`** | 3 | 7.0% | Destination author Four-Eyes enforcement (`created_by` / `author_id` absent from `destinations`), dedicated moderation incident relation/flag system (`moderation_flag_active` absent from `destination_verifications`), public contributor claim submissions (Stage B/C). |
+| **`SUPPORTED`** | 10 | 22.2% | Core relational models (`destination_verifications`, `verification_evidence`, `verification_records`), RBAC middleware (`requireRole`), JWT/session authentication, discrete role boundaries, fail-closed audit log schema (`AuditLog`, `AuditLogTelemetry`), interactive transaction patterns, private coordinate privacy projection. |
+| **`PARTIALLY_SUPPORTED`** | 15 | 33.3% | Container JSONB field tracking, evidence submitter Four-Eyes check (schema-supported, runtime-unimplemented), verification record fields, cascade deletion behavior, assigned curator check, public API response projection, optimistic locking primitives (`updatedAt`), audit logging reuse (private method requiring extraction). |
+| **`NOT_SUPPORTED`** | 16 | 35.6% | Module G API endpoints (40–46), verification Zod schemas, verification domain types, verification service classes, 11 verification-specific error codes, direct S3/R2 presigned upload ticket validation engine, atomic content-drift integration in `DestinationService`, read-time expiration query engine. |
+| **`FUTURE_DEPENDENCY`** | 4 | 8.9% | Destination author Four-Eyes enforcement (`created_by` / `author_id` absent from `destinations`), moderation-originated safety flag system & interlock (external moderation domain), database-enforced append-only immutability vs. parent cascade deletion resolution, public contributor claim submissions (Stage B/C). |
 
 ```mermaid
-pie title Task 12.2 Readiness Distribution (43 Discrete Requirements)
-    "SUPPORTED" : 14
-    "PARTIALLY_SUPPORTED" : 12
-    "NOT_SUPPORTED" : 14
-    "FUTURE_DEPENDENCY" : 3
+pie title Task 12.2 Readiness Distribution (45 Discrete Requirements)
+    "SUPPORTED" : 10
+    "PARTIALLY_SUPPORTED" : 15
+    "NOT_SUPPORTED" : 16
+    "FUTURE_DEPENDENCY" : 4
 ```
 
 ---
 
 ## 2. Existing Implementation Inventory
 
-A rigorous source-code inspection of the repository was conducted to baseline the existing infrastructure against verification domain requirements.
+A source-code inspection of the repository was conducted to baseline the existing infrastructure against verification domain requirements.
 
 ### 2.1 Database Models and Schema (`prisma/schema.prisma`)
-The existing schema already contains foundational verification entity definitions established during Task 10/11 database modeling:
+The existing schema contains foundational verification entity definitions established during Task 10/11 database modeling:
 
 1. **`Destination` (`destinations`, lines 138–165):**
    - Core entity with `id` (UUID), `slug`, `title`, `shortDescription`, `fullDescription`, `primaryCategoryId`, `publicationStatus` (`draft`, `published`, `archived`), `createdAt`, `updatedAt`, `publishedAt`.
@@ -47,16 +47,17 @@ The existing schema already contains foundational verification entity definition
 2. **`DestinationVerification` (`destination_verifications`, lines 256–275):**
    - Unique 1:1 container with `id` (UUID), `destinationId` (UUID, unique), `overallStatus` (varchar(32), default `'unverified'`), `assignedCuratorId` (UUID, nullable), `lastAuditedAt` (timestamptz), `nextAuditDueAt` (timestamptz), `fieldStatuses` (JSONB, default `'{}'`), `curatorQueueNotes` (text), `createdAt`, `updatedAt`.
    - Relations: `destination` (FK with `onDelete: Cascade`), `assignedCurator` (FK to `Account` with `onDelete: SetNull`), `evidence` (`VerificationEvidence[]`), `records` (`VerificationRecord[]`).
-   - **Absence:** Lacks a dedicated `moderation_flag_active` boolean column or external moderation incident relation.
+   - **Absence:** Lacks dedicated moderation incident tracking.
 
 3. **`VerificationEvidence` (`verification_evidence`, lines 277–295):**
    - Attached proof records with `id` (UUID), `verificationId` (UUID, FK with `onDelete: Cascade`), `evidenceType` (varchar(50)), `documentUrl` (text, nullable), `sourceOrganization` (varchar(150)), `officialReferenceCode` (varchar(100), nullable), `notes` (text, nullable), `submittedBy` (UUID, FK to `Account` with `onDelete: Restrict`), `submittedAt` (timestamptz).
    - Relations: `verification` (`DestinationVerification`), `submitter` (`Account`), `records` (`VerificationRecord[]`).
+   - **Schema Capability:** `submittedBy` provides schema-level attribution of evidence ownership.
    - **Absence:** Lacks private S3/R2 object storage metadata columns (`storage_key`, `file_size_bytes`, `mime_type`, `checksum_sha256`, `version_id`).
 
 4. **`VerificationRecord` (`verification_records`, lines 297–320):**
    - Historical ledger entries with `id` (UUID), `verificationId` (UUID, FK with `onDelete: Cascade`), `destinationId` (UUID, FK with `onDelete: Cascade`), `field` (varchar(50)), `status` (varchar(32), default `'unverified'`), `verifiedBy` (UUID, FK to `Account` with `onDelete: Restrict`), `evidenceId` (UUID, nullable, FK with `onDelete: SetNull`), `verifiedValueSnapshotHash` (varchar(64), nullable), `confidenceLevel` (varchar(50)), `notes` (text, nullable), `timestamp` (timestamptz, default `now()`), `validUntil` (timestamptz, nullable).
-   - **Absence:** No database-level immutability triggers (`BEFORE UPDATE OR DELETE`) are currently installed in PostgreSQL; cascading deletions on parent `destinations` propagate downwards to delete historical records.
+   - **Cascade Deletion Behavior:** Has `onDelete: Cascade` referencing both `destinations` and `destination_verifications`.
 
 5. **`AuditLog` & `AuditLogTelemetry` (`audit_logs`, lines 347–381):**
    - Implements two-table audit logging architecture. `AuditLog` captures `actorAccountId`, `actorRole`, `action`, `entityType`, `entityId`, `timestamp`. `AuditLogTelemetry` captures `actorEmail`, `ipAddress` (inet), `userAgent`, `previousStateSnapshot` (JSONB), `newStateSnapshot` (JSONB), `contextNotes`, `retentionExpiresAt`, `isAnonymized`.
@@ -67,12 +68,13 @@ The existing schema already contains foundational verification entity definition
    - **Absence:** Does not mount `/admin/verification` (`Module G`).
 
 2. **Destination Service (`src/server/destinations/destination.service.ts`):**
-   - Production-tested service handling draft creation, metadata updates, publication lifecycle transitions (`publish`, `archive`), opening hours upsert, spatial radius/bounding-box search, 3-tier coordinate privacy projection, and transactional audit logging (`recordAuditLog`).
-   - **Absence:** Does not contain verification triage queue queries, curator assignment methods, evidence attachment methods, field-level verification/dispute logic, or the `ComputeOverallVerificationStatus` aggregate calculation engine.
+   - Production-tested service handling draft creation, metadata updates, publication lifecycle transitions (`publish`, `archive`), opening hours upsert, spatial radius/bounding-box search, 3-tier coordinate privacy projection, and transactional audit logging.
+   - **Audit Logging Visibility:** Line 40 defines `private async recordAuditLog(...)`. Because this method is `private` to `DestinationService`, it **cannot be called directly** by an external verification service without refactoring into a shared abstraction.
+   - **Content Drift Detection:** `updateDestination` (line 1058) and `upsertOpeningHours` (line 1335) update destination facts inside a transaction with pessimistic locking (`FOR UPDATE`), but **currently contain zero verification invalidation logic**. They do not query `destination_verifications`, do not compare snapshot hashes, and do not update `field_statuses`.
 
 3. **Authentication & Authorization Middleware (`src/server/middleware/`):**
    - `authenticate.ts`: Validates Bearer access tokens and HttpOnly session cookies via Redis token family tracking, attaching `AuthenticatedPrincipal` (`accountId`, `email`, `role`, `status`, `emailVerified`) to `req.auth`.
-   - `authorize.ts`: Enforces discrete RBAC via `requireRole(...allowedRoles)`. Strictly adheres to Zero Implicit Inheritance (no implicit `super_admin` bypass). Supports `requireEmailVerified()` and `requireAccountStatus()`.
+   - `authorize.ts`: Enforces discrete RBAC via `requireRole(...allowedRoles)`. Adheres to Zero Implicit Inheritance. Supports `requireEmailVerified()` and `requireAccountStatus()`.
    - `error-handler.ts`: Central Express error handling middleware parsing Zod validation errors, custom `AppError` instances, and Prisma exceptions into standardized JSON envelopes matching `api-architecture.md`.
 
 4. **Error Taxonomy (`src/server/errors/error-codes.ts`):**
@@ -87,101 +89,240 @@ The existing schema already contains foundational verification entity definition
 
 ## 3. Approved Workflow Requirements
 
-The approved workflow specifications established in Task 12.1 define the functional contract that Phase 2 backend services must satisfy:
+### 3.1 Complete Canonical Field Inventory (8 Facts vs. 4 Core Facts)
+The approved architecture (`docs/architecture/destination-verification-workflow.md` Section 3) defines **eight discrete canonical verification fields**. Each field is evaluated independently:
 
-### 3.1 Field-Level Scope & Verification Statuses
-Four canonical destination fields are subject to independent editorial verification:
-1. `location_coordinates`: PostGIS spatial point accuracy and physical ground-truth.
-2. `opening_hours`: Operating schedule, weekly timetables, and seasonal closures.
-3. `entry_fees`: Tariff policies, ticket pricing tiers, and foreign tourist differentials.
-4. `safety_advisories`: Hazard warnings, seasonal monsoon advisories, and terrain safety rules.
+| # | Canonical Field Identifier (`field`) | Underlying Target Data Model | Evidence Requirement | Mandatory / Recommended Validity TTL | Core vs. Non-Core Classification |
+| :---: | :--- | :--- | :--- | :--- | :--- |
+| **1** | `location_coordinates` | `destination_locations.coordinates`, altitude, accuracy | **Mandatory Evidence** (`on_site_gps_track`, `field_survey_sheet`, `official_website`) | Permanent (No mandatory expiry; NULL `validUntil` permitted) | **Core Fact** (Required for aggregate `verified` status) |
+| **2** | `opening_hours` | `destination_opening_hours.weeklySchedule`, seasonal | **Discretionary** (Evidence preferred; on-site inspection permitted) | **Recommended**: 12 Months (NULL permitted for `always_open`) | **Core Fact** (Required for aggregate `verified` status) |
+| **3** | `entry_fees` | `destination_opening_hours.feeStructure`, policy | **Mandatory Evidence** (`department_circular`, `government_gazette`, `official_website`) | **MANDATORY**: 12 Months (Fiscal tariff review; NULL permitted only if `free`) | **Core Fact** (Required for aggregate `verified` status) |
+| **4** | `governing_authority` | Legal custodian (Forest Dept, DTPC, ASI, Panchayat) | **Mandatory Evidence** (`government_gazette`, `department_circular`) | Permanent (No mandatory expiry; NULL `validUntil` permitted) | **Core Fact** (Required for aggregate `verified` status) |
+| **5** | `safety_advisories` | `destination_opening_hours.advisoryNote`, restrictions | **Mandatory Evidence** (`department_circular`, `government_gazette`, `curator_affidavit`) | **MANDATORY**: 6 Months (Pre-monsoon hazard review; NULL prohibited) | **Non-Core Fact** (Seasonal advisory; does not block initial `verified`, but forces `needs_update` if expired) |
+| **6** | `accessibility` | Physical accessibility, wheelchair/pathway info | **Discretionary** (On-site survey preferred; notes mandatory if omitted) | **Recommended**: 24 Months | **Non-Core Fact** (Optional fact) |
+| **7** | `contact_info` | Official phone numbers, email, managing office | **Discretionary** (Direct telephone/in-person check permitted) | **Recommended**: 12 Months | **Non-Core Fact** (Optional fact) |
+| **8** | `historical_facts` | Heritage background, monuments, ASI status | **Mandatory Evidence** (`government_gazette`, `official_website`, `curator_affidavit`) | Permanent (No mandatory expiry) | **Non-Core Fact** (Optional fact) |
 
-Each individual field exists in exactly one of five discrete states:
-- `unverified`: Baseline default upon destination creation or attribute mutation.
-- `in_review`: Curator assigned and evidentiary investigation actively in progress.
-- `verified`: Formally certified against authoritative evidence; within expiration validity.
-- `needs_update`: Flagged as stale due to time expiration (`validUntil < now()`) or community dispute.
-- `disputed`: Confirmed factual conflict or contested claim undergoing formal adjudication.
+#### Distinction Between Core Facts and Non-Core Facts
+- **The Core Facts:** Exactly four fields constitute the core verification threshold:
+  $$\text{coreFields} = [\text{'location\_coordinates'}, \text{'opening\_hours'}, \text{'entry\_fees'}, \text{'governing\_authority'}]$$
+- **Aggregate Threshold Behavior:**
+  - To attain the container-level aggregate status of `'verified'`, **all 4 core facts must be certified as `'verified'`** (`coreVerifiedCount == 4`), and zero certified facts may be expired (`needsUpdateCount == 0`).
+  - Non-core facts (`safety_advisories`, `accessibility`, `contact_info`, `historical_facts`) are optional: if they remain `'unverified'`, they **do not prevent** the container from reaching `'verified'`.
+  - However, if a non-core fact *has been verified* and subsequently expires (`validUntil < now()`), it transitions to `'needs_update'`, which **degrades the entire container** to `'needs_update'` (Step 9).
+  - Furthermore, if any field (core or non-core) is flagged as `'disputed'`, it **locks the entire container** to `'flagged'` (Step 2).
 
-### 3.2 Canonical Container Aggregate Algorithm (`ComputeOverallVerificationStatus`)
-The container status on `destination_verifications.overall_status` must be computed deterministically using the canonical ordered algorithm from `docs/architecture/destination-verification-workflow.md` Section 3.3:
+### 3.2 Canonical Aggregate Status Algorithm (`ComputeOverallVerificationStatus`)
+Container status on `destination_verifications.overall_status` must be computed deterministically using the approved Task 12.1-R9 ordered algorithm from `docs/architecture/destination-verification-workflow.md` Section 3.3:
 
 ```text
-Algorithm: ComputeOverallVerificationStatus(fieldStatuses, moderationFlagActive)
-  1. Check Moderation Flag:
-     If moderationFlagActive === true: Return 'flagged'
+Algorithm: ComputeOverallVerificationStatus(fieldStatuses, validUntilMap, moderationFlagActive)
+---------------------------------------------------------------------------------------------
+1. If moderationFlagActive IS TRUE:
+     RETURN 'flagged'   // Active moderation safety hold takes strict precedence
 
-  2. Check Disputed Fields:
-     If any field in fieldStatuses has status === 'disputed': Return 'flagged'
+2. If ANY field in fieldStatuses == 'disputed':
+     RETURN 'flagged'   // Active factual verification dispute locks container to 'flagged'
 
-  3. Check Stale / Outdated Fields:
-     If any field in fieldStatuses has status === 'needs_update': Return 'needs_update'
+3. Let coreFields = ['location_coordinates', 'opening_hours', 'entry_fees', 'governing_authority']
 
-  4. Check Fully Verified Core:
-     If all 4 core fields (location_coordinates, opening_hours, entry_fees, safety_advisories)
-        have status === 'verified': Return 'verified'
+4. For each field in fieldStatuses:
+     If fieldStatuses[field] == 'verified'
+        AND validUntilMap[field] IS NOT NULL
+        AND validUntilMap[field] < CURRENT_TIMESTAMP:
+       effectiveFieldStatus[field] = 'needs_update'
+     Else:
+       effectiveFieldStatus[field] = fieldStatuses[field]
 
-  5. Check Partially Verified:
-     Let verifiedCount = count(fields with status === 'verified')
-     If verifiedCount >= 1 AND verifiedCount < 4: Return 'partially_verified'
+5. Let verifiedCount = count(fields where effectiveFieldStatus == 'verified')
+6. Let needsUpdateCount = count(fields where effectiveFieldStatus == 'needs_update')
+7. Let coreVerifiedCount = count(coreFields where effectiveFieldStatus == 'verified')
 
-  6. Check In-Review Workflows:
-     If any field in fieldStatuses has status === 'in_review': Return 'in_review'
+8. If coreVerifiedCount == 4 AND needsUpdateCount == 0:
+     RETURN 'verified'
 
-  7. Baseline Fallback:
-     Return 'unverified'
+9. If needsUpdateCount > 0:
+     RETURN 'needs_update'
+
+10. If verifiedCount > 0:
+     RETURN 'partially_verified'
+
+11. If ANY field in fieldStatuses == 'in_review':
+     RETURN 'in_review'
+
+12. RETURN 'unverified'
 ```
 
-### 3.3 Authoritative State Machine Transitions (TR-01 through TR-15)
-The lifecycle defines 15 discrete container-level transitions:
-- **Initial Lifecycle:**
-  - `TR-01`: Destination creation (`[None] --> unverified`).
-  - `TR-02`: Curator assignment (`unverified --> in_review`).
-- **Core Verification & Aggregation:**
-  - `TR-03`: First field verified (`in_review --> partially_verified`).
-  - `TR-04`: Subsequent field verified (`partially_verified --> partially_verified`).
-  - `TR-05`: All 4 core fields verified (`partially_verified --> verified`).
-  - `TR-06`: Single-step complete certification (`in_review --> verified`).
-- **Expiration & Staleness Degradation:**
-  - `TR-07`: Field validity expires on fully verified container (`verified --> needs_update`).
-  - `TR-08`: Field validity expires on partially verified container (`partially_verified --> needs_update`).
-  - `TR-09`: Re-verification of expired field restores fully verified status (`needs_update --> verified`).
-  - `TR-10`: Re-verification of expired field leaves remaining core fields unverified (`needs_update --> partially_verified`).
-- **Disputes & Moderation Safety Flags:**
-  - `TR-11`: Community or curator field dispute raised (`verified / partially_verified / in_review / needs_update / unverified --> flagged`).
-  - `TR-12`: External moderation safety flag asserted (`any status --> flagged`).
-  - `TR-13`: Two-phase dispute resolution by curator (`flagged --> verified | partially_verified | needs_update | in_review | flagged`).
-  - `TR-14`: Moderation flag resolved by moderator (`flagged --> aggregate status`).
-  - `TR-15`: Administrative verification reset by super_admin (`any status --> unverified`).
-
-### 3.4 Two-Phase TR-13 Resolution Semantics
-Approved in Task 12.1-R7/R8/R9, TR-13 enforces a strict two-phase separation:
-1. **Phase 1 (Target Field Resolution):** The assigned curator successfully transitions the contested field from `disputed` to either `verified` (with supporting evidence) or `in_review` (pending further inquiry).
-2. **Phase 2 (Container Status Evaluation):** The container remains locked in `flagged` if either:
-   - `moderationFlagActive === true`, OR
-   - Any field in `updatedFieldStatuses` remains `disputed`.
-   Only when both conditions evaluate to false does the container exit `flagged` and evaluate its aggregate status via `ComputeOverallVerificationStatus`.
+#### Precedence Invariants & Reachability Rules
+1. **Strict Ordering:**
+   - Active moderation flags (Step 1) and factual disputes (Step 2) take unconditional precedence over certified facts.
+   - Core certification (Step 8: `coreVerifiedCount == 4 && needsUpdateCount == 0`) takes precedence over staleness (Step 9).
+   - Staleness (Step 9: `needsUpdateCount > 0`) takes strict precedence over partial verification (Step 10: `verifiedCount > 0`).
+   - Partial verification (Step 10: `verifiedCount > 0`) takes strict precedence over in-review status (Step 11).
+2. **`verifiedCount` vs. `coreVerifiedCount`:**
+   - `coreVerifiedCount` counts only the 4 core fields.
+   - `verifiedCount` counts any of the 8 canonical fields. If non-core facts (e.g. `accessibility` or `safety_advisories`) are verified while only 2 core facts are verified, `coreVerifiedCount = 2` and `verifiedCount = 4`. The container evaluates to `'partially_verified'` (Step 10).
+3. **TR-13 Two-Phase Resolution Exit Reachability:**
+   - In a TR-13 curator resolution, the target disputed field is transitioned to either `'verified'` or `'in_review'`.
+   - If `moderationFlagActive == TRUE` or another field in `updatedFieldStatuses` remains `'disputed'`, the container remains `'flagged'`.
+   - When both holds are clear, the container exits `'flagged'` into one of four reachable states: `'verified'`, `'partially_verified'`, `'needs_update'`, or `'in_review'`.
+   - Step 12 (`'unverified'`) is unreachable following TR-13 exit because `updatedFieldStatuses` is guaranteed to contain at least one field in `'verified'` or `'in_review'`, but Step 12 is preserved as the foundational fallback for initial draft containers (TR-01).
 
 ---
 
-## 4. Database Compatibility Matrix
+## 4. Moderation Domain Ownership & Safety Separation
+
+A key architectural finding of this gap analysis is the necessity of maintaining strict domain separation between **factual verification** and **moderation safety**:
+
+### 4.1 Domain Separation Architectural Principles
+- **Verification Domain (Curators):** Curators investigate factual claims against documentary evidence. They have jurisdiction over verification fields and verification disputes.
+- **Moderation Domain (Moderators):** Moderators investigate user safety reports, community guidelines violations, abusive content, and legal injunctions.
+- **Jurisdiction Boundary:** Curators have **zero jurisdiction** over moderation flags and **zero access** to moderation incident workflows. Moderators have **zero access** to administrative verification routes (`/api/v1/admin/verification/*`).
+
+### 4.2 Current Schema Capability vs. Proposed Integration
+- **Current Schema:** Neither `destinations` nor `destination_verifications` contains a column or relation representing active moderation incidents.
+- **Analysis of Proposed Schema Mutation:** Adding `moderation_flag_active BOOLEAN` to `destination_verifications` is **not an approved Stage A architecture decision**. Doing so would conflate moderation incident state into the verification container.
+- **Architectural Requirement:** Verification status aggregation must consume moderation state via an external interface or lookup service:
+  $$\text{moderationFlagActive} = \text{await moderationService.isDestinationFlagged}(destinationId)$$
+  Until a dedicated moderation incidents subsystem is designed and implemented, this remains an external **`FUTURE_DEPENDENCY`**.
+
+### 4.3 Dual-Resolution Invariant and Error Disentanglement
+When a destination is flagged, it can only exit `'flagged'` if both independent authorities clear their respective flags:
+1. `moderationFlagActive === false` (cleared by a moderator via the moderation domain).
+2. Zero fields remain `'disputed'` in `updatedFieldStatuses` (cleared by a curator via TR-13).
+
+#### Error Code Separation:
+- `409 ACTIVE_MODERATION_FLAG_EXISTS`: Emitted strictly if an API operation attempts to clear a container hold while a moderation safety flag remains active.
+- `409 VERIFICATION_CONFLICT`: Emitted strictly if an API operation attempts an invalid container transition while verification fields remain disputed.
+- Resolving a field while another field remains disputed is a valid partial resolution: the field is updated, the container remains `'flagged'`, and the request succeeds with `200 OK` (no error code emitted).
+
+---
+
+## 5. Audit Logging Architecture & Reuse Analysis
+
+### 5.1 Inspection of Existing Implementation
+Inspection of `src/server/destinations/destination.service.ts` line 40 reveals:
+```typescript
+private async recordAuditLog(
+  tx: Prisma.TransactionClient,
+  params: {
+    actor: AuthenticatedPrincipal;
+    action: string;
+    entityType: string;
+    entityId: string;
+    previousState?: Record<string, unknown> | null;
+    newState?: Record<string, unknown> | null;
+    contextNotes?: string | null;
+    reqContext?: RequestAuditContext;
+  }
+): Promise<void>
+```
+
+### 5.2 Reuse Gap Analysis
+- **Visibility Restriction:** `recordAuditLog` is marked `private` within `DestinationService`. It cannot be imported or called by an external `VerificationService`.
+- **Classification:** `PARTIALLY_SUPPORTED`. The underlying schema models (`AuditLog`, `AuditLogTelemetry`) and SQL insert logic exist and are robust, but the implementation is coupled to `DestinationService`.
+
+### 5.3 Recommended Architecture for Phase 2
+To support verification mutations without code duplication or security compromises:
+1. **Extraction of Shared Audit Service:** Extract the audit logging logic into a shared service or persistence helper (e.g. `src/server/audit/audit.service.ts` or `src/lib/audit.ts`).
+2. **Transactional Participation Invariant:** The shared method must accept `tx: Prisma.TransactionClient` to ensure that audit writes execute within the **same interactive database transaction** as the associated verification state change.
+3. **Fail-Closed Semantics:** If audit log persistence fails for any reason (e.g. database error), the transaction must roll back entirely and throw `500 AUDIT_LOG_FAILURE`.
+
+---
+
+## 6. Append-Only Records vs. Cascade Deletion Conflict
+
+### 6.1 Relational Architecture in `prisma/schema.prisma`
+Lines 311–312 define the relations for `VerificationRecord`:
+```prisma
+model VerificationRecord {
+  ...
+  verification DestinationVerification @relation(fields: [verificationId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "fk_records_verification")
+  destination  Destination             @relation(fields: [destinationId], references: [id], onDelete: Cascade, onUpdate: Cascade, map: "fk_records_destination")
+  ...
+}
+```
+
+### 6.2 The Immutability Trigger Conflict
+- **The Proposal:** Install a PostgreSQL trigger function (`trg_prevent_verification_record_mutation`) that raises an exception on `BEFORE UPDATE OR DELETE ON verification_records`.
+- **The Conflict:** If a parent `Destination` is deleted, PostgreSQL propagates foreign-key cascade deletions to `destination_verifications` and `verification_records`.
+- When PostgreSQL executes the cascading `DELETE` on `verification_records`, the `BEFORE DELETE` trigger fires and raises an exception.
+- **Consequence:** The entire transaction aborts with an integrity constraint violation. **Parent destination deletion is completely blocked from succeeding.**
+
+### 6.3 Lifecycle & Retention Analysis
+To resolve this architectural conflict, three layers must be distinguished:
+
+| Layer | Definition | Implementation in My Travelroad |
+|---|---|---|
+| **Application-Level Append-Only Enforcement** | Service layer never exposes `update` or `delete` operations for `verification_records`. It only issues `create` operations. | **Mandatory for Phase 2:** `VerificationService` exposes only append methods. |
+| **Database-Enforced Immutability** | Database triggers or table privileges forbid mutations. | **Requires Resolution:** Cannot install a blanket `BEFORE DELETE` trigger without breaking parent cascading deletes. |
+| **Retention and Deletion Policy** | Regulatory retention requirements mandate preserving compliance history even if a destination is removed. | **Recommended Lifecycle Strategy:** Enforce **soft deletion** on `destinations` (e.g. `publication_status = 'archived'`). If hard deletion is ever permitted, change foreign-key cascade to `onDelete: Restrict` so child audit trails must be explicitly archived or detached by a privileged compliance routine. |
+
+> [!NOTE]
+> No database migration or trigger implementation is authorized in this task. This analysis establishes the design requirements for Phase 2 migration planning.
+
+---
+
+## 7. Atomic Content-Drift Integration Analysis (Task 11 Integration)
+
+The approved Task 12.1 architecture mandates that whenever a destination's canonical facts are updated via Task 11 administrative endpoints, affected verification fields must be evaluated for **content drift**:
+
+### 7.1 Field Mapping Matrix
+The table below maps administrative mutation inputs from `DestinationService` to the corresponding canonical verification fields:
+
+| Destination Mutation Endpoint / Method | Mutated Data Fields | Affected Canonical Verification Field |
+|---|---|---|
+| `PATCH /api/v1/admin/destinations/:id` (`updateDestination`) | `destination_locations.coordinates`, `altitude_meters`, `accuracy_meters`, `formatted_address` | `location_coordinates` |
+| `PUT /api/v1/admin/destinations/:id/opening-hours` (`upsertOpeningHours`) | `destination_opening_hours.weekly_schedule`, `seasonal_notes`, `type` | `opening_hours` |
+| `PUT /api/v1/admin/destinations/:id/opening-hours` (`upsertOpeningHours`) | `destination_opening_hours.entry_fee_policy`, `fee_structure` | `entry_fees` |
+| `PUT /api/v1/admin/destinations/:id/opening-hours` (`upsertOpeningHours`) | `destination_opening_hours.advisory_note` | `safety_advisories` |
+
+### 7.2 Atomic Content-Drift Workflow
+When an authorized curator or super admin mutates destination facts, the update must execute under an **atomic content drift contract**:
+
+```mermaid
+flowchart TD
+    Update["Curator/Admin calls updateDestination() or upsertOpeningHours()"] --> TxStart["BEGIN tx = prisma.$transaction()"]
+    TxStart --> LockRow["Pessimistic Row Lock: SELECT ... FOR UPDATE on destination_verifications"]
+    LockRow --> ApplyMutation["Execute Destination Mutation (destinations / locations / hours)"]
+    ApplyMutation --> HashCompute["Compute Canonical SHA-256 Hash of Mutated Field Data"]
+    HashCompute --> FetchLatest["Fetch latest active VerificationRecord for field"]
+    FetchLatest --> CheckActive{"Was field previously 'verified'?"}
+    CheckActive -- No --> TxCommit["Commit Transaction & Return"]
+    CheckActive -- Yes --> CompareHash{"Does New Hash == verified_value_snapshot_hash?"}
+    CompareHash -- Yes --> TxCommit
+    CompareHash -- No --> Invalidate["Update field_statuses[field] = 'needs_update'"]
+    Invalidate --> AppendRecord["Append VerificationRecord(status: 'needs_update', snapshot_hash: newHash)"]
+    AppendRecord --> Recompute["Recompute overall_status via ComputeOverallVerificationStatus()"]
+    Recompute --> WriteAudit["Record AuditLog('destination.field_drift')"]
+    WriteAudit --> TxCommit
+```
+
+### 7.3 Concurrency, Locking & Failure Invariants
+1. **Transaction Boundary:** Destination updates and verification invalidations must execute inside the **same interactive transaction** (`tx: Prisma.TransactionClient`).
+2. **Pessimistic Row Locking:** `destination_verifications` must be locked via `SELECT ... FOR UPDATE` alongside the destination record to prevent concurrent review race conditions.
+3. **Fail-Closed Invariant:** If verification invalidation or audit log write fails, the entire transaction rolls back. A destination mutation must never succeed if its corresponding verification invalidation fails.
+4. **Current Status in Codebase:** **`NOT_SUPPORTED`**. Existing implementations of `updateDestination` (line 1058) and `upsertOpeningHours` (line 1335) perform no verification lookups, hash computations, or field status updates.
+
+---
+
+## 8. Database Compatibility Matrix
 
 | Specification Requirement | Existing Database Schema / Model | Current Code Support | Classification | Gap Analysis & Technical Remediation |
 |---|---|---|---|---|
-| **Container 1:1 Relation** | `DestinationVerification` table (`uq_verifications_destination`) | Foreign key on `destinationId` with unique constraint | **`SUPPORTED`** | Schema already supports 1:1 container relation between `destinations` and `destination_verifications`. |
-| **JSONB Field Status Map** | `DestinationVerification.fieldStatuses` (`@db.JsonB`) | Persists key-value JSONB map | **`SUPPORTED`** | Supported in Prisma schema. In Phase 2, a Zod schema (`fieldStatusesSchema`) must validate keys and values during read/write. |
-| **Active Moderation Flag Storage** | Missing column on `destination_verifications` | None | **`NOT_SUPPORTED`** | `destination_verifications` has no boolean column `moderation_flag_active`. Must be added via Prisma migration or modeled via external incident lookup. |
-| **Evidence Metadata & URLs** | `VerificationEvidence` table (`id`, `evidenceType`, `documentUrl`, `sourceOrganization`, `notes`, `submittedBy`) | Text URL and string organization metadata | **`PARTIALLY_SUPPORTED`** | Table exists, but lacks private object storage metadata (`storage_key`, `file_size_bytes`, `mime_type`, `checksum_sha256`, `version_id`) required for presigned S3/R2 direct ingestion tickets. |
+| **Container 1:1 Relation** | `DestinationVerification` table (`uq_verifications_destination`) | Foreign key on `destinationId` with unique constraint | **`SUPPORTED`** | Schema supports 1:1 container relation between `destinations` and `destination_verifications`. |
+| **JSONB Field Status Map** | `DestinationVerification.fieldStatuses` (`@db.JsonB`) | Persists key-value JSONB map | **`PARTIALLY_SUPPORTED`** | Column exists, but lacks runtime Zod validation schema (`fieldStatusesSchema`) for the 8 canonical fields. |
+| **Moderation Flag Tracking** | External moderation domain | None in verification tables | **`FUTURE_DEPENDENCY`** | Moderation flags belong to the moderation domain. Verification aggregation must consume moderation state via service lookups. |
+| **Evidence Metadata & URLs** | `VerificationEvidence` table (`id`, `evidenceType`, `documentUrl`, `sourceOrganization`, `notes`, `submittedBy`) | Text URL and string organization metadata | **`PARTIALLY_SUPPORTED`** | Table exists, but lacks private object storage metadata (`storage_key`, `file_size_bytes`, `mime_type`, `checksum_sha256`, `version_id`). |
 | **Verification Ledger Entries** | `VerificationRecord` table (`field`, `status`, `confidenceLevel`, `snapshotHash`, `validUntil`, `timestamp`) | Schema table with necessary columns | **`SUPPORTED`** | Table schema accommodates all required historical ledger fields including snapshot hashes and validity timestamps. |
-| **Append-Only Immutability** | `VerificationRecord` table | Unrestricted Prisma mutations; `onDelete: Cascade` | **`NOT_SUPPORTED`** | In PostgreSQL, records can be updated or deleted via raw queries or parent cascade deletions. A PostgreSQL trigger (`trg_prevent_verification_record_mutation`) is required to forbid UPDATE/DELETE. |
-| **Foreign-Key Cascade Deletion** | `destinations` CASCADE deletes `destination_verifications` & `verification_records` | `@relation(..., onDelete: Cascade)` in Prisma schema | **`PARTIALLY_SUPPORTED`** | Relational cascade operates cleanly, but hard destination deletion permanently destroys regulatory audit trails. Soft-deletion or trigger-level retention must be addressed. |
-| **Destination Authorship Reference** | `destinations` table | No author column | **`FUTURE_DEPENDENCY`** | `destinations` lacks `created_by` / `author_id`. Prevents database-level Four-Eyes destination author anti-self-approval enforcement. |
-| **Read-Time Expiration Querying** | `verification_records.valid_until`, `destination_verifications.next_audit_due_at` | Timestamptz columns with index on `timestamp` | **`PARTIALLY_SUPPORTED`** | Storage exists, but `valid_until` and `next_audit_due_at` require compound indexes for performant read-time filtering and queue triage queries. |
-| **Two-Table Audit Logging** | `AuditLog` and `AuditLogTelemetry` tables | Production-tested in `DestinationService.recordAuditLog` | **`SUPPORTED`** | Fully supported. Verification service in Phase 2 will reuse `DestinationService.recordAuditLog` within interactive transactions. |
+| **Append-Only Immutability vs. Cascade Delete** | `VerificationRecord` table with `onDelete: Cascade` | Unrestricted Prisma mutations | **`FUTURE_DEPENDENCY`** | Installing a blocking trigger breaks parent cascade delete. Must resolve lifecycle policy (soft deletion vs. restricted delete) before adding DB triggers. |
+| **Destination Authorship Reference** | `destinations` table | No author column | **`FUTURE_DEPENDENCY`** | `destinations` lacks `created_by` / `author_id`. Prevents database-level Four-Eyes author anti-self-approval enforcement. |
+| **Read-Time Expiration Querying** | `verification_records.valid_until`, `destination_verifications.next_audit_due_at` | Timestamptz columns with index on `timestamp` | **`NOT_SUPPORTED`** | Dynamic evaluation logic (`validUntil < now()`) is not implemented in any query service. |
+| **Two-Table Audit Logging** | `AuditLog` and `AuditLogTelemetry` tables | Private method in `DestinationService` | **`PARTIALLY_SUPPORTED`** | Schema models exist; method is private and must be extracted into a shared service participating in interactive transactions. |
 
 ---
 
-## 5. Authorization Compatibility Matrix
+## 9. Authorization Compatibility Matrix
 
 | Authorization Rule / Endpoint | Authoritative Policy | Current Code Implementation | Classification | Gap Analysis & Technical Remediation |
 |---|---|---|---|---|
@@ -189,16 +330,16 @@ Approved in Task 12.1-R7/R8/R9, TR-13 enforces a strict two-phase separation:
 | **Super Admin Permissions** | `super_admin` has administrative override across all endpoints | `requireRole` explicitly accepts `"super_admin"` | **`SUPPORTED`** | RBAC middleware supports explicit super_admin inclusion. |
 | **Moderator Separation** | `moderator` strictly denied from verification endpoints (`403 FORBIDDEN_ACCESS`) | `requireRole` does not include `"moderator"` | **`SUPPORTED`** | Discrete role isolation prevents moderators from invoking `/admin/verification/*`. |
 | **Contributor / Traveler Denial** | Public users and contributors denied from verification administration | `requireRole` strictly rejects unauthorized roles | **`SUPPORTED`** | Standard RBAC middleware returns `403 FORBIDDEN_ACCESS` for unprivileged callers. |
-| **Evidence Submitter Four-Eyes Check** | Curators cannot verify fields using evidence they submitted (`actor.id !== evidence.submitted_by`) | Check can be asserted via `verification_evidence.submitted_by` | **`SUPPORTED`** | Existing schema includes `submitted_by` on `VerificationEvidence`. Can be strictly enforced in the service layer before verifying fields. |
-| **Destination Author Four-Eyes Check** | Curators cannot verify/dispute destinations they authored (`actor.id !== destination.created_by`) | `created_by` column missing from `destinations` | **`FUTURE_DEPENDENCY`** | Cannot be enforced until `destinations.created_by` is introduced in a future schema evolution. Must be documented as an open architectural dependency. |
-| **Assigned Curator Check** | Verification actions require curator assignment or super_admin override | `destination_verifications.assigned_curator_id` exists | **`SUPPORTED`** | Schema stores `assigned_curator_id`. Service logic in Phase 2 can assert `actor.id === assignedCuratorId || actor.role === 'super_admin'`. |
-| **Moderation Flag Authority** | Only `moderator` or `super_admin` can clear moderation safety flags (TR-14) | No moderation incident clearance endpoint exists | **`NOT_SUPPORTED`** | Dedicated moderation API routes do not exist in Stage A. Must be coordinated with future moderation service architecture. |
+| **Evidence Submitter Four-Eyes Check** | Curators cannot verify fields using evidence they submitted (`actor.id !== evidence.submitted_by`) | `verification_evidence.submitted_by` exists in schema | **`PARTIALLY_SUPPORTED`** | **Schema supported, runtime unimplemented:** Schema stores `submitted_by`, but service-level check and test coverage must be written in Phase 2. |
+| **Destination Author Four-Eyes Check** | Curators cannot verify/dispute destinations they authored (`actor.id !== destination.created_by`) | `created_by` column missing from `destinations` | **`FUTURE_DEPENDENCY`** | Cannot be enforced until `destinations.created_by` is introduced in a future schema evolution. |
+| **Assigned Curator Check** | Verification actions require curator assignment or super_admin override | `destination_verifications.assigned_curator_id` exists | **`PARTIALLY_SUPPORTED`** | **Schema supported, runtime unimplemented:** Schema stores `assigned_curator_id`. Service-level enforcement logic must be written in Phase 2. |
+| **Moderation Flag Authority** | Only `moderator` or `super_admin` can clear moderation safety flags (TR-14) | No moderation incident clearance endpoint exists | **`FUTURE_DEPENDENCY`** | Belongs to separate moderation domain architecture. |
 
 ---
 
-## 6. API and Service Compatibility Matrix
+## 10. API and Service Compatibility Matrix
 
-### 6.1 Module G Endpoint Inventory (`docs/architecture/api-contracts.md`)
+### 10.1 Module G Endpoint Inventory (`docs/architecture/api-contracts.md`)
 
 | Endpoint # | HTTP Method & Path | Contract Purpose | Current Code Status | Classification | Required Phase 2 Remediation |
 |---|---|---|---|---|---|
@@ -211,13 +352,13 @@ Approved in Task 12.1-R7/R8/R9, TR-13 enforces a strict two-phase separation:
 | **46** | `GET /api/v1/admin/verification/:destinationId/history` | Retrieve full immutable historical audit trail of verification records | Unimplemented | **`NOT_SUPPORTED`** | Create `getVerificationHistory` service method returning chronological ledger records. |
 | **Public** | `GET /api/v1/destinations/:slugOrId` | Public projection of verification badge; suppression when `flagged` | Endpoint exists; verification projection absent | **`PARTIALLY_SUPPORTED`** | Extend `getDestinationBySlugOrId` in `DestinationService` to project sanitized `verificationSummary`. |
 
-### 6.2 Error Code Taxonomy Compatibility (`src/server/errors/error-codes.ts`)
+### 10.2 Error Code Taxonomy Compatibility (`src/server/errors/error-codes.ts`)
 
 | Required Verification Error Code | HTTP Status | Meaning & Rejection Condition | Existing Status | Classification |
 |---|---|---|---|---|
 | `VERIFICATION_RECORD_EXISTS` | `409 Conflict` | Attempted duplicate certification on immutable record | Missing | **`NOT_SUPPORTED`** |
 | `VERIFICATION_CONFLICT` | `409 Conflict` | State machine transition violated or container lock active | Missing | **`NOT_SUPPORTED`** |
-| `VERIFICATION_FIELD_INVALID` | `400 Bad Request` | Target field is not one of 4 canonical verifiable fields | Missing | **`NOT_SUPPORTED`** |
+| `VERIFICATION_FIELD_INVALID` | `400 Bad Request` | Target field is not one of 8 canonical verifiable fields | Missing | **`NOT_SUPPORTED`** |
 | `EVIDENCE_REQUIRED` | `400 Bad Request` | Certification attempted without supporting evidence ID | Missing | **`NOT_SUPPORTED`** |
 | `EVIDENCE_NOT_FOUND` | `404 Not Found` | Referenced evidence ID does not exist on destination | Missing | **`NOT_SUPPORTED`** |
 | `EVIDENCE_ACCESS_DENIED` | `403 Forbidden` | Evidence document is confidential or restricted | Missing | **`NOT_SUPPORTED`** |
@@ -229,119 +370,34 @@ Approved in Task 12.1-R7/R8/R9, TR-13 enforces a strict two-phase separation:
 
 ---
 
-## 7. Missing Schema Capabilities
-
-To transition from the current baseline to a fully production-grade verification backend, several database schema capabilities must be addressed in Phase 2 migration planning:
-
-### 7.1 Moderation Flag Storage on `destination_verifications`
-- **Issue:** The state machine requires container locking (`flagged`) when safety/moderation flags are active (TR-12, TR-13, TR-14). Currently, `destination_verifications` has no field to persist whether a moderation flag is active.
-- **Architectural Proposal:** Add `moderation_flag_active BOOLEAN NOT NULL DEFAULT FALSE` to `destination_verifications` with index `idx_verifications_mod_flag`. In future phases, this can be backed by a foreign key to a dedicated `moderation_incidents` table.
-
-### 7.2 Private Object Storage Metadata on `verification_evidence`
-- **Issue:** In `api-contracts.md` Endpoint 43, evidence uploads require direct S3/R2 ingestion with validation of object size, sha256 checksum, MIME type, storage key, and S3 version ID. Currently, `verification_evidence` only persists `document_url TEXT`.
-- **Architectural Proposal:** Extend `verification_evidence` with:
-  - `storage_key VARCHAR(500) NULL` (private S3/R2 object path)
-  - `file_size_bytes BIGINT NULL` (exact byte count from `HeadObject`)
-  - `mime_type VARCHAR(100) NULL` (restricted to `image/*`, `application/pdf`)
-  - `checksum_sha256 VARCHAR(64) NULL` (cryptographic integrity hash)
-  - `version_id VARCHAR(128) NULL` (immutable S3 object version identifier)
-
-### 7.3 Append-Only Ledger Immutability Triggers on `verification_records`
-- **Issue:** Relational integrity requires that historical verification records are strictly immutable. Under current PostgreSQL configuration, any database client or cascade deletion can modify or delete records.
-- **Architectural Proposal:** Introduce a PostgreSQL trigger function (`trg_prevent_verification_record_mutation`) raising an exception on `UPDATE` or `DELETE` operations on `verification_records`, ensuring strict non-repudiation.
-
-### 7.4 Author Attribution on `destinations`
-- **Issue:** Four-Eyes policy requires preventing curators from verifying destinations they authored. The `destinations` table currently has no `created_by` or `author_id` column.
-- **Architectural Proposal:** Document this as an open architectural dependency (`FUTURE_DEPENDENCY`). When community submissions (Stage B) are introduced, add `created_by UUID REFERENCES accounts(id) ON DELETE RESTRICT`. For Stage A, enforce Four-Eyes strictly on evidence submitters (`actor.id !== evidence.submitted_by`).
-
----
-
-## 8. Security Risks and Unresolved Dependencies
+## 11. Security Risks and Unresolved Dependencies
 
 The gap analysis explicitly assesses the 12 mandatory security requirements:
 
 | # | Mandatory Security Requirement | Current Code Assessment | Security Risk & Required Mitigation |
 |---|---|---|---|
-| **1** | **Server-Side Authorization on Privileged Operations** | `requireRole("curator", "super_admin")` middleware exists | **Mitigated:** Verification routes must apply `requireRole("curator", "super_admin")` at the router boundary; client-supplied role claims are never trusted. |
-| **2** | **Four-Eyes Enforcement for Authors & Submitters** | Submitter check is supported via `submittedBy`; author check blocked by missing schema column | **Partially Mitigated:** Submitter self-verification will be blocked in service logic (`CURATOR_SELF_VERIFICATION_PROHIBITED`). Author self-verification is flagged as a future schema dependency. |
-| **3** | **Prevention of Self-Verification & Unauthorized Disputes** | `requireRole` protects route; assignment check requires service logic | **Mitigated in Phase 2:** Service layer must assert `actor.id === assignedCuratorId || actor.role === 'super_admin'` before permitting field verification or dispute resolution. |
+| **1** | **Server-Side Authorization on Privileged Operations** | `requireRole("curator", "super_admin")` middleware exists | **Mitigated:** Verification routes must apply `requireRole("curator", "super_admin")` at router boundary; client-supplied role claims are never trusted. |
+| **2** | **Four-Eyes Enforcement for Authors & Submitters** | Submitter check is schema-supported; author check blocked by missing schema column | **Partially Mitigated:** Submitter self-verification will be blocked in service logic (`CURATOR_SELF_VERIFICATION_PROHIBITED`). Author self-verification is flagged as a future schema dependency. |
+| **3** | **Prevention of Self-Verification & Unauthorized Disputes** | `requireRole` protects route; assignment check requires runtime service logic | **Mitigated in Phase 2:** Service layer must assert `actor.id === assignedCuratorId || actor.role === 'super_admin'` before permitting field verification or dispute resolution. |
 | **4** | **Evidence Access Control & Private Object Storage** | No public CDN mapping; evidence endpoints restricted to curators | **Mitigated in Phase 2:** Evidence URLs must never be exposed publicly. Document retrieval must generate short-lived (15-min) presigned GET URLs after verifying curator authorization. |
 | **5** | **Secure Upload and Download Authorization** | Presigned S3/R2 ticket validation not yet implemented | **Risk:** Malicious or oversized files uploaded without authorization. **Mitigation:** Implement Redis-backed upload tickets with atomic `GETDEL`, size bounds (max 25MB), and MIME validation (`image/*`, `application/pdf`). |
-| **6** | **Verification History Integrity and Retention** | Records stored in PostgreSQL, but cascade deletion deletes records | **Risk:** Deleting a destination purges compliance history. **Mitigation:** Propose soft-deletion for destinations or PostgreSQL triggers preserving audit trails. |
-| **7** | **Transactional Consistency with Audit Events** | `recordAuditLog` operates inside interactive transactions | **Mitigated:** All verification mutations, ledger inserts, and audit logs will execute within a single atomic `prisma.$transaction`. Fails closed if audit write fails. |
+| **6** | **Verification History Integrity and Retention** | Records stored in PostgreSQL, but cascade deletion deletes records | **Risk:** Hard destination deletion purges compliance history. **Mitigation:** Propose soft-deletion for destinations or restricted parent deletion (`onDelete: Restrict`). |
+| **7** | **Transactional Consistency with Audit Events** | `recordAuditLog` is private in `DestinationService` | **Mitigated in Phase 2:** Extract shared audit service participating in interactive transactions. Fails closed if audit write fails. |
 | **8** | **Protection Against Concurrent Review & Stale Updates** | `updatedAt` exists on `destination_verifications`; optimistic locking not implemented | **Risk:** Race condition when two curators review the same container simultaneously. **Mitigation:** Implement optimistic locking via `updatedAt` comparison (`409 CONCURRENT_REVIEW_CONFLICT`). |
-| **9** | **Expiration Checks at Read Time** | `validUntil` stored in ledger; dynamic evaluation not implemented | **Risk:** Stale facts presented as verified if background worker fails or lags. **Mitigation:** Evaluate `validUntil < now()` dynamically during read queries and aggregate status calculation. |
+| **9** | **Expiration Checks at Read Time** | `validUntil` stored in ledger; dynamic evaluation not implemented | **Risk:** Stale facts presented as verified if background worker lags. **Mitigation:** Evaluate `validUntil < now()` dynamically during read queries and aggregate status calculation. |
 | **10** | **Restricted-Coordinate Privacy** | 3-tier privacy engine exists in `DestinationService` | **Mitigated:** Verification queue and detail endpoints must maintain privileged access logging (`destination.privileged_location_read`) when returning raw coordinates. |
 | **11** | **Prevention of Evidence Leakage into Public APIs** | Public destination routes do not expose verification relations | **Mitigated:** Public responses project only sanitized `verificationStatus` (and optional core badge counters). Never project evidence URLs, reviewer notes, or ticket IDs. |
-| **12** | **Separation of Verification Disputes & Moderation Flags** | Conceptual rules defined; schema storage missing | **Risk:** Factual dispute resolution inadvertently clears safety moderation flags. **Mitigation:** Enforce Two-Phase TR-13 semantics; verify that container remains `flagged` if `moderationFlagActive === true`. |
+| **12** | **Separation of Verification Disputes & Moderation Flags** | Conceptual rules defined; moderation domain separate | **Mitigated:** Enforce Two-Phase TR-13 semantics; verify that container remains `flagged` if `moderationFlagActive === true`. |
 
 ---
 
-## 9. Required Migration Proposals
+## 12. Recommended Implementation Sequence
 
-To support the implementation of Task 12.2 Phase 2 without destabilizing existing Stage A tables, the following migration sequence is proposed:
-
-### Migration 12.2.1-A: Verification Schema Extensions
-```sql
--- Migration: Add storage metadata and moderation flag to verification tables
-
--- 1. Extend destination_verifications with moderation_flag_active
-ALTER TABLE "destination_verifications"
-  ADD COLUMN "moderation_flag_active" BOOLEAN NOT NULL DEFAULT FALSE;
-
-CREATE INDEX "idx_verifications_mod_flag"
-  ON "destination_verifications"("moderation_flag_active");
-
--- 2. Extend verification_evidence with private object storage metadata
-ALTER TABLE "verification_evidence"
-  ADD COLUMN "storage_key" VARCHAR(500) NULL,
-  ADD COLUMN "file_size_bytes" BIGINT NULL,
-  ADD COLUMN "mime_type" VARCHAR(100) NULL,
-  ADD COLUMN "checksum_sha256" VARCHAR(64) NULL,
-  ADD COLUMN "version_id" VARCHAR(128) NULL;
-
--- 3. Add compound index on verification_records for read-time validity queries
-CREATE INDEX "idx_records_valid_until"
-  ON "verification_records"("destination_id", "field", "valid_until");
-
-CREATE INDEX "idx_verifications_audit_due"
-  ON "destination_verifications"("next_audit_due_at")
-  WHERE "next_audit_due_at" IS NOT NULL;
-```
-
-### Migration 12.2.1-B: PostgreSQL Ledger Immutability Trigger
-```sql
--- Migration: Install append-only trigger on verification_records
-
-CREATE OR REPLACE FUNCTION trg_prevent_verification_record_mutation()
-RETURNS TRIGGER AS $$
-BEGIN
-  IF (TG_OP = 'UPDATE') THEN
-    RAISE EXCEPTION 'Verification records are strictly immutable and cannot be updated (record id: %)', OLD.id
-      USING ERRCODE = 'integrity_constraint_violation';
-  ELSIF (TG_OP = 'DELETE') THEN
-    RAISE EXCEPTION 'Verification records are strictly immutable and cannot be deleted (record id: %)', OLD.id
-      USING ERRCODE = 'integrity_constraint_violation';
-  END IF;
-  RETURN NULL;
-END;
-$$ LANGUAGE plpgsql;
-
-CREATE TRIGGER trg_verification_records_immutable
-  BEFORE UPDATE OR DELETE ON "verification_records"
-  FOR EACH ROW
-  EXECUTE FUNCTION trg_prevent_verification_record_mutation();
-```
-
----
-
-## 10. Recommended Implementation Sequence
-
-Following formal approval of this gap analysis, implementation should proceed through 9 separately reviewed subtasks:
+Following formal approval of this gap analysis, Phase 2 implementation should proceed through 9 separately reviewed subtasks:
 
 ```mermaid
 flowchart TD
-    T1["12.2.1: Schema Migrations & DB Triggers"] --> T2["12.2.2: Domain Types & Zod Schemas"]
+    T1["12.2.1: Evidence Storage Schema Migration"] --> T2["12.2.2: Domain Types & Zod Schemas"]
     T2 --> T3["12.2.3: Presigned Upload & Evidence Storage"]
     T2 --> T4["12.2.4: Verification Queue & Assignment Service"]
     T3 --> T5["12.2.5: Field Verification & Dispute Services"]
@@ -349,14 +405,14 @@ flowchart TD
     T5 --> T6["12.2.6: Aggregate Engine & Read-Time Expiration"]
     T6 --> T7["12.2.7: Authorization & Four-Eyes Enforcement"]
     T7 --> T8["12.2.8: API Routes & Public Projection"]
-    T8 --> T9["12.2.9: Audit History, Transactions & Tests"]
+    T8 --> T9["12.2.9: Content Drift, Audit History & Tests"]
 ```
 
 ### Subtask Breakdown
-1. **12.2.1 — Database Schema and Migration Design:**
-   - Execute proposed Prisma schema updates and PostgreSQL migration scripts for storage metadata, moderation flags, and immutability triggers.
+1. **12.2.1 — Database Schema and Migration Design (Evidence Storage Metadata):**
+   - Execute Prisma schema updates for private object storage metadata on `verification_evidence` (`storage_key`, `file_size_bytes`, `mime_type`, `checksum_sha256`, `version_id`) and compound read-time indexes.
 2. **12.2.2 — Verification Domain Types and Validation Schemas:**
-   - Define TypeScript interfaces and Zod schemas for all 7 endpoints, error codes, and field status maps in `src/server/verification/`.
+   - Define TypeScript interfaces and Zod schemas for all 8 canonical fields, 7 endpoints, 11 error codes, and field status maps in `src/server/verification/`.
 3. **12.2.3 — Evidence Submission and Secure Evidence Metadata:**
    - Implement presigned upload ticket validation engine using Redis `GETDEL` and S3/R2 `HeadObject` metadata capture.
 4. **12.2.4 — Verification Submission and Review Services:**
@@ -364,17 +420,17 @@ flowchart TD
 5. **12.2.5 — Field-Level Verification and Dispute Resolution:**
    - Implement `verifyField` and `disputeField` methods with Four-Eyes submitter checks and immutable ledger record insertion.
 6. **12.2.6 — Aggregate Status Calculation and Expiration Handling:**
-   - Implement canonical `ComputeOverallVerificationStatus` algorithm and dynamic read-time `validUntil` expiration checks.
+   - Implement canonical `ComputeOverallVerificationStatus` algorithm (8-step precedence) and dynamic read-time `validUntil` expiration checks.
 7. **12.2.7 — Authorization, Four-Eyes Enforcement, and Moderation Interlocks:**
    - Wire server-side authorization checks, curator assignment guards, and Two-Phase TR-13 moderation flag interlocks.
 8. **12.2.8 — Verification API Routes and Contracts:**
    - Register Module G router under `/api/v1/admin/verification` in `src/server/routes/index.ts` and integrate public verification projection.
-9. **12.2.9 — Audit History, Transactional Consistency, and Integration Tests:**
-   - Wrap mutations in atomic `prisma.$transaction` with fail-closed audit logging, and build end-to-end Vitest/Supertest integration test suite.
+9. **12.2.9 — Content Drift Integration, Audit Extraction & Integration Tests:**
+   - Integrate atomic content-drift detection into `DestinationService` (`updateDestination`, `upsertOpeningHours`), extract shared audit logging participating in interactive transactions, and build end-to-end Vitest/Supertest integration test suite.
 
 ---
 
-## 11. Explicit Out-of-Scope Features
+## 13. Explicit Out-of-Scope Features
 
 To prevent scope creep and maintain strict architectural focus during Task 12.2:
 - **Community Posts & Social Networking:** Explicitly excluded (Stage B/C scope).
@@ -387,10 +443,10 @@ To prevent scope creep and maintain strict architectural focus during Task 12.2:
 
 ---
 
-## 12. Document Sign-off & Baseline Record
+## 14. Document Sign-off & Baseline Record
 
-- **Document Version:** `1.0.0`
+- **Document Version:** `2.0.0 (Corrected per Task 12.2-R2 Architecture Review)`
 - **Baseline Commit:** `41b681f1a973a19a1d3e2a349c2c45c5d99b98b5` (Task 12.1-R9 baseline)
 - **Branch:** `feat/task-12-destination-verification`
-- **Architectural Role:** Senior Backend Engineer, PostgreSQL/PostGIS Architect, Application Security Engineer
+- **Architectural Role:** Senior Software Architect, Backend Engineer, Red-Team Security Reviewer
 - **Review Status:** Ready for User Review. Implementation of Phase 2 paused pending approval.
