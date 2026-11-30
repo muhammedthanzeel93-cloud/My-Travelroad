@@ -13,6 +13,7 @@ import { createAdminDestinationRouter } from "../destinations/admin-destination.
 
 export interface ApiRouterOptions {
   prismaClient?: PrismaClient;
+  adminPrismaClient?: PrismaClient;
   rateLimiter?: RequestHandler;
   sessionStore?: RedisSessionStore;
 }
@@ -45,7 +46,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
   router.use(
     "/admin/destinations",
     createAdminDestinationRouter({
-      prismaClient: options.prismaClient,
+      prismaClient: options.adminPrismaClient ?? options.prismaClient,
     })
   );
 

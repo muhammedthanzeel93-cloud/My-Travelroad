@@ -3,7 +3,49 @@
  * Validates process.env using Zod schemas with fail-fast startup semantics.
  */
 
+import net from "node:net";
 import { z } from "zod";
+
+const TRUST_PROXY_PREDEFINED_RANGES = new Set([
+  "loopback",
+  "linklocal",
+  "uniquelocal",
+]);
+
+/**
+ * Validates a single Express/proxy-addr trust proxy entry:
+ * - Named ranges: loopback | linklocal | uniquelocal
+ * - IPv4 or IPv6 address, with optional bounded CIDR prefix (1..32 / 1..128)
+ */
+export function isValidTrustProxyEntry(entry: string): boolean {
+  if (!entry || typeof entry !== "string") {
+    return false;
+  }
+
+  if (TRUST_PROXY_PREDEFINED_RANGES.has(entry)) {
+    return true;
+  }
+
+  const slashIdx = entry.lastIndexOf("/");
+  const ipPart = slashIdx === -1 ? entry : entry.slice(0, slashIdx);
+  const ipKind = net.isIP(ipPart);
+  if (ipKind === 0) {
+    return false;
+  }
+
+  if (slashIdx === -1) {
+    return true;
+  }
+
+  const rangePart = entry.slice(slashIdx + 1);
+  if (!/^\d+$/.test(rangePart)) {
+    return false;
+  }
+
+  const prefix = Number.parseInt(rangePart, 10);
+  const maxPrefix = ipKind === 6 ? 128 : 32;
+  return prefix >= 1 && prefix <= maxPrefix;
+}
 
 /**
  * Validates that an origin string complies strictly with RFC 6454 serialized origin rules:
@@ -141,6 +183,38 @@ export const envSchema = z.object({
     .default(false),
   REDIS_SENTINEL_HOSTS: z.string().optional(),
   REDIS_SENTINEL_MASTER: z.string().optional(),
+  TRUST_PROXY: z
+    .string()
+    .optional()
+    .transform((val, ctx) => {
+      if (val === undefined) return undefined;
+      const trimmed = val.trim();
+      if (trimmed === "") return undefined;
+      const lower = trimmed.toLowerCase();
+      if (lower === "true") return true;
+      if (lower === "false") return false;
+      if (/^-?\d+$/.test(trimmed)) {
+        const hops = Number.parseInt(trimmed, 10);
+        if (hops < 0 || hops > 32) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "TRUST_PROXY integer hop count must be between 0 and 32.",
+          });
+          return undefined;
+        }
+        return hops;
+      }
+      const entries = trimmed.split(",").map((entry) => entry.trim());
+      if (entries.some((entry) => !isValidTrustProxyEntry(entry))) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "TRUST_PROXY must be 'true', 'false', an integer hop count (0-32), or comma-separated valid IP/CIDR/subnet keywords (loopback, linklocal, uniquelocal).",
+        });
+        return undefined;
+      }
+      return entries.join(", ");
+    }),
 });
 
 export type Env = z.infer<typeof envSchema>;

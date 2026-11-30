@@ -281,4 +281,55 @@ describe("Environment Configuration & Validation", () => {
     expect(parsed.JWT_ISSUER).toBe("https://custom-issuer.com");
     expect(parsed.JWT_AUDIENCE).toBe("https://custom-audience.com");
   });
+
+  it("parses optional TRUST_PROXY booleans, hop counts, and subnet strings safely", () => {
+    const base = {
+      DATABASE_URL: "postgresql://localhost:5432/db",
+      JWT_SECRET: validSecret,
+    };
+
+    expect(validateEnv(base).TRUST_PROXY).toBeUndefined();
+    expect(validateEnv({ ...base, TRUST_PROXY: "" }).TRUST_PROXY).toBeUndefined();
+    expect(validateEnv({ ...base, TRUST_PROXY: "true" }).TRUST_PROXY).toBe(true);
+    expect(validateEnv({ ...base, TRUST_PROXY: "false" }).TRUST_PROXY).toBe(false);
+    expect(validateEnv({ ...base, TRUST_PROXY: "0" }).TRUST_PROXY).toBe(0);
+    expect(validateEnv({ ...base, TRUST_PROXY: "1" }).TRUST_PROXY).toBe(1);
+    expect(validateEnv({ ...base, TRUST_PROXY: "loopback" }).TRUST_PROXY).toBe("loopback");
+    expect(validateEnv({ ...base, TRUST_PROXY: "10.0.0.0/8" }).TRUST_PROXY).toBe("10.0.0.0/8");
+    expect(validateEnv({ ...base, TRUST_PROXY: "::1/128" }).TRUST_PROXY).toBe("::1/128");
+    expect(validateEnv({ ...base, TRUST_PROXY: "loopback, 127.0.0.1" }).TRUST_PROXY).toBe(
+      "loopback, 127.0.0.1"
+    );
+
+    expect(() =>
+      validateEnv({ ...base, TRUST_PROXY: "-1" })
+    ).toThrowError(/TRUST_PROXY/);
+    expect(() =>
+      validateEnv({ ...base, TRUST_PROXY: "33" })
+    ).toThrowError(/TRUST_PROXY/);
+    expect(() =>
+      validateEnv({ ...base, TRUST_PROXY: "invalid-proxy" })
+    ).toThrowError(/TRUST_PROXY/);
+    expect(() =>
+      validateEnv({ ...base, TRUST_PROXY: "1.5" })
+    ).toThrowError(/TRUST_PROXY/);
+    expect(() =>
+      validateEnv({ ...base, TRUST_PROXY: "10.0.0.1," })
+    ).toThrowError(/TRUST_PROXY/);
+    expect(() =>
+      validateEnv({ ...base, TRUST_PROXY: "10.0.0.1/" })
+    ).toThrowError(/TRUST_PROXY/);
+    expect(() =>
+      validateEnv({ ...base, TRUST_PROXY: "10.0.0.0/99" })
+    ).toThrowError(/TRUST_PROXY/);
+    expect(() =>
+      validateEnv({ ...base, TRUST_PROXY: "10.0.0.1/0" })
+    ).toThrowError(/TRUST_PROXY/);
+    expect(() =>
+      validateEnv({ ...base, TRUST_PROXY: "::1/129" })
+    ).toThrowError(/TRUST_PROXY/);
+    expect(() =>
+      validateEnv({ ...base, TRUST_PROXY: "LOOPBACK" })
+    ).toThrowError(/TRUST_PROXY/);
+  });
 });

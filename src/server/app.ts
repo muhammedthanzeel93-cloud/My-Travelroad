@@ -22,20 +22,34 @@ import { RedisSessionStore } from "./redis/session.store";
 
 export interface AppOptions {
   prismaClient?: PrismaClient;
+  adminPrismaClient?: PrismaClient;
   corsOrigins?: string[];
   logger?: Logger;
   rateLimiter?: RequestHandler;
   sessionStore?: RedisSessionStore;
+  trustProxy?: boolean | number | string;
 }
 
 export function createApp(options: AppOptions = {}): Express {
   const app = express();
 
+  // Configure explicit reverse-proxy trust (defaults false in test/local to block header spoofing)
+  app.set("trust proxy", options.trustProxy ?? env.TRUST_PROXY ?? false);
+
   // 1. Request ID Generation & Tracing
   app.use(requestIdMiddleware);
 
-  // 2. HTTP Security Headers
-  app.use(helmet());
+  // 2. HTTP Security Headers (API CSP default-src 'none', HSTS, nosniff)
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'none'"],
+          frameAncestors: ["'none'"],
+        },
+      },
+    })
+  );
 
   // 3. CORS Controls
   const allowedOrigins = options.corsOrigins ?? env.CORS_ALLOWED_ORIGINS;
@@ -63,6 +77,7 @@ export function createApp(options: AppOptions = {}): Express {
     "/api/v1",
     createApiRouter({
       prismaClient: options.prismaClient,
+      adminPrismaClient: options.adminPrismaClient,
       rateLimiter: options.rateLimiter,
       sessionStore: options.sessionStore,
     })
