@@ -26,6 +26,16 @@ export type VerificationStatus =
   | "flagged";
 
 /**
+ * Granular fact-level verification status for an individual field.
+ */
+export type FieldStatus =
+  | "unverified"
+  | "in_review"
+  | "verified"
+  | "needs_update"
+  | "disputed";
+
+/**
  * Specific fact-level fields subject to independent verification.
  * Each fact can be verified, disputed, or outdated independently of others.
  */
@@ -163,7 +173,7 @@ export interface DestinationVerification {
   nextAuditDueAt?: IsoDateTimeString | null;
 
   /** Summary map of field-level verification statuses. */
-  fieldStatuses: Record<VerificationField, "verified" | "disputed" | "needs_update" | "unverified">;
+  fieldStatuses: Record<VerificationField, FieldStatus>;
 
   /** Array of evidence artifact IDs linked to this verification container. */
   evidenceIds: EvidenceId[];
