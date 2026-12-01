@@ -33,6 +33,7 @@ import { ApiSuccessResponse } from "../types/response.types";
 
 export interface AuthRouterOptions {
   prismaClient?: PrismaClient;
+  authPrismaClient?: PrismaClient;
   rateLimiter?: RequestHandler;
   loginRateLimiter?: RequestHandler;
   sessionStore?: RedisSessionStore;
@@ -48,7 +49,7 @@ export interface AuthRouterOptions {
  */
 export function createAuthRouter(options: AuthRouterOptions = {}): Router {
   const router = Router();
-  const dbClient = options.prismaClient ?? defaultPrisma;
+  const dbClient = options.authPrismaClient ?? options.prismaClient ?? defaultPrisma;
   const sessionStore = options.sessionStore ?? new RedisSessionStore();
   const sessionService = new SessionService(sessionStore);
 

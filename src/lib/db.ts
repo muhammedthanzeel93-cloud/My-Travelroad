@@ -9,36 +9,139 @@ export const PRISMA_LOG_CONFIG: Prisma.LogLevel[] = ["error", "warn"];
 declare global {
   // eslint-disable-next-line no-var
   var prisma: PrismaClient | undefined;
+  // eslint-disable-next-line no-var
+  var authPrisma: PrismaClient | undefined;
+  // eslint-disable-next-line no-var
+  var adminPrisma: PrismaClient | undefined;
 }
 
-export const prisma =
-  globalThis.prisma ??
-  new PrismaClient({
+/**
+ * Instantiates a PrismaClient bound to an optional role-specific datasource URL
+ * while inheriting centralized PRISMA_LOG_CONFIG.
+ */
+export function createPrismaClient(datasourceUrl?: string): PrismaClient {
+  return new PrismaClient({
     log: PRISMA_LOG_CONFIG,
+    ...(datasourceUrl ? { datasources: { db: { url: datasourceUrl } } } : {}),
   });
+}
+
+function resolveRolePrismaClient(
+  roleUrlRaw: string | undefined,
+  globalKey: "authPrisma" | "adminPrisma",
+  fallbackClient: PrismaClient
+): PrismaClient {
+  const trimmedRoleUrl = roleUrlRaw?.trim();
+  const baseUrl = process.env.DATABASE_URL?.trim();
+  if (!trimmedRoleUrl || trimmedRoleUrl === baseUrl) {
+    return fallbackClient;
+  }
+
+  const existing = globalThis[globalKey];
+  if (existing) {
+    return existing;
+  }
+
+  const client = createPrismaClient(trimmedRoleUrl);
+  if (process.env.NODE_ENV !== "production") {
+    globalThis[globalKey] = client;
+  }
+  return client;
+}
+
+export const prisma = globalThis.prisma ?? createPrismaClient();
 
 if (process.env.NODE_ENV !== "production") {
   globalThis.prisma = prisma;
 }
 
+export const authPrisma = resolveRolePrismaClient(
+  process.env.DATABASE_AUTH_URL,
+  "authPrisma",
+  prisma
+);
+
+export const adminPrisma = resolveRolePrismaClient(
+  process.env.DATABASE_ADMIN_URL,
+  "adminPrisma",
+  prisma
+);
+
 export const db = prisma;
+
+function getUniqueActiveClients(): PrismaClient[] {
+  return Array.from(new Set([prisma, authPrisma, adminPrisma]));
+}
 
 /**
  * Database Lifecycle Management Helpers
  */
 
-/**
- * Explicitly connects the Prisma Client to the database.
- */
-export async function connectDatabase(): Promise<void> {
-  await prisma.$connect();
+function parseDbUser(urlStr: string): string {
+  try {
+    return new URL(urlStr).username || "";
+  } catch {
+    return "";
+  }
 }
 
 /**
- * Gracefully disconnects the Prisma Client and closes all connection pools.
+ * Enforces fail-closed role pool separation when running in production.
+ * Retains single-URL fallback in development and test environments.
+ */
+export function assertProductionRolePoolsConfigured(
+  sourceEnv: Record<string, string | undefined> = process.env
+): void {
+  if (sourceEnv.NODE_ENV !== "production") {
+    return;
+  }
+
+  const baseUrl = sourceEnv.DATABASE_URL?.trim();
+  const authUrl = sourceEnv.DATABASE_AUTH_URL?.trim();
+  const adminUrl = sourceEnv.DATABASE_ADMIN_URL?.trim();
+  const directUrl = sourceEnv.DIRECT_URL?.trim();
+
+  if (!baseUrl || !authUrl || !adminUrl || !directUrl) {
+    throw new Error(
+      "PRODUCTION DATABASE CONFIGURATION ERROR: DATABASE_URL, DATABASE_AUTH_URL, DATABASE_ADMIN_URL, and DIRECT_URL must all be explicitly configured in production."
+    );
+  }
+
+  if (authUrl === baseUrl || adminUrl === baseUrl || adminUrl === authUrl) {
+    throw new Error(
+      "PRODUCTION DATABASE CONFIGURATION ERROR: Role-specific connection URLs (DATABASE_URL, DATABASE_AUTH_URL, DATABASE_ADMIN_URL) must be distinct in production."
+    );
+  }
+
+  const baseUser = parseDbUser(baseUrl);
+  const authUser = parseDbUser(authUrl);
+  const adminUser = parseDbUser(adminUrl);
+  if (
+    (baseUser && authUser && baseUser === authUser) ||
+    (baseUser && adminUser && baseUser === adminUser) ||
+    (authUser && adminUser && authUser === adminUser)
+  ) {
+    throw new Error(
+      "PRODUCTION DATABASE CONFIGURATION ERROR: DATABASE_URL, DATABASE_AUTH_URL, and DATABASE_ADMIN_URL must authenticate as distinct database roles in production."
+    );
+  }
+}
+
+/**
+ * Explicitly connects all active role-separated Prisma Clients to the database.
+ */
+export async function connectDatabase(): Promise<void> {
+  assertProductionRolePoolsConfigured(process.env);
+  await Promise.all(getUniqueActiveClients().map((client) => client.$connect()));
+}
+
+/**
+ * Gracefully disconnects all active role-separated Prisma Clients and closes pools.
  */
 export async function disconnectDatabase(): Promise<void> {
-  await prisma.$disconnect();
+  await Promise.all(
+    getUniqueActiveClients().map((client) => client.$disconnect())
+  );
 }
 
 /**
@@ -51,6 +154,25 @@ export async function checkDatabaseHealth(): Promise<boolean> {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Probes PostGIS extension availability on the active PostgreSQL connection.
+ */
+export async function checkPostgisHealth(
+  client: PrismaClient = prisma
+): Promise<{ available: boolean; version?: string }> {
+  try {
+    const rows = await client.$queryRaw<Array<{ version: string }>>`
+      SELECT PostGIS_Version() AS version
+    `;
+    return {
+      available: Boolean(rows[0]?.version),
+      version: rows[0]?.version,
+    };
+  } catch {
+    return { available: false };
   }
 }
 

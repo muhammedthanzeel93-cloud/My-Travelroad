@@ -9,7 +9,7 @@ import { prisma as defaultPrisma } from "../../lib/db";
 import { hashPassword } from "../auth/password";
 import { RegisterRequestInput } from "../auth/register.schema";
 import { ConflictError, InternalServerError } from "../errors/app-error";
-import { logger } from "../../config/logger";
+import { logger, sanitizeErrorForLog } from "../../config/logger";
 
 export interface RegistrationResult {
   account: {
@@ -144,10 +144,10 @@ export async function registerTouristAccount(
       throw err;
     }
 
-    // Log unexpected errors securely without passwords or hashes
+    // Log unexpected errors securely without passwords, hashes, or connection URLs
     logger.error(
       {
-        err,
+        err: sanitizeErrorForLog(err),
         email: input.email,
         handle: input.handle,
       },

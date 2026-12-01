@@ -232,13 +232,33 @@ describe("Database Safety Guard & Host Allowlist Unit Tests", () => {
         ).toThrowError(/appears to be a production or remote cloud server/);
       });
 
-      it("rejects remote cloud providers (AWS, Supabase)", () => {
+      it("rejects remote cloud providers (AWS, Supabase, Neon, Render, Railway, Aiven, Azure)", () => {
         expect(() =>
           assertTestDatabaseSafety("mytravelroad_test", "db.xyz.supabase.co", validContext)
         ).toThrowError(/appears to be a production or remote cloud server/);
 
         expect(() =>
           assertTestDatabaseSafety("mytravelroad_test", "rds.amazonaws.com", validContext)
+        ).toThrowError(/appears to be a production or remote cloud server/);
+
+        expect(() =>
+          assertTestDatabaseSafety("mytravelroad_test", "ep-cool-123.us-east-2.aws.neon.tech", validContext)
+        ).toThrowError(/appears to be a production or remote cloud server/);
+
+        expect(() =>
+          assertTestDatabaseSafety("mytravelroad_test", "dpg-123.oregon-postgres.render.com", validContext)
+        ).toThrowError(/appears to be a production or remote cloud server/);
+
+        expect(() =>
+          assertTestDatabaseSafety("mytravelroad_test", "viaduct.proxy.rlwy.railway.app", validContext)
+        ).toThrowError(/appears to be a production or remote cloud server/);
+
+        expect(() =>
+          assertTestDatabaseSafety("mytravelroad_test", "pg-123.aivencloud.com", validContext)
+        ).toThrowError(/appears to be a production or remote cloud server/);
+
+        expect(() =>
+          assertTestDatabaseSafety("mytravelroad_test", "mytravel.postgres.database.azure.com", validContext)
         ).toThrowError(/appears to be a production or remote cloud server/);
       });
 

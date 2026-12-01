@@ -8,7 +8,7 @@ import { ZodError } from "zod";
 import { AppError, NotFoundError } from "../errors/app-error";
 import { ErrorCode } from "../errors/error-codes";
 import { ApiErrorResponse, ApiErrorDetail } from "../types/response.types";
-import { logger } from "../../config/logger";
+import { logger, sanitizeErrorForLog } from "../../config/logger";
 
 /**
  * 404 Catch-All Handler
@@ -81,8 +81,11 @@ export function errorHandler(
     code = ErrorCode.FORBIDDEN_ACCESS;
     message = "Cross-origin request forbidden by CORS policy";
   } else {
-    // Unexpected internal server error — log stack trace securely without leaking to client
-    log.error({ err, requestId }, "Unhandled internal exception encountered");
+    // Unexpected internal server error — log sanitized error summary securely without leaking to client
+    log.error(
+      { err: sanitizeErrorForLog(err), requestId },
+      "Unhandled internal exception encountered"
+    );
   }
 
   const errorEnvelope: ApiErrorResponse = {

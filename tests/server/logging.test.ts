@@ -9,6 +9,7 @@ import request from "supertest";
 import { Prisma } from "@prisma/client";
 import { requestIdMiddleware } from "../../src/server/middleware/request-id";
 import { createRequestLoggerMiddleware } from "../../src/server/middleware/request-logger";
+import { sanitizeUrlSecrets, sanitizeErrorForLog } from "../../src/config/logger";
 import { prisma, PRISMA_LOG_CONFIG } from "../../src/lib/db";
 
 describe("Pino Sensitive Data Redaction", () => {
@@ -187,5 +188,21 @@ describe("Pino Sensitive Data Redaction", () => {
     } finally {
       process.stdout.write = originalStdoutWrite;
     }
+  });
+
+  it("strips credentials and passwords from PostgreSQL and Redis URLs inside logged errors", () => {
+    const rawMsg =
+      "Connection failed at postgresql://admin_role:P@ssw0rd!Secret@db.hosted.example:5432/prod?password=leakValue and rediss://default:RedisPass123@cache.example.com:6380";
+
+    const sanitized = sanitizeUrlSecrets(rawMsg);
+    expect(sanitized).toContain("postgresql://[REDACTED]@db.hosted.example:5432/prod");
+    expect(sanitized).toContain("rediss://[REDACTED]@cache.example.com:6380");
+    expect(sanitized).not.toContain("P@ssw0rd!Secret");
+    expect(sanitized).not.toContain("leakValue");
+    expect(sanitized).not.toContain("RedisPass123");
+
+    const safeErr = sanitizeErrorForLog(new Error(rawMsg)) as Record<string, unknown>;
+    expect(String(safeErr.message)).not.toContain("P@ssw0rd!Secret");
+    expect(String(safeErr.message)).not.toContain("RedisPass123");
   });
 });

@@ -6,10 +6,37 @@
 import { Router, Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
 import { prisma as defaultPrisma } from "../../lib/db";
+import { sanitizeErrorForLog } from "../../config/logger";
+import { RedisSessionStore } from "../redis/session.store";
 import { ApiSuccessResponse, ApiErrorResponse } from "../types/response.types";
 import { ErrorCode } from "../errors/error-codes";
 
-export function createHealthRouter(prismaClient: PrismaClient = defaultPrisma): Router {
+export interface HealthRouterOptions {
+  prismaClient?: PrismaClient;
+  sessionStore?: RedisSessionStore;
+  includeRedisProbe?: boolean;
+}
+
+function isPrismaClientLike(value: unknown): value is PrismaClient {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { $queryRaw?: unknown }).$queryRaw === "function"
+  );
+}
+
+export function createHealthRouter(
+  prismaOrOptions?: PrismaClient | HealthRouterOptions
+): Router {
+  const resolvedOptions: HealthRouterOptions = isPrismaClientLike(prismaOrOptions)
+    ? { prismaClient: prismaOrOptions }
+    : (prismaOrOptions ?? {});
+  const prismaClient = resolvedOptions.prismaClient ?? defaultPrisma;
+  const checkRedis = Boolean(resolvedOptions.includeRedisProbe);
+  const sessionStore = checkRedis
+    ? (resolvedOptions.sessionStore ?? new RedisSessionStore())
+    : undefined;
+
   const router = Router();
 
   /**
@@ -35,8 +62,8 @@ export function createHealthRouter(prismaClient: PrismaClient = defaultPrisma): 
 
   /**
    * GET /health/ready
-   * Readiness probe verifying active database connectivity via SELECT 1.
-   * Suppresses database connection strings, error messages, and internal traces on failure.
+   * Readiness probe verifying active database (and optionally Redis) connectivity.
+   * Suppresses connection strings, error messages, and internal traces on failure.
    */
   router.get("/ready", async (req: Request, res: Response) => {
     const requestId = req.id || "unknown";
@@ -44,24 +71,12 @@ export function createHealthRouter(prismaClient: PrismaClient = defaultPrisma): 
 
     try {
       await prismaClient.$queryRaw`SELECT 1`;
-
-      const response: ApiSuccessResponse<{
-        status: string;
-        database: string;
-        timestamp: string;
-      }> = {
-        success: true,
-        data: {
-          status: "ready",
-          database: "connected",
-          timestamp,
-        },
-      };
-
-      res.status(200).json(response);
     } catch (err) {
       if (req.log) {
-        req.log.error({ err, requestId }, "Database readiness probe failed");
+        req.log.error(
+          { err: sanitizeErrorForLog(err), requestId },
+          "Database readiness probe failed"
+        );
       }
 
       const errorResponse: ApiErrorResponse = {
@@ -75,7 +90,63 @@ export function createHealthRouter(prismaClient: PrismaClient = defaultPrisma): 
       };
 
       res.status(503).json(errorResponse);
+      return;
     }
+
+    if (checkRedis && sessionStore) {
+      const redisReady = await sessionStore.ping();
+      if (!redisReady) {
+        if (req.log) {
+          req.log.error({ requestId }, "Redis readiness probe failed");
+        }
+
+        const errorResponse: ApiErrorResponse = {
+          success: false,
+          error: {
+            code: ErrorCode.SERVICE_UNAVAILABLE,
+            message: "Redis readiness check failed",
+            requestId,
+            timestamp,
+          },
+        };
+
+        res.status(503).json(errorResponse);
+        return;
+      }
+
+      const response: ApiSuccessResponse<{
+        status: string;
+        database: string;
+        redis: string;
+        timestamp: string;
+      }> = {
+        success: true,
+        data: {
+          status: "ready",
+          database: "connected",
+          redis: "connected",
+          timestamp,
+        },
+      };
+
+      res.status(200).json(response);
+      return;
+    }
+
+    const response: ApiSuccessResponse<{
+      status: string;
+      database: string;
+      timestamp: string;
+    }> = {
+      success: true,
+      data: {
+        status: "ready",
+        database: "connected",
+        timestamp,
+      },
+    };
+
+    res.status(200).json(response);
   });
 
   return router;

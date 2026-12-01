@@ -160,12 +160,20 @@ export function assertTestDatabaseSafety(
 
   // 6. Reject production or remote cloud host targets (Defense-in-Depth)
   const normalizedHost = normalizeHost(host);
-  if (
-    normalizedHost.includes("prod") ||
-    normalizedHost.includes("production") ||
-    normalizedHost.includes("amazonaws.com") ||
-    normalizedHost.includes("supabase.co")
-  ) {
+  const restrictedCloudPatterns = [
+    "prod",
+    "production",
+    "amazonaws.com",
+    "supabase.co",
+    "neon.tech",
+    "render.com",
+    "railway.app",
+    "ondigitalocean.com",
+    "aivencloud.com",
+    "database.azure.com",
+    "cockroachlabs.cloud",
+  ];
+  if (restrictedCloudPatterns.some((pattern) => normalizedHost.includes(pattern))) {
     throw new Error(
       `SAFETY CHECK FAILED: Host '${host}' appears to be a production or remote cloud server. Integration tests must run against an isolated local or test container instance.`
     );

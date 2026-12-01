@@ -87,4 +87,37 @@ describe("Health & Readiness Probes", () => {
     expect(rawBody).not.toContain("10.0.0.5");
     expect(rawBody).not.toContain("stack");
   });
+
+  it("GET /health/ready probes Redis when includeRedisReadinessProbe is enabled", async () => {
+    const mockPrisma = {
+      $queryRaw: vi.fn().mockResolvedValue([{ "?column?": 1 }]),
+    } as unknown as PrismaClient;
+
+    const okStore = { ping: vi.fn().mockResolvedValue(true) } as any;
+    const readyApp = createApp({
+      prismaClient: mockPrisma,
+      sessionStore: okStore,
+      includeRedisReadinessProbe: true,
+    });
+
+    const okRes = await request(readyApp).get("/health/ready");
+    expect(okRes.status).toBe(200);
+    expect(okRes.body.data).toMatchObject({
+      status: "ready",
+      database: "connected",
+      redis: "connected",
+    });
+
+    const failingStore = { ping: vi.fn().mockResolvedValue(false) } as any;
+    const failingApp = createApp({
+      prismaClient: mockPrisma,
+      sessionStore: failingStore,
+      includeRedisReadinessProbe: true,
+    });
+
+    const failRes = await request(failingApp).get("/health/ready");
+    expect(failRes.status).toBe(503);
+    expect(failRes.body.error.code).toBe("SERVICE_UNAVAILABLE");
+    expect(failRes.body.error.message).toBe("Redis readiness check failed");
+  });
 });

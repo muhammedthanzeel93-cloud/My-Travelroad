@@ -332,4 +332,94 @@ describe("Environment Configuration & Validation", () => {
       validateEnv({ ...base, TRUST_PROXY: "LOOPBACK" })
     ).toThrowError(/TRUST_PROXY/);
   });
+
+  it("validates hosted PostgreSQL role URLs, DIRECT_URL, TLS, and Redis requirements in production without leaking secrets", () => {
+    const secretDbPassword = "UltraSecretDbPassword_999";
+    const validProd = {
+      NODE_ENV: "production",
+      DATABASE_URL: `postgresql://app_user:${secretDbPassword}@db.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full`,
+      DATABASE_AUTH_URL: `postgresql://auth_role:${secretDbPassword}@db.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=require`,
+      DATABASE_ADMIN_URL: `postgresql://admin_role:${secretDbPassword}@db.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full`,
+      DIRECT_URL: `postgresql://migration_owner:${secretDbPassword}@db.example.com:5432/mytravelroad?schema=public&sslmode=verify-full`,
+      REDIS_URL: "rediss://default:RedisSecret_888@cache.example.com:6380",
+      JWT_SECRET: validSecret,
+    };
+
+    const parsedProd = validateEnv(validProd);
+    expect(parsedProd.NODE_ENV).toBe("production");
+    expect(parsedProd.DATABASE_AUTH_URL).toBe(validProd.DATABASE_AUTH_URL);
+    expect(parsedProd.DATABASE_ADMIN_URL).toBe(validProd.DATABASE_ADMIN_URL);
+    expect(parsedProd.DIRECT_URL).toBe(validProd.DIRECT_URL);
+    expect(parsedProd.REDIS_URL).toBe(validProd.REDIS_URL);
+
+    // Reject missing DIRECT_URL in production
+    const { DIRECT_URL: _omitDirect, ...missingDirect } = validProd;
+    expect(() => validateEnv(missingDirect)).toThrowError(/DIRECT_URL/);
+
+    // Reject missing DATABASE_AUTH_URL or DATABASE_ADMIN_URL in production
+    const { DATABASE_AUTH_URL: _omitAuth, ...missingAuth } = validProd;
+    expect(() => validateEnv(missingAuth)).toThrowError(/DATABASE_AUTH_URL/);
+
+    const { DATABASE_ADMIN_URL: _omitAdmin, ...missingAdmin } = validProd;
+    expect(() => validateEnv(missingAdmin)).toThrowError(/DATABASE_ADMIN_URL/);
+
+    // Reject shared database role usernames across production pools
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DATABASE_AUTH_URL: `postgresql://app_user:${secretDbPassword}@db.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=require`,
+      })
+    ).toThrowError(/distinct database role/);
+
+    // Reject local loopback DB hosts and pgbouncer=true on DIRECT_URL in production
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DATABASE_URL: `postgresql://app_user:${secretDbPassword}@localhost:5432/mytravelroad?schema=public`,
+      })
+    ).toThrowError(/local loopback/);
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DIRECT_URL: `postgresql://migration_owner:${secretDbPassword}@db.example.com:5432/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full`,
+      })
+    ).toThrowError(/bypass PgBouncer/);
+
+    // Reject sslmode=prefer or missing sslmode on non-local host in production without leaking password
+    let tlsErr: Error | null = null;
+    try {
+      validateEnv({
+        ...validProd,
+        DATABASE_URL: `postgresql://app_user:${secretDbPassword}@db.example.com:6543/mytravelroad?schema=public&sslmode=prefer`,
+      });
+    } catch (e) {
+      tlsErr = e as Error;
+    }
+    expect(tlsErr).not.toBeNull();
+    expect(tlsErr?.message).toContain("must enforce TLS");
+    expect(tlsErr?.message).not.toContain(secretDbPassword);
+
+    // Reject non-TLS REDIS_URL on non-local host in production
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        REDIS_URL: "redis://default:RedisSecret@cache.example.com:6379",
+      })
+    ).toThrowError(/REDIS_URL/);
+
+    // Reject invalid non-postgresql URL schemes without leaking secrets
+    let schemeErr: Error | null = null;
+    try {
+      validateEnv({
+        DATABASE_URL: `mysql://user:${secretDbPassword}@db.example.com/db`,
+        JWT_SECRET: validSecret,
+      });
+    } catch (e) {
+      schemeErr = e as Error;
+    }
+    expect(schemeErr).not.toBeNull();
+    expect(schemeErr?.message).toContain("postgresql://");
+    expect(schemeErr?.message).not.toContain(secretDbPassword);
+  });
 });

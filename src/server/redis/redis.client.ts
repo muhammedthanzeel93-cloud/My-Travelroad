@@ -27,17 +27,25 @@ export function createRedisClient(overrides: Partial<RedisOptions> = {}): RedisI
     }
   }
 
+  const sharedOptions: Partial<RedisOptions> = {
+    maxRetriesPerRequest: 1,
+    lazyConnect: true,
+    ...(env.REDIS_KEY_PREFIX ? { keyPrefix: env.REDIS_KEY_PREFIX } : {}),
+    retryStrategy(times) {
+      if (times > 3) return null; // Stop retrying after 3 attempts; ensureConnection re-attempts on demand
+      return Math.min(times * 100, 1000);
+    },
+  };
+
   let client: RedisInstance;
 
   // 1. Connection via explicit URL (e.g., in cloud or staging environments)
   if (env.REDIS_URL) {
+    const useTls =
+      env.REDIS_TLS_ENABLED || env.REDIS_URL.toLowerCase().startsWith("rediss://");
     client = new Redis(env.REDIS_URL, {
-      maxRetriesPerRequest: 1,
-      lazyConnect: true,
-      retryStrategy(times) {
-        if (times > 3) return null; // Stop retrying after 3 attempts
-        return Math.min(times * 100, 1000);
-      },
+      ...sharedOptions,
+      ...(useTls ? { tls: {} } : {}),
       ...overrides,
     });
   } else if (env.REDIS_SENTINEL_HOSTS && env.REDIS_SENTINEL_MASTER) {
@@ -51,8 +59,8 @@ export function createRedisClient(overrides: Partial<RedisOptions> = {}): RedisI
       sentinels,
       name: env.REDIS_SENTINEL_MASTER,
       password: env.REDIS_PASSWORD || undefined,
-      maxRetriesPerRequest: 1,
-      lazyConnect: true,
+      ...(env.REDIS_TLS_ENABLED ? { tls: {}, sentinelTLS: {} } : {}),
+      ...sharedOptions,
       ...overrides,
     });
   } else {
@@ -62,12 +70,7 @@ export function createRedisClient(overrides: Partial<RedisOptions> = {}): RedisI
       port: env.REDIS_PORT,
       password: env.REDIS_PASSWORD || undefined,
       tls: env.REDIS_TLS_ENABLED ? {} : undefined,
-      maxRetriesPerRequest: 1,
-      lazyConnect: true,
-      retryStrategy(times) {
-        if (times > 3) return null;
-        return Math.min(times * 100, 1000);
-      },
+      ...sharedOptions,
       ...overrides,
     };
 

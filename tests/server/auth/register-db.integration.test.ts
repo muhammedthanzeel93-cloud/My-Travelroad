@@ -7,6 +7,8 @@ import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
 import net from "net";
 import { PrismaClient } from "@prisma/client";
 import { PRISMA_LOG_CONFIG } from "../../../src/lib/db";
+import { parseDatabaseConfig, assertTestDatabaseSafety } from "../../helpers/db-safety.helper";
+import { sanitizeUrlSecrets } from "../../../src/config/logger";
 import { registerTouristAccount } from "../../../src/server/services/registration.service";
 import { verifyPassword } from "../../../src/server/auth/password";
 import { ConflictError } from "../../../src/server/errors/app-error";
@@ -17,73 +19,6 @@ import { ErrorCode } from "../../../src/server/errors/error-codes";
  * Guarantees zero target mismatch between safety checks and database operations.
  */
 let testPrisma: PrismaClient;
-
-/**
- * Extracts connection parameters dynamically from a database URL.
- * Never exposes raw credentials or the full connection URL in error messages.
- */
-function parseDatabaseConfig(urlStr: string | undefined): { host: string; port: number; database: string } {
-  if (!urlStr) {
-    throw new Error(
-      "Database URL is missing or empty. Please set TEST_DATABASE_URL or DATABASE_URL in your test environment or .env file."
-    );
-  }
-  try {
-    const parsed = new URL(urlStr);
-    return {
-      host: parsed.hostname || "127.0.0.1",
-      port: parsed.port ? parseInt(parsed.port, 10) : 5432,
-      database: parsed.pathname.replace(/^\//, ""),
-    };
-  } catch {
-    throw new Error(
-      "Invalid database URL format. Expected standard postgresql://[user[:password]@]host[:port]/database format."
-    );
-  }
-}
-
-/**
- * Strict database safety guard enforcing explicit opt-in and rejecting production targets.
- * Fails closed if configuration is ambiguous or missing. Never logs credentials.
- */
-function assertTestDatabaseSafety(databaseName: string, host: string): void {
-  // 1. Explicit opt-in requirement
-  if (process.env.ALLOW_DESTRUCTIVE_DB_TESTS !== "true") {
-    throw new Error(
-      `\n==============================================================================\n` +
-        `TEST DATABASE SAFETY ERROR: Destructive database integration tests are disabled.\n` +
-        `To protect development and production data, integration tests require explicit opt-in.\n\n` +
-        `To run these tests against an isolated test database:\n` +
-        `  1. Set ALLOW_DESTRUCTIVE_DB_TESTS=true\n` +
-        `  2. Set TEST_DATABASE_URL=postgresql://USER:PASSWORD@HOST:PORT/mytravelroad_test?schema=public\n` +
-        `  3. Run migrations: DATABASE_URL=$TEST_DATABASE_URL npx prisma migrate deploy\n` +
-        `==============================================================================\n`
-    );
-  }
-
-  // 2. Reject production environment
-  if (process.env.NODE_ENV === "production") {
-    throw new Error(
-      "SAFETY CHECK FAILED: Refusing to run destructive database integration tests when NODE_ENV is 'production'."
-    );
-  }
-
-  // 3. Reject production database names
-  const lowerName = databaseName.toLowerCase();
-  if (lowerName.includes("prod") || lowerName.includes("production")) {
-    throw new Error(
-      `SAFETY CHECK FAILED: Database name '${databaseName}' appears to be a production database. Integration tests require an isolated test database (e.g. 'mytravelroad_test').`
-    );
-  }
-
-  // 4. Reject production host targets
-  const lowerHost = host.toLowerCase();
-  if (lowerHost.includes("prod") || lowerHost.includes("production")) {
-    throw new Error(
-      `SAFETY CHECK FAILED: Host '${host}' appears to be a production server. Integration tests must run against an isolated local or test container instance.`
-    );
-  }
-}
 
 /**
  * Probes socket reachability with a strict timeout to prevent worker pool hangs.
@@ -114,10 +49,10 @@ describe("PostgreSQL Integration: Tourist Account Registration", () => {
   const createdEmails = new Set<string>();
 
   beforeAll(async () => {
-    // Prefer dedicated TEST_DATABASE_URL, falling back to DATABASE_URL
-    const databaseUrl = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL;
+    // Strictly require dedicated TEST_DATABASE_URL (never fall back to DATABASE_URL)
+    const databaseUrl = process.env.TEST_DATABASE_URL;
     const { host, port, database } = parseDatabaseConfig(databaseUrl);
-    assertTestDatabaseSafety(database, host);
+    assertTestDatabaseSafety(database, host, { testDatabaseUrl: databaseUrl });
 
     const reachable = await isPortReachable(port, host, 1000);
     if (!reachable) {
@@ -129,7 +64,7 @@ describe("PostgreSQL Integration: Tourist Account Registration", () => {
           `  1. Ensure PostgreSQL is running (e.g. Docker:\n` +
           `     docker run --name mytravelroad-pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 -d postgis/postgis:15-3.3)\n` +
           `  2. Set ALLOW_DESTRUCTIVE_DB_TESTS=true in your environment\n` +
-          `  3. Set TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/mytravelroad?schema=public\n` +
+          `  3. Set TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/mytravelroad_test?schema=public\n` +
           `  4. Apply database migrations: npx prisma migrate deploy\n` +
           `==============================================================================\n`
       );
@@ -158,8 +93,11 @@ describe("PostgreSQL Integration: Tourist Account Registration", () => {
       }
     } catch (err) {
       await testPrisma.$disconnect();
+      const safeErrMsg = sanitizeUrlSecrets(
+        err instanceof Error ? err.message : String(err)
+      );
       throw new Error(
-        `POSTGRESQL HEALTH/IDENTITY CHECK FAILED: Connected to port ${port} on ${host}, but database validation query failed: ${err instanceof Error ? err.message : String(err)}`
+        `POSTGRESQL HEALTH/IDENTITY CHECK FAILED: Connected to port ${port} on ${host}, but database validation query failed: ${safeErrMsg}`
       );
     }
   });

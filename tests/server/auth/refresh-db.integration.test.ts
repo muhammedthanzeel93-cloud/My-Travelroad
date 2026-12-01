@@ -9,6 +9,7 @@ import { PrismaClient } from "@prisma/client";
 import RedisMock from "ioredis-mock";
 import { setupRedisMock } from "../helpers/redis-mock.helper";
 import { PRISMA_LOG_CONFIG } from "../../../src/lib/db";
+import { parseDatabaseConfig, assertTestDatabaseSafety } from "../../helpers/db-safety.helper";
 import { registerTouristAccount } from "../../../src/server/services/registration.service";
 import { authenticateLogin } from "../../../src/server/services/login.service";
 import { SessionService } from "../../../src/server/services/session.service";
@@ -17,55 +18,6 @@ import { UnauthorizedError, ForbiddenError } from "../../../src/server/errors/ap
 import { ErrorCode } from "../../../src/server/errors/error-codes";
 
 let testPrisma: PrismaClient;
-
-function parseDatabaseConfig(urlStr: string | undefined): { host: string; port: number; database: string } {
-  if (!urlStr) {
-    throw new Error(
-      "Database URL is missing or empty. Please set TEST_DATABASE_URL or DATABASE_URL in your test environment or .env file."
-    );
-  }
-  try {
-    const parsed = new URL(urlStr);
-    return {
-      host: parsed.hostname || "127.0.0.1",
-      port: parsed.port ? parseInt(parsed.port, 10) : 5432,
-      database: parsed.pathname.replace(/^\//, ""),
-    };
-  } catch {
-    throw new Error(
-      "Invalid database URL format. Expected standard postgresql://[user[:password]@]host[:port]/database format."
-    );
-  }
-}
-
-function assertTestDatabaseSafety(databaseName: string, host: string): void {
-  if (process.env.ALLOW_DESTRUCTIVE_DB_TESTS !== "true") {
-    throw new Error(
-      `TEST DATABASE SAFETY ERROR: Destructive database integration tests are disabled. ` +
-      `Set ALLOW_DESTRUCTIVE_DB_TESTS=true to enable.`
-    );
-  }
-
-  if (process.env.NODE_ENV === "production") {
-    throw new Error(
-      "SAFETY CHECK FAILED: Refusing to run destructive database integration tests when NODE_ENV is 'production'."
-    );
-  }
-
-  const lowerName = databaseName.toLowerCase();
-  if (lowerName.includes("prod") || lowerName.includes("production")) {
-    throw new Error(
-      `SAFETY CHECK FAILED: Database name '${databaseName}' appears to be a production database.`
-    );
-  }
-
-  const lowerHost = host.toLowerCase();
-  if (lowerHost.includes("prod") || lowerHost.includes("production")) {
-    throw new Error(
-      `SAFETY CHECK FAILED: Host '${host}' appears to be a production server.`
-    );
-  }
-}
 
 async function isPortReachable(port: number, host: string, timeoutMs = 1000): Promise<boolean> {
   return new Promise((resolve) => {
@@ -95,10 +47,10 @@ describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
   let sessionService: SessionService;
 
   beforeAll(async () => {
-    const databaseUrl = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL;
+    const databaseUrl = process.env.TEST_DATABASE_URL;
     const { host, port, database } = parseDatabaseConfig(databaseUrl);
 
-    assertTestDatabaseSafety(database, host);
+    assertTestDatabaseSafety(database, host, { testDatabaseUrl: databaseUrl });
 
     const reachable = await isPortReachable(port, host, 2000);
     if (!reachable) {

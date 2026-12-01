@@ -7,6 +7,7 @@
 import { Request, Response, NextFunction } from "express";
 import { PrismaClient } from "@prisma/client";
 import { prisma } from "../../lib/db";
+import { sanitizeErrorForLog } from "../../config/logger";
 import {
   verifyAccessToken,
   isValidUserRole,
@@ -186,7 +187,7 @@ export function createAuthenticateMiddleware(
       }
 
       req.log?.error(
-        { err },
+        { err: sanitizeErrorForLog(err) },
         "Database or unexpected failure during authentication verification"
       );
 

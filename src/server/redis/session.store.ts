@@ -109,7 +109,7 @@ export class RedisSessionStore {
    */
   private async ensureConnection(): Promise<void> {
     try {
-      if (this.client.status === "wait") {
+      if (this.client.status === "wait" || this.client.status === "end") {
         await this.client.connect();
       }
     } catch (err) {

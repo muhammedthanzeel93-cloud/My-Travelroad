@@ -20,6 +20,7 @@ import { RequestAuditContext } from "./destination.types";
 
 export interface AdminDestinationRouterOptions {
   prismaClient?: PrismaClient;
+  authPrismaClient?: PrismaClient;
 }
 
 export function createAdminDestinationRouter(
@@ -27,8 +28,9 @@ export function createAdminDestinationRouter(
 ): Router {
   const router = Router();
   const dbClient = options.prismaClient ?? defaultPrisma;
+  const authDbClient = options.authPrismaClient ?? dbClient;
   const service = new DestinationService(dbClient);
-  const authenticate = createAuthenticateMiddleware(dbClient);
+  const authenticate = createAuthenticateMiddleware(authDbClient);
 
   // Helper to extract audit context
   function getAuditContext(req: Request): RequestAuditContext {

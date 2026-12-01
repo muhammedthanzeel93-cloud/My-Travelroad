@@ -1,5 +1,6 @@
 import { spawnSync } from "child_process";
 import * as path from "path";
+import { isApprovedTestHost, normalizeHost } from "../helpers/db-safety.helper";
 
 function main() {
   console.log("=======================================================");
@@ -17,6 +18,17 @@ function main() {
   const port = process.env.PGPORT || "5432";
   const user = process.env.PGUSER || "postgres";
   const dbname = process.env.PGDATABASE || "mytravelroad";
+
+  const normalizedHost = normalizeHost(host);
+  if (
+    !isApprovedTestHost(normalizedHost, process.env.TEST_ALLOWED_DB_HOSTS?.split(",")) &&
+    process.env.ALLOW_REMOTE_SQL_VERIFICATION !== "true"
+  ) {
+    console.error(
+      `SAFETY CHECK FAILED: Refusing to run SQL verification against unapproved host '${host}'. Set ALLOW_REMOTE_SQL_VERIFICATION=true to override explicitly.`
+    );
+    process.exit(1);
+  }
 
   console.log(`Connecting to: ${user}@${host}:${port}/${dbname}`);
   console.log(`Using executable: ${psqlBin}`);

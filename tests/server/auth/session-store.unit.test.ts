@@ -57,6 +57,20 @@ describe("RedisSessionStore Key Naming & Hash-Tag Contract", () => {
       ServiceUnavailableError
     );
   });
+
+  it("re-attempts connect when client status has entered 'end'", async () => {
+    const connectSpy = vi.fn().mockResolvedValue(undefined);
+    const endedClient = {
+      status: "end",
+      connect: connectSpy,
+      hgetall: vi.fn().mockResolvedValue({}),
+    } as any;
+
+    const recoveringStore = new RedisSessionStore(endedClient);
+    await recoveringStore.getFamily(familyId);
+
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("Anti-CSRF Protection Middleware", () => {

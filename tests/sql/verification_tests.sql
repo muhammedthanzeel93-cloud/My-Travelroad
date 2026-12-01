@@ -591,10 +591,100 @@ BEGIN
 END;
 $$;
 
+-- ------------------------------------------------------------------------------
+-- Test 16: Phase 4 Restricted Metadata Redaction & Role-Scoped Least Privilege
+-- ------------------------------------------------------------------------------
+DO $$
+DECLARE
+    v_cat_id UUID := gen_random_uuid();
+    v_dest_id UUID := gen_random_uuid();
+    v_postal VARCHAR(20);
+    v_transit JSONB;
+    v_addr TEXT;
+BEGIN
+    INSERT INTO destination_categories (id, slug, name, short_label, description, icon_key)
+    VALUES (v_cat_id, 'phase4-mask-cat', 'Mask Test Cat', 'Mask', 'Test description', 'shield');
+
+    INSERT INTO destinations (id, slug, title, short_description, full_description, primary_category_id)
+    VALUES (v_dest_id, 'phase4-masked-dest', 'Masked Site', 'Short desc', 'Full desc', v_cat_id);
+
+    INSERT INTO destination_locations (
+        destination_id, coordinates, is_restricted, restriction_reason,
+        public_approximate_centroid, public_approximate_display_name,
+        formatted_address, locality, taluk_or_subdivision, district, state_or_province, country_code,
+        postal_code, nearest_transit_hub
+    ) VALUES (
+        v_dest_id,
+        ST_SetSRID(ST_MakePoint(76.2234, 11.2789), 4326)::geography,
+        TRUE,
+        'tribal_settlement',
+        NULL,
+        'Restricted Buffer Zone',
+        'Secret Inner Hamlet 123',
+        'Inner Hamlet',
+        'Nilambur',
+        'Malappuram',
+        'Kerala',
+        'IN',
+        '679329',
+        '{"type":"bus_terminal","name":"Secret Stop","distanceKm":1.2}'::jsonb
+    );
+
+    SELECT postal_code, nearest_transit_hub, formatted_address
+    INTO v_postal, v_transit, v_addr
+    FROM v_public_destination_locations
+    WHERE destination_id = v_dest_id;
+
+    IF v_postal IS NOT NULL OR v_transit IS NOT NULL OR v_addr IS NOT NULL THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: v_public_destination_locations exposed restricted metadata (postal: %, transit: %, addr: %)!',
+            v_postal, v_transit, v_addr;
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_user') THEN
+        IF has_table_privilege('app_user', 'destination_locations', 'SELECT') THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: app_user must NOT have SELECT privilege on destination_locations!';
+        END IF;
+        IF has_table_privilege('app_user', 'account_security_credentials', 'SELECT') THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: app_user must NOT have SELECT privilege on account_security_credentials!';
+        END IF;
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'auth_service_role') THEN
+        IF has_column_privilege('auth_service_role', 'accounts', 'role', 'UPDATE')
+           OR has_column_privilege('auth_service_role', 'accounts', 'type', 'UPDATE') THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: auth_service_role must NOT update accounts.role or accounts.type!';
+        END IF;
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'admin_service_role') THEN
+        IF has_table_privilege('admin_service_role', 'audit_log_telemetry', 'UPDATE')
+           OR has_table_privilege('admin_service_role', 'audit_logs', 'DELETE') THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: admin_service_role must NOT update audit_log_telemetry or delete audit_logs!';
+        END IF;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public'
+          AND p.proname = 'trg_prevent_system_account_child_records'
+          AND p.prosecdef = TRUE
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: trg_prevent_system_account_child_records must execute as SECURITY DEFINER!';
+    END IF;
+
+    IF has_function_privilege('PUBLIC', 'public.trg_prevent_system_account_child_records()', 'EXECUTE') THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: EXECUTE on trg_prevent_system_account_child_records() must be revoked from PUBLIC!';
+    END IF;
+
+    RAISE NOTICE 'Test 16 PASSED: View metadata redaction and role least-privilege boundaries verified.';
+END;
+$$;
+
 DO $$
 BEGIN
     RAISE NOTICE '==============================================================================';
-    RAISE NOTICE 'ALL 15 DATABASE TESTS PASSED SUCCESSFULLY!';
+    RAISE NOTICE 'ALL 16 DATABASE TESTS PASSED SUCCESSFULLY!';
     RAISE NOTICE '==============================================================================';
 END;
 $$;

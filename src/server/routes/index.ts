@@ -13,22 +13,31 @@ import { createAdminDestinationRouter } from "../destinations/admin-destination.
 
 export interface ApiRouterOptions {
   prismaClient?: PrismaClient;
+  authPrismaClient?: PrismaClient;
   adminPrismaClient?: PrismaClient;
   rateLimiter?: RequestHandler;
   sessionStore?: RedisSessionStore;
+  includeRedisReadinessProbe?: boolean;
 }
 
 export function createApiRouter(options: ApiRouterOptions = {}): Router {
   const router = Router();
 
   // Foundational health & readiness endpoints
-  router.use("/health", createHealthRouter(options.prismaClient));
+  router.use(
+    "/health",
+    createHealthRouter({
+      prismaClient: options.prismaClient,
+      sessionStore: options.sessionStore,
+      includeRedisProbe: options.includeRedisReadinessProbe,
+    })
+  );
 
   // Module A: Authentication & Identity endpoints
   router.use(
     "/auth",
     createAuthRouter({
-      prismaClient: options.prismaClient,
+      prismaClient: options.authPrismaClient ?? options.prismaClient,
       rateLimiter: options.rateLimiter,
       sessionStore: options.sessionStore,
     })
@@ -47,6 +56,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
     "/admin/destinations",
     createAdminDestinationRouter({
       prismaClient: options.adminPrismaClient ?? options.prismaClient,
+      authPrismaClient: options.authPrismaClient,
     })
   );
 

@@ -447,7 +447,7 @@ export class DestinationService {
       throw new NotFoundError("Destination not found");
     }
 
-    // Query 3-tier projected location
+    // Query 3-tier projected location exclusively via the sanitized public projection view
     const locationRows = await this.prisma.$queryRaw<Array<{
       is_restricted: boolean;
       restriction_reason: string | null;
@@ -467,20 +467,13 @@ export class DestinationService {
         ST_X(vdl.public_coordinates::geometry) AS longitude,
         ST_Y(vdl.public_coordinates::geometry) AS latitude,
         vdl.public_locality_name,
-        CASE
-          WHEN vdl.is_restricted THEN NULL
-          ELSE dl.formatted_address
-        END AS formatted_address,
+        vdl.formatted_address,
         vdl.taluk_or_subdivision,
         vdl.district,
         vdl.state_or_province,
         vdl.country_code,
-        CASE
-          WHEN vdl.is_restricted THEN NULL
-          ELSE vdl.postal_code
-        END AS postal_code
+        vdl.postal_code
       FROM v_public_destination_locations vdl
-      LEFT JOIN destination_locations dl ON dl.destination_id = vdl.destination_id
       WHERE vdl.destination_id = ${destination.id}::uuid
     `;
 

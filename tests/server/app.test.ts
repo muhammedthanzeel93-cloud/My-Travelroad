@@ -208,4 +208,59 @@ describe("Express Application Factory", () => {
     expect(trustedRes.status).toBe(422);
     expect(capturedIps[1]).toBe("203.0.113.50");
   });
+
+  it("routes /api/v1/auth/* and admin authenticate checks through authPrismaClient when provided", async () => {
+    const accountId = "550e8400-e29b-41d4-a716-446655440012";
+    const token = await signAccessToken({
+      sub: accountId,
+      email: "curator@example.com",
+      role: "curator",
+      emailVerified: true,
+      type: "individual",
+      status: "active",
+      gen: 1,
+    });
+
+    const publicFindUnique = vi.fn();
+    const authFindUnique = vi.fn().mockResolvedValue({
+      id: accountId,
+      email: "curator@example.com",
+      emailVerified: true,
+      status: "active",
+      type: "individual",
+      role: "curator",
+      createdAt: new Date("2026-11-18T12:00:00.000Z"),
+      securityCredentials: { passwordChangedAt: null },
+      touristProfile: null,
+    });
+    const adminFindUnique = vi.fn();
+    const adminQueryRaw = vi
+      .fn()
+      .mockResolvedValueOnce([{ count: BigInt(0) }])
+      .mockResolvedValueOnce([]);
+
+    const app = createApp({
+      prismaClient: { account: { findUnique: publicFindUnique } } as unknown as PrismaClient,
+      authPrismaClient: { account: { findUnique: authFindUnique } } as unknown as PrismaClient,
+      adminPrismaClient: {
+        account: { findUnique: adminFindUnique },
+        $queryRaw: adminQueryRaw,
+      } as unknown as PrismaClient,
+    });
+
+    const authMeRes = await request(app)
+      .get("/api/v1/auth/me")
+      .set("Authorization", `Bearer ${token}`);
+    expect(authMeRes.status).toBe(200);
+    expect(authFindUnique).toHaveBeenCalledTimes(2);
+    expect(publicFindUnique).not.toHaveBeenCalled();
+
+    const adminListRes = await request(app)
+      .get("/api/v1/admin/destinations")
+      .set("Authorization", `Bearer ${token}`);
+    expect(adminListRes.status).toBe(200);
+    expect(authFindUnique).toHaveBeenCalledTimes(3);
+    expect(adminFindUnique).not.toHaveBeenCalled();
+    expect(adminQueryRaw).toHaveBeenCalledTimes(2);
+  });
 });

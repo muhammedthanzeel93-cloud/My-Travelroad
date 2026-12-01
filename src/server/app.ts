@@ -22,11 +22,13 @@ import { RedisSessionStore } from "./redis/session.store";
 
 export interface AppOptions {
   prismaClient?: PrismaClient;
+  authPrismaClient?: PrismaClient;
   adminPrismaClient?: PrismaClient;
   corsOrigins?: string[];
   logger?: Logger;
   rateLimiter?: RequestHandler;
   sessionStore?: RedisSessionStore;
+  includeRedisReadinessProbe?: boolean;
   trustProxy?: boolean | number | string;
 }
 
@@ -70,16 +72,25 @@ export function createApp(options: AppOptions = {}): Express {
 
   // 7. Route Mounting
   // Top-level liveness & readiness probes for load balancers / container orchestrators
-  app.use("/health", createHealthRouter(options.prismaClient));
+  app.use(
+    "/health",
+    createHealthRouter({
+      prismaClient: options.prismaClient,
+      sessionStore: options.sessionStore,
+      includeRedisProbe: options.includeRedisReadinessProbe,
+    })
+  );
 
   // Versioned API routes
   app.use(
     "/api/v1",
     createApiRouter({
       prismaClient: options.prismaClient,
+      authPrismaClient: options.authPrismaClient,
       adminPrismaClient: options.adminPrismaClient,
       rateLimiter: options.rateLimiter,
       sessionStore: options.sessionStore,
+      includeRedisReadinessProbe: options.includeRedisReadinessProbe,
     })
   );
 

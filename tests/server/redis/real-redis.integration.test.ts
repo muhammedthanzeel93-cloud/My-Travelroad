@@ -39,10 +39,30 @@ describe("Live Native Redis Integration Test Suite", () => {
   };
 
   beforeAll(async () => {
-    // Connect directly to live native Redis test server
+    if (process.env.USE_REAL_REDIS !== "true") {
+      throw new Error(
+        "REDIS INTEGRATION SAFETY ERROR: Real Redis integration tests require explicit opt-in via USE_REAL_REDIS=true before flushing isolated Redis test DB."
+      );
+    }
+
+    const rawDb = process.env.TEST_REDIS_DB ?? "15";
+    if (!/^\d+$/.test(rawDb.trim())) {
+      throw new Error(
+        "REDIS INTEGRATION SAFETY ERROR: TEST_REDIS_DB must be an integer between 1 and 15."
+      );
+    }
+    const testRedisDb = Number.parseInt(rawDb.trim(), 10);
+    if (testRedisDb < 1 || testRedisDb > 15) {
+      throw new Error(
+        `REDIS INTEGRATION SAFETY ERROR: TEST_REDIS_DB (${testRedisDb}) must be between 1 and 15; flushing DB 0 is forbidden.`
+      );
+    }
+
+    // Connect directly to live native Redis isolated test DB (never DB 0)
     realRedis = new Redis({
       host: "127.0.0.1",
       port: 6379,
+      db: testRedisDb,
       lazyConnect: false,
       maxRetriesPerRequest: 1,
       retryStrategy: () => null,
