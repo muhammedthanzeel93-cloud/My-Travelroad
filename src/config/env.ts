@@ -5,6 +5,12 @@
 
 import net from "node:net";
 import { z } from "zod";
+import {
+  isLocalHostname,
+  isValidPostgresUrl,
+  parseUrlSafely,
+  validateProductionPostgresEnvironment,
+} from "./postgres-url";
 
 const TRUST_PROXY_PREDEFINED_RANGES = new Set([
   "loopback",
@@ -113,30 +119,7 @@ export function isValidHttpOrigin(origin: string): boolean {
   }
 }
 
-const LOCAL_DB_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
-const STRICT_PG_SSL_MODES = new Set(["require", "verify-ca", "verify-full"]);
-
-function parseUrlSafely(raw: string): URL | null {
-  try {
-    return new URL(raw);
-  } catch {
-    return null;
-  }
-}
-
-export function isLocalHostname(hostname: string): boolean {
-  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  return LOCAL_DB_HOSTS.has(normalized);
-}
-
-function isValidPostgresUrl(raw: string): boolean {
-  const url = parseUrlSafely(raw);
-  if (!url) return false;
-  if (url.protocol !== "postgresql:" && url.protocol !== "postgres:") {
-    return false;
-  }
-  return Boolean(url.hostname && url.hostname.trim().length > 0);
-}
+export { isLocalHostname };
 
 function isValidRedisUrl(raw: string): boolean {
   const url = parseUrlSafely(raw);
@@ -168,47 +151,6 @@ function optionalNormalizedUrl(
       }
       return trimmed;
     });
-}
-
-function validateProductionPostgresUrl(
-  urlStr: string,
-  fieldName: string,
-  ctx: z.RefinementCtx,
-  options: { rejectPgBouncer?: boolean } = {}
-): URL | null {
-  const parsed = parseUrlSafely(urlStr);
-  if (!parsed) return null;
-
-  if (isLocalHostname(parsed.hostname)) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: [fieldName],
-      message: `${fieldName} in production cannot target local loopback hostnames.`,
-    });
-    return parsed;
-  }
-
-  const sslMode = parsed.searchParams.get("sslmode")?.toLowerCase();
-  if (!sslMode || !STRICT_PG_SSL_MODES.has(sslMode)) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: [fieldName],
-      message: `${fieldName} targeting a non-local PostgreSQL host in production must enforce TLS (sslmode=require, verify-ca, or verify-full).`,
-    });
-  }
-
-  if (
-    options.rejectPgBouncer &&
-    parsed.searchParams.get("pgbouncer")?.toLowerCase() === "true"
-  ) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: [fieldName],
-      message: `${fieldName} in production must bypass PgBouncer (pgbouncer=true is prohibited on direct migration URLs).`,
-    });
-  }
-
-  return parsed;
 }
 
 export const envSchema = z
@@ -246,6 +188,14 @@ export const envSchema = z
       isValidPostgresUrl,
       "postgresql:// or postgres://"
     ),
+    DATABASE_NAME: z
+      .string()
+      .optional()
+      .transform((val) => {
+        if (val === undefined) return undefined;
+        const trimmed = val.trim();
+        return trimmed === "" ? undefined : trimmed;
+      }),
     CORS_ALLOWED_ORIGINS: z
       .string()
       .default("http://localhost:3000")
@@ -351,61 +301,19 @@ export const envSchema = z
       return;
     }
 
-    if (!data.DIRECT_URL) {
+    const pgIssues = validateProductionPostgresEnvironment({
+      databaseUrl: data.DATABASE_URL,
+      authUrl: data.DATABASE_AUTH_URL,
+      adminUrl: data.DATABASE_ADMIN_URL,
+      directUrl: data.DIRECT_URL,
+      expectedDatabaseName: data.DATABASE_NAME,
+    });
+    for (const issue of pgIssues) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        path: ["DIRECT_URL"],
-        message: "DIRECT_URL is required in production for unpooled database migrations.",
+        path: [issue.field],
+        message: issue.message,
       });
-    }
-
-    const roleEntries: Array<{ key: "DATABASE_AUTH_URL" | "DATABASE_ADMIN_URL"; label: string; raw?: string }> = [
-      { key: "DATABASE_AUTH_URL", label: "authentication", raw: data.DATABASE_AUTH_URL },
-      { key: "DATABASE_ADMIN_URL", label: "administrative", raw: data.DATABASE_ADMIN_URL },
-    ];
-    for (const entry of roleEntries) {
-      if (!entry.raw) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: [entry.key],
-          message: `${entry.key} is required in production for ${entry.label} role isolation.`,
-        });
-      }
-    }
-
-    const publicPg = validateProductionPostgresUrl(data.DATABASE_URL, "DATABASE_URL", ctx);
-    if (data.DIRECT_URL) {
-      validateProductionPostgresUrl(data.DIRECT_URL, "DIRECT_URL", ctx, {
-        rejectPgBouncer: true,
-      });
-    }
-    const authPg = data.DATABASE_AUTH_URL
-      ? validateProductionPostgresUrl(data.DATABASE_AUTH_URL, "DATABASE_AUTH_URL", ctx)
-      : null;
-    const adminPg = data.DATABASE_ADMIN_URL
-      ? validateProductionPostgresUrl(data.DATABASE_ADMIN_URL, "DATABASE_ADMIN_URL", ctx)
-      : null;
-
-    const distinctPairs: Array<[string, string | undefined, URL | null, string, string | undefined, URL | null]> = [
-      ["DATABASE_AUTH_URL", data.DATABASE_AUTH_URL, authPg, "DATABASE_URL", data.DATABASE_URL, publicPg],
-      ["DATABASE_ADMIN_URL", data.DATABASE_ADMIN_URL, adminPg, "DATABASE_URL", data.DATABASE_URL, publicPg],
-      ["DATABASE_ADMIN_URL", data.DATABASE_ADMIN_URL, adminPg, "DATABASE_AUTH_URL", data.DATABASE_AUTH_URL, authPg],
-    ];
-    for (const [keyA, rawA, parsedA, keyB, rawB, parsedB] of distinctPairs) {
-      if (!rawA || !rawB) continue;
-      if (rawA === rawB) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: [keyA],
-          message: `${keyA} must be distinct from ${keyB} in production.`,
-        });
-      } else if (parsedA?.username && parsedB?.username && parsedA.username === parsedB.username) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: [keyA],
-          message: `${keyA} must use a distinct database role from ${keyB} in production.`,
-        });
-      }
     }
 
     const hasSentinel = Boolean(data.REDIS_SENTINEL_HOSTS && data.REDIS_SENTINEL_MASTER);

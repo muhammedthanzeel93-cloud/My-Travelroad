@@ -592,8 +592,9 @@ END;
 $$;
 
 -- ------------------------------------------------------------------------------
--- Test 16: Phase 4 Restricted Metadata Redaction & Role-Scoped Least Privilege
+-- Test 16: Phase 4/5 Restricted View Redaction, Role Inventory, Attributes & Memberships
 -- ------------------------------------------------------------------------------
+-- ZERO silent skips: missing roles, bad attributes, or missing memberships MUST fail.
 DO $$
 DECLARE
     v_cat_id UUID := gen_random_uuid();
@@ -601,7 +602,40 @@ DECLARE
     v_postal VARCHAR(20);
     v_transit JSONB;
     v_addr TEXT;
+    v_group TEXT;
+    v_login TEXT;
+    v_other TEXT;
+    v_role_rec RECORD;
+    v_pairs TEXT[][] := ARRAY[
+        ['app_user', 'app_user_login'],
+        ['auth_service_role', 'auth_service_login'],
+        ['admin_service_role', 'admin_service_login'],
+        ['audit_maintenance_role', 'audit_maintenance_login']
+    ];
+    v_groups TEXT[] := ARRAY['app_user', 'auth_service_role', 'admin_service_role', 'audit_maintenance_role'];
+    v_logins TEXT[] := ARRAY['app_user_login', 'auth_service_login', 'admin_service_login', 'audit_maintenance_login'];
+    v_runtime_all TEXT[] := ARRAY[
+        'app_user', 'auth_service_role', 'admin_service_role', 'audit_maintenance_role',
+        'app_user_login', 'auth_service_login', 'admin_service_login', 'audit_maintenance_login'
+    ];
+    v_i INT;
+    v_group_oid OID;
+    v_login_oid OID;
+    v_other_oid OID;
 BEGIN
+    -- A. Restricted metadata masking on v_public_destination_locations + security_barrier
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relname = 'v_public_destination_locations'
+          AND c.relkind = 'v'
+          AND COALESCE(array_to_string(c.reloptions, ','), '') LIKE '%security_barrier=true%'
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: v_public_destination_locations must have security_barrier=true!';
+    END IF;
+
     INSERT INTO destination_categories (id, slug, name, short_label, description, icon_key)
     VALUES (v_cat_id, 'phase4-mask-cat', 'Mask Test Cat', 'Mask', 'Test description', 'shield');
 
@@ -640,51 +674,394 @@ BEGIN
             v_postal, v_transit, v_addr;
     END IF;
 
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'app_user') THEN
-        IF has_table_privilege('app_user', 'destination_locations', 'SELECT') THEN
-            RAISE EXCEPTION 'TEST 16 FAILED: app_user must NOT have SELECT privilege on destination_locations!';
+    -- B. Verify all 4 NOLOGIN group roles exist and cannot log in or elevate
+    FOREACH v_group IN ARRAY v_groups LOOP
+        SELECT rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls
+        INTO v_role_rec
+        FROM pg_roles WHERE rolname = v_group;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: Required group role "%" does not exist!', v_group;
         END IF;
-        IF has_table_privilege('app_user', 'account_security_credentials', 'SELECT') THEN
-            RAISE EXCEPTION 'TEST 16 FAILED: app_user must NOT have SELECT privilege on account_security_credentials!';
+
+        IF v_role_rec.rolcanlogin OR v_role_rec.rolsuper OR v_role_rec.rolcreaterole
+           OR v_role_rec.rolcreatedb OR v_role_rec.rolinherit OR v_role_rec.rolreplication OR v_role_rec.rolbypassrls THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: Group role "%" has invalid attributes (login=%, super=%, createrole=%, createdb=%, inherit=%, bypassrls=%)!',
+                v_group, v_role_rec.rolcanlogin, v_role_rec.rolsuper, v_role_rec.rolcreaterole,
+                v_role_rec.rolcreatedb, v_role_rec.rolinherit, v_role_rec.rolbypassrls;
         END IF;
+
+        IF has_schema_privilege(v_group, 'public', 'CREATE') THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: Group role "%" must NOT have CREATE on schema public!', v_group;
+        END IF;
+    END LOOP;
+
+    -- C. Verify all 4 runtime LOGIN roles exist with strict non-privileged attributes
+    FOREACH v_login IN ARRAY v_logins LOOP
+        SELECT rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls
+        INTO v_role_rec
+        FROM pg_roles WHERE rolname = v_login;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: Required runtime LOGIN role "%" does not exist!', v_login;
+        END IF;
+
+        IF NOT v_role_rec.rolcanlogin OR NOT v_role_rec.rolinherit
+           OR v_role_rec.rolsuper OR v_role_rec.rolcreaterole OR v_role_rec.rolcreatedb
+           OR v_role_rec.rolreplication OR v_role_rec.rolbypassrls THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: Runtime LOGIN role "%" has invalid attributes (login=%, inherit=%, super=%, createrole=%, createdb=%, bypassrls=%)!',
+                v_login, v_role_rec.rolcanlogin, v_role_rec.rolinherit, v_role_rec.rolsuper,
+                v_role_rec.rolcreaterole, v_role_rec.rolcreatedb, v_role_rec.rolbypassrls;
+        END IF;
+
+        IF has_schema_privilege(v_login, 'public', 'CREATE') OR NOT has_schema_privilege(v_login, 'public', 'USAGE') THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: Runtime LOGIN role "%" schema public USAGE/CREATE boundary invalid!', v_login;
+        END IF;
+    END LOOP;
+
+    IF has_schema_privilege('PUBLIC', 'public', 'CREATE') THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: PUBLIC must NOT have CREATE on schema public!';
     END IF;
 
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'auth_service_role') THEN
-        IF has_column_privilege('auth_service_role', 'accounts', 'role', 'UPDATE')
-           OR has_column_privilege('auth_service_role', 'accounts', 'type', 'UPDATE') THEN
-            RAISE EXCEPTION 'TEST 16 FAILED: auth_service_role must NOT update accounts.role or accounts.type!';
-        END IF;
+    -- D. Verify migration_owner exists, can log in, is not superuser, and is isolated from runtime roles
+    SELECT rolsuper, rolcanlogin INTO v_role_rec FROM pg_roles WHERE rolname = 'migration_owner';
+    IF NOT FOUND OR NOT v_role_rec.rolcanlogin OR v_role_rec.rolsuper THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: migration_owner missing, lacks LOGIN, or is SUPERUSER!';
     END IF;
 
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'admin_service_role') THEN
-        IF has_table_privilege('admin_service_role', 'audit_log_telemetry', 'UPDATE')
-           OR has_table_privilege('admin_service_role', 'audit_logs', 'DELETE') THEN
-            RAISE EXCEPTION 'TEST 16 FAILED: admin_service_role must NOT update audit_log_telemetry or delete audit_logs!';
+    -- E. Exact 1:1 membership matrix & cross-role isolation (including migration_owner)
+    FOR v_i IN 1 .. array_length(v_pairs, 1) LOOP
+        v_group := v_pairs[v_i][1];
+        v_login := v_pairs[v_i][2];
+
+        SELECT oid INTO v_group_oid FROM pg_roles WHERE rolname = v_group;
+        SELECT oid INTO v_login_oid FROM pg_roles WHERE rolname = v_login;
+
+        IF NOT EXISTS (
+            SELECT 1 FROM pg_auth_members am
+            WHERE am.roleid = v_group_oid AND am.member = v_login_oid AND am.admin_option = FALSE
+        ) OR NOT pg_has_role(v_login, v_group, 'USAGE') THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: "%" must be a non-admin inheriting member of "%"!', v_login, v_group;
         END IF;
+
+        FOREACH v_other IN ARRAY array_append(v_runtime_all, 'migration_owner') LOOP
+            IF v_other <> v_group AND v_other <> v_login THEN
+                SELECT oid INTO v_other_oid FROM pg_roles WHERE rolname = v_other;
+                IF EXISTS (SELECT 1 FROM pg_auth_members am WHERE am.roleid = v_other_oid AND am.member = v_login_oid)
+                   OR pg_has_role(v_login, v_other, 'MEMBER') THEN
+                    RAISE EXCEPTION 'TEST 16 FAILED: Prohibited membership detected: "%" must NOT belong to "%"!', v_login, v_other;
+                END IF;
+            END IF;
+        END LOOP;
+    END LOOP;
+
+    FOREACH v_other IN ARRAY v_runtime_all LOOP
+        IF pg_has_role('migration_owner', v_other, 'MEMBER') THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: migration_owner must NOT belong to runtime role "%"!', v_other;
+        END IF;
+    END LOOP;
+
+    -- F. Verify zero application object/schema ownership by runtime roles & zero direct grants on *_login roles
+    IF EXISTS (
+        SELECT 1 FROM pg_tables
+        WHERE schemaname = 'public'
+          AND tablename IN (
+              'accounts', 'account_security_credentials', 'tourist_profiles',
+              'destination_categories', 'destinations', 'destination_secondary_categories',
+              'destination_locations', 'destination_media', 'destination_opening_hours',
+              'destination_verifications', 'verification_evidence', 'verification_records',
+              'saved_destinations', 'audit_logs', 'audit_log_telemetry'
+          )
+          AND tableowner = ANY(v_runtime_all)
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: A runtime role owns an application table!';
     END IF;
 
+    IF EXISTS (
+        SELECT 1 FROM pg_views
+        WHERE schemaname = 'public'
+          AND viewname IN ('v_public_destination_locations', 'v_domain_audit_logs')
+          AND viewowner = ANY(v_runtime_all)
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: A runtime role owns an application view!';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM pg_namespace n
+        JOIN pg_roles r ON r.oid = n.nspowner
+        WHERE n.nspname = 'public' AND r.rolname = ANY(v_runtime_all)
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: A runtime role owns schema public!';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM information_schema.role_table_grants
+        WHERE table_schema = 'public'
+          AND grantee = ANY(v_logins)
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: Runtime LOGIN roles must NOT receive direct table grants; privileges belong solely on NOLOGIN group roles!';
+    END IF;
+
+    -- G. Verify SECURITY DEFINER trigger integrity & revoked EXECUTE
     IF NOT EXISTS (
         SELECT 1 FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
+        JOIN pg_roles owner_r ON owner_r.oid = p.proowner
         WHERE n.nspname = 'public'
           AND p.proname = 'trg_prevent_system_account_child_records'
           AND p.prosecdef = TRUE
+          AND owner_r.rolname <> ALL(v_runtime_all)
     ) THEN
-        RAISE EXCEPTION 'TEST 16 FAILED: trg_prevent_system_account_child_records must execute as SECURITY DEFINER!';
+        RAISE EXCEPTION 'TEST 16 FAILED: trg_prevent_system_account_child_records must execute as SECURITY DEFINER owned by migration/DBA owner!';
     END IF;
 
     IF has_function_privilege('PUBLIC', 'public.trg_prevent_system_account_child_records()', 'EXECUTE') THEN
         RAISE EXCEPTION 'TEST 16 FAILED: EXECUTE on trg_prevent_system_account_child_records() must be revoked from PUBLIC!';
     END IF;
 
-    RAISE NOTICE 'Test 16 PASSED: View metadata redaction and role least-privilege boundaries verified.';
+    RAISE NOTICE 'Test 16 PASSED: View redaction, 2-layer LOGIN/NOLOGIN inventory, memberships, ownership isolation, and trigger hardening verified.';
+END;
+$$;
+
+-- ------------------------------------------------------------------------------
+-- Test 17: Mandatory Least-Privilege Boundaries & Live SET LOCAL ROLE Runtime Proof
+-- ------------------------------------------------------------------------------
+DO $$
+DECLARE
+    v_cat_id UUID := gen_random_uuid();
+    v_dest_id UUID := gen_random_uuid();
+    v_acc_id UUID := gen_random_uuid();
+    v_can_switch_roles BOOLEAN;
+    v_denied BOOLEAN;
+    v_postal VARCHAR(20);
+    v_addr TEXT;
+BEGIN
+    -- A. Catalog privilege boundary checks (fail loudly without IF EXISTS skips)
+    IF has_table_privilege('app_user_login', 'destination_locations', 'SELECT')
+       OR has_table_privilege('app_user', 'destination_locations', 'SELECT')
+       OR has_table_privilege('app_user_login', 'accounts', 'SELECT')
+       OR has_table_privilege('app_user_login', 'account_security_credentials', 'SELECT')
+       OR has_table_privilege('app_user_login', 'audit_logs', 'SELECT')
+       OR NOT has_table_privilege('app_user_login', 'v_public_destination_locations', 'SELECT') THEN
+        RAISE EXCEPTION 'TEST 17 FAILED: app_user/app_user_login least-privilege boundary violated!';
+    END IF;
+
+    IF NOT has_table_privilege('auth_service_login', 'accounts', 'SELECT')
+       OR NOT has_table_privilege('auth_service_login', 'accounts', 'INSERT')
+       OR NOT has_column_privilege('auth_service_login', 'accounts', 'last_login_at', 'UPDATE')
+       OR NOT has_table_privilege('auth_service_login', 'account_security_credentials', 'SELECT')
+       OR NOT has_column_privilege('auth_service_login', 'account_security_credentials', 'failed_login_attempts', 'UPDATE')
+       OR NOT has_table_privilege('auth_service_login', 'tourist_profiles', 'INSERT')
+       OR has_column_privilege('auth_service_login', 'accounts', 'role', 'UPDATE')
+       OR has_column_privilege('auth_service_login', 'accounts', 'type', 'UPDATE')
+       OR has_table_privilege('auth_service_login', 'accounts', 'DELETE')
+       OR has_table_privilege('auth_service_login', 'destination_locations', 'SELECT')
+       OR has_table_privilege('auth_service_login', 'audit_logs', 'SELECT') THEN
+        RAISE EXCEPTION 'TEST 17 FAILED: auth_service_role/auth_service_login least-privilege boundary violated!';
+    END IF;
+
+    IF has_table_privilege('admin_service_login', 'account_security_credentials', 'SELECT')
+       OR has_table_privilege('admin_service_login', 'account_security_credentials', 'INSERT')
+       OR has_table_privilege('admin_service_login', 'account_security_credentials', 'UPDATE')
+       OR has_table_privilege('admin_service_login', 'account_security_credentials', 'DELETE')
+       OR has_table_privilege('admin_service_login', 'audit_logs', 'UPDATE')
+       OR has_table_privilege('admin_service_login', 'audit_logs', 'DELETE')
+       OR has_table_privilege('admin_service_login', 'audit_log_telemetry', 'UPDATE')
+       OR has_table_privilege('admin_service_login', 'audit_log_telemetry', 'DELETE')
+       OR NOT has_table_privilege('admin_service_login', 'destination_locations', 'SELECT')
+       OR NOT has_table_privilege('admin_service_login', 'audit_logs', 'INSERT') THEN
+        RAISE EXCEPTION 'TEST 17 FAILED: admin_service_role/admin_service_login credential or audit boundary violated!';
+    END IF;
+
+    IF has_table_privilege('audit_maintenance_login', 'accounts', 'SELECT')
+       OR has_table_privilege('audit_maintenance_login', 'account_security_credentials', 'SELECT')
+       OR has_table_privilege('audit_maintenance_login', 'destination_locations', 'SELECT')
+       OR has_table_privilege('audit_maintenance_login', 'audit_logs', 'UPDATE')
+       OR has_table_privilege('audit_maintenance_login', 'audit_logs', 'DELETE')
+       OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'UPDATE')
+       OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'DELETE') THEN
+        RAISE EXCEPTION 'TEST 17 FAILED: audit_maintenance_role/audit_maintenance_login least-privilege boundary violated!';
+    END IF;
+
+    -- B. Live SET LOCAL ROLE runtime verification (runs when session role permits switching, e.g., superuser)
+    SELECT (rolsuper OR pg_has_role(current_user, 'app_user_login', 'SET'))
+    INTO v_can_switch_roles
+    FROM pg_roles WHERE rolname = current_user;
+
+    IF v_can_switch_roles THEN
+        INSERT INTO destination_categories (id, slug, name, short_label, description, icon_key)
+        VALUES (v_cat_id, 'phase5-rt-cat', 'Phase5 Runtime Cat', 'P5Cat', 'Runtime role check', 'shield');
+
+        INSERT INTO destinations (id, slug, title, short_description, full_description, primary_category_id, publication_status)
+        VALUES (v_dest_id, 'phase5-rt-dest', 'Phase5 Runtime Site', 'Short', 'Full', v_cat_id, 'published');
+
+        INSERT INTO destination_locations (
+            destination_id, coordinates, is_restricted, restriction_reason,
+            public_approximate_centroid, public_approximate_display_name,
+            formatted_address, locality, taluk_or_subdivision, district, state_or_province, country_code,
+            postal_code, nearest_transit_hub
+        ) VALUES (
+            v_dest_id,
+            ST_SetSRID(ST_MakePoint(76.2234, 11.2789), 4326)::geography,
+            TRUE, 'tribal_settlement', NULL, 'Buffer Area',
+            'Hidden Address 99', 'Hidden', 'Nilambur', 'Malappuram', 'Kerala', 'IN',
+            '679999', '{"type":"bus_terminal","name":"Hidden Stop"}'::jsonb
+        );
+
+        -- 1. app_user_login: view succeeds & masks restricted fields; raw table + DDL fail
+        EXECUTE 'SET LOCAL ROLE app_user_login';
+        BEGIN
+            SELECT postal_code, formatted_address INTO v_postal, v_addr
+            FROM v_public_destination_locations
+            WHERE destination_id = v_dest_id;
+
+            IF v_postal IS NOT NULL OR v_addr IS NOT NULL THEN
+                RAISE EXCEPTION 'TEST 17 FAILED: app_user_login view query exposed restricted metadata!';
+            END IF;
+
+            v_denied := FALSE;
+            BEGIN
+                EXECUTE 'SELECT 1 FROM public.destination_locations LIMIT 1';
+            EXCEPTION WHEN insufficient_privilege THEN
+                v_denied := TRUE;
+            END;
+            IF NOT v_denied THEN
+                RAISE EXCEPTION 'TEST 17 FAILED: app_user_login was allowed to read raw destination_locations!';
+            END IF;
+
+            v_denied := FALSE;
+            BEGIN
+                EXECUTE 'CREATE TABLE public.redteam_schema_test (id INT)';
+            EXCEPTION WHEN insufficient_privilege THEN
+                v_denied := TRUE;
+            END;
+            IF NOT v_denied THEN
+                RAISE EXCEPTION 'TEST 17 FAILED: app_user_login was allowed to CREATE TABLE in schema public!';
+            END IF;
+        EXCEPTION WHEN OTHERS THEN
+            EXECUTE 'RESET ROLE';
+            RAISE;
+        END;
+        EXECUTE 'RESET ROLE';
+
+        -- 2. auth_service_login: registration + lockout update succeed; accounts.role/type escalation fails
+        EXECUTE 'SET LOCAL ROLE auth_service_login';
+        BEGIN
+            INSERT INTO accounts (id, email, type, role, status)
+            VALUES (v_acc_id, 'phase5_auth_rt@mytravelroad.local', 'individual', 'traveler', 'active');
+
+            INSERT INTO account_security_credentials (account_id, password_hash)
+            VALUES (v_acc_id, '$argon2id$v=19$m=65536,t=3,p=4$dGVzdHNhbHQxMjM0NTY3OA$dGVzdGhhc2gxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ');
+
+            PERFORM failed_login_attempts, locked_until
+            FROM account_security_credentials
+            WHERE account_id = v_acc_id
+            FOR UPDATE;
+
+            UPDATE account_security_credentials
+            SET failed_login_attempts = 1
+            WHERE account_id = v_acc_id;
+
+            INSERT INTO tourist_profiles (account_id, display_name, handle)
+            VALUES (v_acc_id, 'Auth RT User', 'auth_rt_user_1');
+
+            v_denied := FALSE;
+            BEGIN
+                EXECUTE format('UPDATE public.accounts SET role = ''super_admin'' WHERE id = %L::uuid', v_acc_id);
+            EXCEPTION WHEN insufficient_privilege THEN
+                v_denied := TRUE;
+            END;
+            IF NOT v_denied THEN
+                RAISE EXCEPTION 'TEST 17 FAILED: auth_service_login was allowed to escalate accounts.role!';
+            END IF;
+
+            v_denied := FALSE;
+            BEGIN
+                EXECUTE format('UPDATE public.accounts SET type = ''system'' WHERE id = %L::uuid', v_acc_id);
+            EXCEPTION WHEN insufficient_privilege THEN
+                v_denied := TRUE;
+            END;
+            IF NOT v_denied THEN
+                RAISE EXCEPTION 'TEST 17 FAILED: auth_service_login was allowed to mutate accounts.type!';
+            END IF;
+        EXCEPTION WHEN OTHERS THEN
+            EXECUTE 'RESET ROLE';
+            RAISE;
+        END;
+        EXECUTE 'RESET ROLE';
+
+        -- 3. admin_service_login: credential table & audit mutation denied
+        EXECUTE 'SET LOCAL ROLE admin_service_login';
+        BEGIN
+            v_denied := FALSE;
+            BEGIN
+                EXECUTE 'SELECT password_hash FROM public.account_security_credentials LIMIT 1';
+            EXCEPTION WHEN insufficient_privilege THEN
+                v_denied := TRUE;
+            END;
+            IF NOT v_denied THEN
+                RAISE EXCEPTION 'TEST 17 FAILED: admin_service_login was allowed to read account_security_credentials!';
+            END IF;
+
+            v_denied := FALSE;
+            BEGIN
+                EXECUTE 'DELETE FROM public.audit_logs WHERE false';
+            EXCEPTION WHEN insufficient_privilege THEN
+                v_denied := TRUE;
+            END;
+            IF NOT v_denied THEN
+                RAISE EXCEPTION 'TEST 17 FAILED: admin_service_login holds DELETE privilege on audit_logs!';
+            END IF;
+
+            v_denied := FALSE;
+            BEGIN
+                EXECUTE 'DELETE FROM public.audit_log_telemetry WHERE false';
+            EXCEPTION WHEN insufficient_privilege THEN
+                v_denied := TRUE;
+            END;
+            IF NOT v_denied THEN
+                RAISE EXCEPTION 'TEST 17 FAILED: admin_service_login holds DELETE privilege on audit_log_telemetry!';
+            END IF;
+        EXCEPTION WHEN OTHERS THEN
+            EXECUTE 'RESET ROLE';
+            RAISE;
+        END;
+        EXECUTE 'RESET ROLE';
+
+        -- 4. audit_maintenance_login: accounts & credentials & destination_locations denied
+        EXECUTE 'SET LOCAL ROLE audit_maintenance_login';
+        BEGIN
+            v_denied := FALSE;
+            BEGIN
+                EXECUTE 'SELECT 1 FROM public.accounts LIMIT 1';
+            EXCEPTION WHEN insufficient_privilege THEN
+                v_denied := TRUE;
+            END;
+            IF NOT v_denied THEN
+                RAISE EXCEPTION 'TEST 17 FAILED: audit_maintenance_login was allowed to read accounts!';
+            END IF;
+        EXCEPTION WHEN OTHERS THEN
+            EXECUTE 'RESET ROLE';
+            RAISE;
+        END;
+        EXECUTE 'RESET ROLE';
+    ELSIF current_user = 'migration_owner' THEN
+        -- Running as isolated non-superuser migration_owner: confirm it cannot assume runtime permissions
+        IF pg_has_role(current_user, 'app_user', 'USAGE')
+           OR pg_has_role(current_user, 'auth_service_role', 'USAGE')
+           OR pg_has_role(current_user, 'admin_service_role', 'USAGE') THEN
+            RAISE EXCEPTION 'TEST 17 FAILED: migration_owner must remain isolated from runtime privilege groups!';
+        END IF;
+    END IF;
+
+    RAISE NOTICE 'Test 17 PASSED: 2-layer RBAC catalog boundaries and runtime SQL isolation verified.';
 END;
 $$;
 
 DO $$
 BEGIN
     RAISE NOTICE '==============================================================================';
-    RAISE NOTICE 'ALL 16 DATABASE TESTS PASSED SUCCESSFULLY!';
+    RAISE NOTICE 'ALL 17 DATABASE TESTS PASSED SUCCESSFULLY!';
     RAISE NOTICE '==============================================================================';
 END;
 $$;

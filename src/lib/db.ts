@@ -1,4 +1,5 @@
 import { PrismaClient, Prisma } from "@prisma/client";
+import { validateProductionPostgresEnvironment } from "../config/postgres-url";
 
 /**
  * Explicit Prisma Client log levels.
@@ -77,14 +78,6 @@ function getUniqueActiveClients(): PrismaClient[] {
  * Database Lifecycle Management Helpers
  */
 
-function parseDbUser(urlStr: string): string {
-  try {
-    return new URL(urlStr).username || "";
-  } catch {
-    return "";
-  }
-}
-
 /**
  * Enforces fail-closed role pool separation when running in production.
  * Retains single-URL fallback in development and test environments.
@@ -96,33 +89,17 @@ export function assertProductionRolePoolsConfigured(
     return;
   }
 
-  const baseUrl = sourceEnv.DATABASE_URL?.trim();
-  const authUrl = sourceEnv.DATABASE_AUTH_URL?.trim();
-  const adminUrl = sourceEnv.DATABASE_ADMIN_URL?.trim();
-  const directUrl = sourceEnv.DIRECT_URL?.trim();
+  const issues = validateProductionPostgresEnvironment({
+    databaseUrl: sourceEnv.DATABASE_URL,
+    authUrl: sourceEnv.DATABASE_AUTH_URL,
+    adminUrl: sourceEnv.DATABASE_ADMIN_URL,
+    directUrl: sourceEnv.DIRECT_URL,
+    expectedDatabaseName: sourceEnv.DATABASE_NAME,
+  });
 
-  if (!baseUrl || !authUrl || !adminUrl || !directUrl) {
+  if (issues.length > 0) {
     throw new Error(
-      "PRODUCTION DATABASE CONFIGURATION ERROR: DATABASE_URL, DATABASE_AUTH_URL, DATABASE_ADMIN_URL, and DIRECT_URL must all be explicitly configured in production."
-    );
-  }
-
-  if (authUrl === baseUrl || adminUrl === baseUrl || adminUrl === authUrl) {
-    throw new Error(
-      "PRODUCTION DATABASE CONFIGURATION ERROR: Role-specific connection URLs (DATABASE_URL, DATABASE_AUTH_URL, DATABASE_ADMIN_URL) must be distinct in production."
-    );
-  }
-
-  const baseUser = parseDbUser(baseUrl);
-  const authUser = parseDbUser(authUrl);
-  const adminUser = parseDbUser(adminUrl);
-  if (
-    (baseUser && authUser && baseUser === authUser) ||
-    (baseUser && adminUser && baseUser === adminUser) ||
-    (authUser && adminUser && authUser === adminUser)
-  ) {
-    throw new Error(
-      "PRODUCTION DATABASE CONFIGURATION ERROR: DATABASE_URL, DATABASE_AUTH_URL, and DATABASE_ADMIN_URL must authenticate as distinct database roles in production."
+      `PRODUCTION DATABASE CONFIGURATION ERROR: ${issues.map((i) => i.message).join(" ")}`
     );
   }
 }

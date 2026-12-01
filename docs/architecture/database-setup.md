@@ -144,7 +144,9 @@ Every unique constraint, composite unique constraint, and foreign key relationsh
 | `trg_audit_logs_immutable` | Trigger | Enforces append-only immutability on `audit_logs` (blocks `UPDATE` and `DELETE`) |
 | `v_public_destination_locations` | View | Projects sanitized 3-Tier public coordinates and masked locality names |
 | `v_domain_audit_logs` | View | Reconstructs composite domain audit log model with decrypted telemetry |
-| `app_user`, `admin_service_role`, `audit_maintenance_role` | Roles & Privileges | Enforces least-privilege role-based access control at the engine level |
+| `app_user`, `auth_service_role`, `admin_service_role`, `audit_maintenance_role` | Group Roles (`NOLOGIN`, `NOINHERIT`) | Least-privilege capability groups holding all table/view/column grants |
+| `app_user_login`, `auth_service_login`, `admin_service_login`, `audit_maintenance_login` | Runtime Service Accounts (`LOGIN`, `INHERIT`) | Password-isolated service identities inheriting strictly 1:1 from their matching `NOLOGIN` group role |
+| `migration_owner` | Migration Owner (`LOGIN`) | Unpooled schema & Prisma Migrate/seed identity (`DIRECT_URL`); never used by runtime pools |
 
 ---
 
@@ -192,9 +194,36 @@ cp .env.example .env
 ```
 
 ```env
-DATABASE_URL="postgresql://postgres:<your_secure_password>@localhost:5432/mytravelroad?schema=public&connection_limit=10"
-DIRECT_URL="postgresql://postgres:<your_secure_password>@localhost:5432/mytravelroad?schema=public"
+DATABASE_URL="postgresql://app_user_login:<your_secure_password>@localhost:5432/mytravelroad?schema=public&connection_limit=10"
+DIRECT_URL="postgresql://migration_owner:<your_secure_password>@localhost:5432/mytravelroad?schema=public"
 NODE_ENV="development"
+```
+
+### Hosted / Production Two-Layer RBAC Connection Pools
+In production (`NODE_ENV="production"`), the application enforces strict two-layer RBAC separation across four distinct PostgreSQL URLs targeting the same database:
+- **`DATABASE_URL`**: `app_user_login` -> member of `app_user` (`NOLOGIN`) for public discovery (`v_public_destination_locations` only), categories, bookmarks, and traveler profiles.
+- **`DATABASE_AUTH_URL`**: `auth_service_login` -> member of `auth_service_role` (`NOLOGIN`) for registration, login, lockout updates, refresh validation, and `/me`.
+- **`DATABASE_ADMIN_URL`**: `admin_service_login` -> member of `admin_service_role` (`NOLOGIN`) for curator/admin destination management, raw coordinate inspection, and append-only audit insertion.
+- **`DIRECT_URL`**: `migration_owner` (`LOGIN`, strictly unpooled, non-transaction-pooler) for `prisma migrate deploy` and `prisma db seed`.
+- *(Scheduled telemetry worker)*: `audit_maintenance_login` -> member of `audit_maintenance_role` (`NOLOGIN`) for `audit_log_telemetry` PII anonymization/retention.
+
+For managed PostgreSQL providers that restrict `CREATEROLE`, a DBA must pre-create the 9 roles and 1:1 memberships (injecting strong secrets out-of-band via the provider dashboard/Secrets Manager) before running migrations:
+```sql
+CREATE ROLE app_user WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE auth_service_role WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE admin_service_role WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE audit_maintenance_role WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
+
+CREATE ROLE app_user_login WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE auth_service_login WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE admin_service_login WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE audit_maintenance_login WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE migration_owner WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS;
+
+GRANT app_user TO app_user_login;
+GRANT auth_service_role TO auth_service_login;
+GRANT admin_service_role TO admin_service_login;
+GRANT audit_maintenance_role TO audit_maintenance_login;
 ```
 
 ---
@@ -236,7 +265,7 @@ PSQL_BIN=/path/to/psql npm run test:sql
 ```
 *Authentication Note: The runner never supplies a hardcoded fallback password. It authenticates through standard PostgreSQL client configuration (the `PGPASSWORD` environment variable, `~/.pgpass` file, peer authentication, or an interactive prompt).*
 
-*Tests all 11 requirements: extensions, 15 tables, 2 views, GiST indexes, root account immutability, child table guards, account-type transition checks, audit log immutability, 3-tier coordinate privacy, and spatial proximity queries. Any assertion failure immediately aborts the transaction and exits with a non-zero status code.*
+*Tests all 17 verification checks: extensions, 15 tables, 2 views (`security_barrier=true`), GiST indexes, root account immutability, child table guards, account-type transition checks, audit log immutability, 3-tier coordinate privacy redaction, 2-layer `NOLOGIN`/`LOGIN` role inventory, membership & ownership isolation, and live `SET LOCAL ROLE` least-privilege enforcement. Any missing role, missing membership, or assertion failure immediately aborts the transaction and exits with a non-zero status code.*
 
 ### 3. Prisma Schema Drift Check
 ```bash

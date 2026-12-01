@@ -1572,17 +1572,23 @@ To guarantee defense-in-depth, database engine-level privileges prevent unauthor
 
 ```sql
 -- ==============================================================================
--- DATABASE PRIVILEGE MATRIX: ROLE ELEVATION PROTECTION
+-- DATABASE PRIVILEGE MATRIX: TWO-LAYER RBAC & ROLE ELEVATION PROTECTION
 -- ==============================================================================
+-- Capability roles (NOLOGIN, NOINHERIT) hold all object/column grants.
+-- Dedicated runtime accounts (LOGIN, INHERIT) authenticate pools and inherit
+-- exclusively from their paired single NOLOGIN capability group.
 
--- 1. Standard Web Application Role (app_user)
--- Can read/write regular entities, but strictly barred from role updates
+-- 1. Standard Web Application Role (app_user <- app_user_login)
+-- Reads public sanitized views & traveler profiles/bookmarks; ZERO access to raw destination_locations or accounts
 REVOKE UPDATE ON accounts FROM app_user;
-GRANT UPDATE (email, phone, status, last_login_at, updated_at) ON accounts TO app_user;
--- Any query like: UPDATE accounts SET role = 'super_admin' executed by app_user
--- will be immediately halted by PostgreSQL: ERROR: permission denied for column "role"
+-- Any query like: UPDATE accounts SET role = 'super_admin' executed by app_user_login
+-- will be immediately halted by PostgreSQL: ERROR: permission denied for table accounts
 
--- 2. Privileged Administrative Service Role (admin_service_role)
+-- 2. Authentication Service Role (auth_service_role <- auth_service_login)
+-- Manages login lockouts, credential hashing, and session refresh; barred from role/type columns
+GRANT UPDATE (email, phone, email_verified, phone_verified, status, last_login_at, updated_at) ON accounts TO auth_service_role;
+
+-- 3. Privileged Administrative Service Role (admin_service_role <- admin_service_login)
 -- Used exclusively by authenticated administrative workers / server actions
 GRANT UPDATE (role, status, updated_at) ON accounts TO admin_service_role;
 ```
@@ -1757,10 +1763,13 @@ GRANT SELECT, UPDATE, DELETE ON audit_log_telemetry TO audit_maintenance_role;
 13. Attach `trg_guard_system_type_transition` to `accounts` after all three child tables (`account_security_credentials`, `tourist_profiles`, and `saved_destinations`) exist (`CREATE TRIGGER trg_guard_system_type_transition BEFORE UPDATE OF type ON accounts FOR EACH ROW EXECUTE FUNCTION trg_reject_system_type_with_children();`). PostgreSQL executes same-event `BEFORE UPDATE` row triggers alphabetically: `trg_guard_system_account` runs first ('a' < 't') to protect the root account, then `trg_guard_system_type_transition` verifies child absence under READ COMMITTED.
 14. Provision `audit_logs` (core ledger) referencing `fk_audit_actor -> accounts(id)`, and `audit_log_telemetry` (auxiliary privacy extension).
 15. Apply immutability trigger (`trg_audit_logs_immutable`) on `audit_logs` and deploy secure projections (`v_public_destination_locations`, `v_domain_audit_logs`). Note that role elevations are authoritatively audited at the application service tier within atomic transactions, while direct DBA activity is recorded via engine-level `pgaudit`.
-16. Configure PostgreSQL database roles (`app_user`, `admin_service_role`, `audit_maintenance_role`) and column-level update privileges.
+16. Configure PostgreSQL database privilege groups (`app_user`, `auth_service_role`, `admin_service_role`, `audit_maintenance_role`) and column-level update privileges.
 
-### Phase 4: Social & UGC Moderation Expansion (Future Phase Milestone)
-17. Provision `business_profiles`, `community_posts`, `destination_reviews`, `user_reports`, and `moderation_records`.
+### Phase 4 & Phase 5: View Masking, Trigger Hardening & Two-Layer LOGIN Separation
+17. Harden `v_public_destination_locations` with `WITH (security_barrier = true)` and conditional redaction of `postal_code`, `nearest_transit_hub`, and `formatted_address`, pin `trg_prevent_system_account_child_records()` as `SECURITY DEFINER` with `search_path = pg_catalog, public`, and enforce two-layer RBAC separating `NOLOGIN` group roles from runtime `*_login` service accounts (`app_user_login`, `auth_service_login`, `admin_service_login`, `audit_maintenance_login`) and isolated `migration_owner`.
+
+### Future Social & UGC Moderation Expansion (Deferred Milestone)
+18. Provision `business_profiles`, `community_posts`, `destination_reviews`, `user_reports`, and `moderation_records`.
 
 ### Zero-Downtime Schema Expansion Rules
 - New columns must be added as `NULL` or with safe default values.

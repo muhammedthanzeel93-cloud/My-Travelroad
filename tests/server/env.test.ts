@@ -337,10 +337,11 @@ describe("Environment Configuration & Validation", () => {
     const secretDbPassword = "UltraSecretDbPassword_999";
     const validProd = {
       NODE_ENV: "production",
-      DATABASE_URL: `postgresql://app_user:${secretDbPassword}@db.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full`,
-      DATABASE_AUTH_URL: `postgresql://auth_role:${secretDbPassword}@db.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=require`,
-      DATABASE_ADMIN_URL: `postgresql://admin_role:${secretDbPassword}@db.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full`,
+      DATABASE_URL: `postgresql://app_user_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full`,
+      DATABASE_AUTH_URL: `postgresql://auth_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=require`,
+      DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full`,
       DIRECT_URL: `postgresql://migration_owner:${secretDbPassword}@db.example.com:5432/mytravelroad?schema=public&sslmode=verify-full`,
+      DATABASE_NAME: "mytravelroad",
       REDIS_URL: "rediss://default:RedisSecret_888@cache.example.com:6380",
       JWT_SECRET: validSecret,
     };
@@ -350,7 +351,16 @@ describe("Environment Configuration & Validation", () => {
     expect(parsedProd.DATABASE_AUTH_URL).toBe(validProd.DATABASE_AUTH_URL);
     expect(parsedProd.DATABASE_ADMIN_URL).toBe(validProd.DATABASE_ADMIN_URL);
     expect(parsedProd.DIRECT_URL).toBe(validProd.DIRECT_URL);
+    expect(parsedProd.DATABASE_NAME).toBe("mytravelroad");
     expect(parsedProd.REDIS_URL).toBe(validProd.REDIS_URL);
+
+    // Also accept Supavisor-style <login_role>.<project_ref> usernames
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DATABASE_URL: `postgresql://app_user_login.projref123:${secretDbPassword}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=require`,
+      })
+    ).not.toThrow();
 
     // Reject missing DIRECT_URL in production
     const { DIRECT_URL: _omitDirect, ...missingDirect } = validProd;
@@ -363,19 +373,72 @@ describe("Environment Configuration & Validation", () => {
     const { DATABASE_ADMIN_URL: _omitAdmin, ...missingAdmin } = validProd;
     expect(() => validateEnv(missingAdmin)).toThrowError(/DATABASE_ADMIN_URL/);
 
-    // Reject shared database role usernames across production pools
+    // Reject shared database role usernames (including percent-encoded lookalikes) across production pools
     expect(() =>
       validateEnv({
         ...validProd,
-        DATABASE_AUTH_URL: `postgresql://app_user:${secretDbPassword}@db.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=require`,
+        DATABASE_AUTH_URL: `postgresql://app_user_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=require`,
       })
-    ).toThrowError(/distinct database role/);
+    ).toThrowError(/distinct database roles/);
 
-    // Reject local loopback DB hosts and pgbouncer=true on DIRECT_URL in production
     expect(() =>
       validateEnv({
         ...validProd,
-        DATABASE_URL: `postgresql://app_user:${secretDbPassword}@localhost:5432/mytravelroad?schema=public`,
+        DATABASE_AUTH_URL: `postgresql://app%5Fuser%5Flogin:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=require`,
+      })
+    ).toThrowError(/distinct database roles/);
+
+    // Reject runtime pool reusing DIRECT_URL migration identity or postgres superuser
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DATABASE_ADMIN_URL: `postgresql://custom_migrator:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full`,
+        DIRECT_URL: `postgresql://custom_migrator:${secretDbPassword}@db.example.com:5432/mytravelroad?sslmode=verify-full`,
+      })
+    ).toThrowError(/separate migration identity/);
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DATABASE_URL: `postgresql://postgres:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full`,
+      })
+    ).toThrowError(/dedicated runtime LOGIN identity/);
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DATABASE_URL: `postgresql://app_user.projref:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full`,
+      })
+    ).toThrowError(/dedicated runtime LOGIN identity/);
+
+    // Reject omitted username on any production URL
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DATABASE_AUTH_URL: `postgresql://pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=require`,
+      })
+    ).toThrowError(/explicit database login identity/);
+
+    // Reject missing target DB name, mismatched DB names, or DATABASE_NAME mismatch
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DIRECT_URL: `postgresql://migration_owner:${secretDbPassword}@db.example.com:5432?sslmode=verify-full`,
+      })
+    ).toThrowError(/explicit target PostgreSQL database name/);
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secretDbPassword}@pooler.example.com:6543/wrong_db?pgbouncer=true&sslmode=verify-full`,
+      })
+    ).toThrowError(/DATABASE_NAME/);
+
+    // Reject local loopback DB hosts and transaction pooling on DIRECT_URL in production
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DATABASE_URL: `postgresql://app_user_login:${secretDbPassword}@localhost:5432/mytravelroad?schema=public`,
       })
     ).toThrowError(/local loopback/);
 
@@ -386,12 +449,19 @@ describe("Environment Configuration & Validation", () => {
       })
     ).toThrowError(/bypass PgBouncer/);
 
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DIRECT_URL: `postgresql://migration_owner:${secretDbPassword}@ep-demo-pooler.us-east-1.example.com:5432/mytravelroad?sslmode=verify-full`,
+      })
+    ).toThrowError(/bypass PgBouncer/);
+
     // Reject sslmode=prefer or missing sslmode on non-local host in production without leaking password
     let tlsErr: Error | null = null;
     try {
       validateEnv({
         ...validProd,
-        DATABASE_URL: `postgresql://app_user:${secretDbPassword}@db.example.com:6543/mytravelroad?schema=public&sslmode=prefer`,
+        DATABASE_URL: `postgresql://app_user_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&sslmode=prefer`,
       });
     } catch (e) {
       tlsErr = e as Error;
