@@ -302,7 +302,7 @@ psql -X -v ON_ERROR_STOP=1 -U postgres -d mytravelroad_test -f tests/sql/verific
 *Fail-Closed Safety & Credential Handling:*
 - *Never falls back to `DATABASE_URL`, `DATABASE_AUTH_URL`, `DATABASE_ADMIN_URL`, `DIRECT_URL`, or ambient `PG*` variables.*
 - *Validates `ALLOW_DESTRUCTIVE_DB_TESTS=true`, `NODE_ENV !== "production"`, `assertTestDatabaseSafety()`, exact expected usernames (`app_user_login`, `auth_service_login`, `admin_service_login`, `audit_maintenance_login`, `migration_owner`), and identical host/port/database across all 6 test URLs.*
-- *Strips ambient `PG*` env variables before each session and injects credentials solely via child-process `PGPASSWORD` env (never passed as CLI flags or logged).*
+- *Builds an explicit, minimal child-process environment allowlist (`PATH`, locale/temp/home discovery, `PGPASSFILE`, and client TLS paths) rather than copying `process.env`, excluding all unrelated secrets, other `*_DATABASE_URL` strings, `PSQL_BIN`, and ambient overriding `PG*` variables while injecting only the active target's `PGPASSWORD` and `PGSSLMODE`.*
 - *All mutable probes execute inside `BEGIN; ... ROLLBACK;` transactions, with deterministic fixture seeding (`tests/sql/roles/setup_fixture.sql`) and guaranteed `finally` cleanup (`tests/sql/roles/teardown_fixture.sql`).*
 - *Summary output explicitly distinguishes all 5 verification scopes (`SQL catalog inspection`, `Live runtime-role authentication tests`, `Migration-owner DDL tests`, `PostgreSQL/PostGIS integration tests`, `Redis integration tests`) and never reports unexecuted categories as `PASSED`.*
 

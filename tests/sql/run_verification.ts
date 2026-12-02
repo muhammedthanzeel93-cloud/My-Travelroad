@@ -100,15 +100,52 @@ const ROLE_ENV_REQUIREMENTS = [
   { key: "migrationOwner", envVar: "TEST_MIGRATION_DATABASE_URL", expectedUser: "migration_owner" },
 ] as const;
 
-const AMBIENT_PG_VARS_TO_STRIP = [
-  "PGHOST",
-  "PGPORT",
-  "PGDATABASE",
-  "PGUSER",
-  "PGPASSWORD",
-  "PGSSLMODE",
-  "PGSERVICE",
-] as const;
+const ALLOWED_OS_ENV_KEYS_UPPER = new Set<string>([
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "TZ",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "LC_MESSAGES",
+  "SYSTEMROOT",
+  "SYSTEMDRIVE",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+  "OS",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "COMMONPROGRAMFILES",
+  "COMMONPROGRAMFILES(X86)",
+  "NUMBER_OF_PROCESSORS",
+  "PROCESSOR_ARCHITECTURE",
+]);
+
+const ALLOWED_LIBPQ_CLIENT_ENV_KEYS = new Set<string>([
+  "PGPASSFILE",
+  "PGSSLROOTCERT",
+  "PGSSLCERT",
+  "PGSSLKEY",
+  "PGSSLCRL",
+  "PGSSLCRLDIR",
+  "PGSSLSNI",
+  "PGCLIENTENCODING",
+  "PGCONNECT_TIMEOUT",
+  "PGAPPNAME",
+  "KRB5CCNAME",
+  "PGGSSENCMODE",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+]);
 
 export function parseCliMode(argv: string[]): SqlVerificationMode {
   let mode: SqlVerificationMode = "all";
@@ -277,15 +314,23 @@ export function validateSqlRunnerConfig(
   };
 }
 
-export function buildSafePsqlInvocation(
+export function buildSafeChildEnv(
   target: PsqlTarget,
-  scriptPath: string,
-  baseEnv: SqlEnv = process.env,
-  psqlBinOverride?: string
-): SafePsqlInvocation {
-  const childEnv: SqlEnv = { ...baseEnv };
-  for (const key of AMBIENT_PG_VARS_TO_STRIP) {
-    delete childEnv[key];
+  baseEnv: SqlEnv = process.env
+): NodeJS.ProcessEnv {
+  const childEnv: SqlEnv = {};
+
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined || value === "") {
+      continue;
+    }
+
+    if (
+      ALLOWED_OS_ENV_KEYS_UPPER.has(key.toUpperCase()) ||
+      ALLOWED_LIBPQ_CLIENT_ENV_KEYS.has(key)
+    ) {
+      childEnv[key] = value;
+    }
   }
 
   if (target.password) {
@@ -294,6 +339,17 @@ export function buildSafePsqlInvocation(
   if (target.sslMode) {
     childEnv.PGSSLMODE = target.sslMode;
   }
+
+  return childEnv as NodeJS.ProcessEnv;
+}
+
+export function buildSafePsqlInvocation(
+  target: PsqlTarget,
+  scriptPath: string,
+  baseEnv: SqlEnv = process.env,
+  psqlBinOverride?: string
+): SafePsqlInvocation {
+  const childEnv = buildSafeChildEnv(target, baseEnv);
 
   const bin = psqlBinOverride || baseEnv.PSQL_BIN || "psql";
   const args = [
@@ -312,7 +368,7 @@ export function buildSafePsqlInvocation(
     scriptPath,
   ];
 
-  return { bin, args, env: childEnv as NodeJS.ProcessEnv };
+  return { bin, args, env: childEnv };
 }
 
 function defaultPsqlExecutor(invocation: SafePsqlInvocation): PsqlExecutionResult {
