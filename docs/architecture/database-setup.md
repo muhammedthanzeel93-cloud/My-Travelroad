@@ -262,21 +262,49 @@ npm run test:db
 ```
 *Validates coordinate bounds, NaN/Infinity rejection, bounding box envelopes, antimeridian crossing, and parameterized Prisma.sql builders.*
 
-### 2. Standalone SQL Test Suite (Stop-On-Error Guaranteed)
-When connected to a PostgreSQL 16 + PostGIS 3.4 database, execute the automated verification suite using either the direct `psql` command or the npm runner:
-```bash
-# Direct psql invocation with strict error stop:
-psql -v ON_ERROR_STOP=1 -U postgres -d mytravelroad -f tests/sql/verification_tests.sql
+### 2. Fail-Closed SQL & Multi-LOGIN Verification Suites
+When connected to an isolated PostgreSQL 16 + PostGIS 3.4 test database, execute the fail-closed verification suites using the portable npm runner or explicit `psql` modes:
 
-# Or using the portable npm runner script (resolves psql from system PATH):
+```bash
+# 1. Full fail-closed suite (catalog invariants + real multi-LOGIN runtime & DDL probes)
+ALLOW_DESTRUCTIVE_DB_TESTS=true \
+TEST_DATABASE_URL="postgresql://postgres:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+TEST_APP_DATABASE_URL="postgresql://app_user_login:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+TEST_AUTH_DATABASE_URL="postgresql://auth_service_login:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+TEST_ADMIN_DATABASE_URL="postgresql://admin_service_login:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+TEST_AUDIT_DATABASE_URL="postgresql://audit_maintenance_login:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+TEST_MIGRATION_DATABASE_URL="postgresql://migration_owner:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
 npm run test:sql
 
-# Or specifying a custom PostgreSQL client binary path via PSQL_BIN:
-PSQL_BIN=/path/to/psql npm run test:sql
-```
-*Authentication Note: The runner never supplies a hardcoded fallback password. It authenticates through standard PostgreSQL client configuration (the `PGPASSWORD` environment variable, `~/.pgpass` file, peer authentication, or an interactive prompt).*
+# 2. Explicit catalog-only inspection (live runtime roles & DDL reported explicitly as NOT RUN)
+ALLOW_DESTRUCTIVE_DB_TESTS=true \
+TEST_DATABASE_URL="postgresql://postgres:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+npm run test:sql:catalog
 
-*Tests all 17 verification suites (15+ security invariants): extensions, 15 tables, 2 views (`security_barrier=true`), GiST indexes, root account immutability, child table guards, account-type transition checks, audit log immutability, 3-tier coordinate privacy redaction, 9-role `NOLOGIN`/`LOGIN` inventory & attributes (including `migration_owner` `NOINHERIT`/`NOCREATEDB`/`NOCREATEROLE`), 1:1 memberships, complete `migration_owner` object ownership, zero direct grants, `SECURITY DEFINER` search_path hardening, live `SET LOCAL ROLE` runtime privilege isolation, and live `migration_owner` non-superuser DDL smoke verification. Any missing role, missing membership, ownership violation, or assertion failure immediately aborts cleanly.*
+# 3. Dedicated real-LOGIN isolation & migration_owner DDL checks only
+ALLOW_DESTRUCTIVE_DB_TESTS=true \
+TEST_DATABASE_URL="postgresql://postgres:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+TEST_APP_DATABASE_URL="postgresql://app_user_login:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+TEST_AUTH_DATABASE_URL="postgresql://auth_service_login:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+TEST_ADMIN_DATABASE_URL="postgresql://admin_service_login:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+TEST_AUDIT_DATABASE_URL="postgresql://audit_maintenance_login:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+TEST_MIGRATION_DATABASE_URL="postgresql://migration_owner:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+npm run test:sql:roles
+
+# 4. Separate Vitest PostgreSQL/PostGIS & Redis integration suites
+npm run test:integration:pg
+npm run test:integration:redis
+
+# 5. Direct single-session psql run (fail-closed if session cannot switch all 5 LOGIN identities)
+psql -X -v ON_ERROR_STOP=1 -U postgres -d mytravelroad_test -f tests/sql/verification_tests.sql
+```
+
+*Fail-Closed Safety & Credential Handling:*
+- *Never falls back to `DATABASE_URL`, `DATABASE_AUTH_URL`, `DATABASE_ADMIN_URL`, `DIRECT_URL`, or ambient `PG*` variables.*
+- *Validates `ALLOW_DESTRUCTIVE_DB_TESTS=true`, `NODE_ENV !== "production"`, `assertTestDatabaseSafety()`, exact expected usernames (`app_user_login`, `auth_service_login`, `admin_service_login`, `audit_maintenance_login`, `migration_owner`), and identical host/port/database across all 6 test URLs.*
+- *Strips ambient `PG*` env variables before each session and injects credentials solely via child-process `PGPASSWORD` env (never passed as CLI flags or logged).*
+- *All mutable probes execute inside `BEGIN; ... ROLLBACK;` transactions, with deterministic fixture seeding (`tests/sql/roles/setup_fixture.sql`) and guaranteed `finally` cleanup (`tests/sql/roles/teardown_fixture.sql`).*
+- *Summary output explicitly distinguishes all 5 verification scopes (`SQL catalog inspection`, `Live runtime-role authentication tests`, `Migration-owner DDL tests`, `PostgreSQL/PostGIS integration tests`, `Redis integration tests`) and never reports unexecuted categories as `PASSED`.*
 
 ### 3. Prisma Schema Drift Check
 ```bash
