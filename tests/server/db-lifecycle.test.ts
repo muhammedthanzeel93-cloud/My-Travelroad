@@ -44,7 +44,7 @@ describe("Production Database Role Pool Isolation Guard", () => {
     ).toThrowError(/distinct database roles/);
   });
 
-  it("rejects shared migration identity, missing DB names, mismatched DBs, NOLOGIN names, and pooler DIRECT_URL in production without leaking secrets", () => {
+  it("rejects incorrect mappings, swapped roles, reused identities, NOLOGIN names, superusers, missing DBs, and pooler DIRECT_URL in production without leaking secrets", () => {
     const secret = "SuperSecretLifecyclePass_987";
 
     // Runtime pool reusing migration_owner identity
@@ -56,7 +56,7 @@ describe("Production Database Role Pool Isolation Guard", () => {
         DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
         DIRECT_URL: `postgresql://migration_owner:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
       })
-    ).toThrowError(/separate migration identity/);
+    ).toThrowError(/must not use migration_owner/);
 
     // Runtime pool authenticating with bare NOLOGIN group role name
     expect(() =>
@@ -67,9 +67,41 @@ describe("Production Database Role Pool Isolation Guard", () => {
         DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
         DIRECT_URL: `postgresql://migration_owner:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
       })
-    ).toThrowError(/dedicated runtime LOGIN identity/);
+    ).toThrowError(/NOLOGIN capability group role/);
 
-    // Missing username or mismatched database target
+    // Swapped runtime identities (auth_service_login in DATABASE_URL, app_user_login in DATABASE_AUTH_URL)
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        NODE_ENV: "production",
+        DATABASE_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DATABASE_AUTH_URL: `postgresql://app_user_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DIRECT_URL: `postgresql://migration_owner:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
+      })
+    ).toThrowError(/distinct database roles/);
+
+    // DIRECT_URL using runtime identity or superuser
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        NODE_ENV: "production",
+        DATABASE_URL: `postgresql://app_user_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DIRECT_URL: `postgresql://app_user_login:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
+      })
+    ).toThrowError(/must not use a runtime application identity/);
+
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        NODE_ENV: "production",
+        DATABASE_URL: `postgresql://app_user_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DIRECT_URL: `postgresql://postgres:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
+      })
+    ).toThrowError(/superuser role/);
+
+    // Missing username, mismatched database target, and pooler DIRECT_URL
     let caughtError = "";
     try {
       assertProductionRolePoolsConfigured({
@@ -86,6 +118,47 @@ describe("Production Database Role Pool Isolation Guard", () => {
     expect(caughtError).toContain("same PostgreSQL database");
     expect(caughtError).toContain("bypass PgBouncer");
     expect(caughtError).not.toContain(secret);
+  });
+
+  it("enforces explicit DB_USERNAME_PREFIX and DB_POOLER_TENANT_ID rules in production", () => {
+    const secret = "SuperSecretLifecyclePass_987";
+
+    // Rejects arbitrary unconfigured dot-suffix on runtime pooled user
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        NODE_ENV: "production",
+        DATABASE_URL: `postgresql://app_user_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
+        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
+        DIRECT_URL: `postgresql://migration_owner:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
+      })
+    ).toThrowError(/required production PostgreSQL login identity/);
+
+    // Accepts explicit DB_USERNAME_PREFIX + DB_POOLER_TENANT_ID when matching
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        NODE_ENV: "production",
+        DB_USERNAME_PREFIX: "proj1_",
+        DB_POOLER_TENANT_ID: "projref123",
+        DATABASE_URL: `postgresql://proj1_app_user_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
+        DATABASE_AUTH_URL: `postgresql://proj1_auth_service_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
+        DATABASE_ADMIN_URL: `postgresql://proj1_admin_service_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
+        DIRECT_URL: `postgresql://proj1_migration_owner:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
+      })
+    ).not.toThrow();
+
+    // Rejects tenant suffix on unpooled DIRECT_URL even when DB_POOLER_TENANT_ID is set
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        NODE_ENV: "production",
+        DB_USERNAME_PREFIX: "proj1_",
+        DB_POOLER_TENANT_ID: "projref123",
+        DATABASE_URL: `postgresql://proj1_app_user_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
+        DATABASE_AUTH_URL: `postgresql://proj1_auth_service_login:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
+        DATABASE_ADMIN_URL: `postgresql://proj1_admin_service_login:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
+        DIRECT_URL: `postgresql://proj1_migration_owner.projref123:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
+      })
+    ).toThrowError(/required production PostgreSQL login identity/);
   });
 
   it("passes in production when all role URLs, database users, target DB, and TLS are distinct and valid", () => {

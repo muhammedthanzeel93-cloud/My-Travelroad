@@ -95,6 +95,8 @@ export function assertProductionRolePoolsConfigured(
     adminUrl: sourceEnv.DATABASE_ADMIN_URL,
     directUrl: sourceEnv.DIRECT_URL,
     expectedDatabaseName: sourceEnv.DATABASE_NAME,
+    usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
+    poolerTenantId: sourceEnv.DB_POOLER_TENANT_ID,
   });
 
   if (issues.length > 0) {

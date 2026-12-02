@@ -6,6 +6,8 @@
 import net from "node:net";
 import { z } from "zod";
 import {
+  DB_POOLER_TENANT_ID_REGEX,
+  DB_USERNAME_PREFIX_REGEX,
   isLocalHostname,
   isValidPostgresUrl,
   parseUrlSafely,
@@ -196,6 +198,40 @@ export const envSchema = z
         const trimmed = val.trim();
         return trimmed === "" ? undefined : trimmed;
       }),
+    DB_USERNAME_PREFIX: z
+      .string()
+      .optional()
+      .transform((val, ctx) => {
+        if (val === undefined) return undefined;
+        const trimmed = val.trim();
+        if (trimmed === "") return undefined;
+        if (!DB_USERNAME_PREFIX_REGEX.test(trimmed)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message:
+              "DB_USERNAME_PREFIX must match ^[a-z][a-z0-9_]{0,30}_$ (lowercase identifier ending with '_').",
+          });
+          return undefined;
+        }
+        return trimmed;
+      }),
+    DB_POOLER_TENANT_ID: z
+      .string()
+      .optional()
+      .transform((val, ctx) => {
+        if (val === undefined) return undefined;
+        const trimmed = val.trim();
+        if (trimmed === "") return undefined;
+        if (!DB_POOLER_TENANT_ID_REGEX.test(trimmed)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message:
+              "DB_POOLER_TENANT_ID must match ^[a-z0-9]{4,32}$ (lowercase alphanumeric tenant identifier).",
+          });
+          return undefined;
+        }
+        return trimmed;
+      }),
     CORS_ALLOWED_ORIGINS: z
       .string()
       .default("http://localhost:3000")
@@ -307,6 +343,8 @@ export const envSchema = z
       adminUrl: data.DATABASE_ADMIN_URL,
       directUrl: data.DIRECT_URL,
       expectedDatabaseName: data.DATABASE_NAME,
+      usernamePrefix: data.DB_USERNAME_PREFIX,
+      poolerTenantId: data.DB_POOLER_TENANT_ID,
     });
     for (const issue of pgIssues) {
       ctx.addIssue({

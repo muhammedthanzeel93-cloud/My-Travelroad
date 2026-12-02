@@ -354,13 +354,46 @@ describe("Environment Configuration & Validation", () => {
     expect(parsedProd.DATABASE_NAME).toBe("mytravelroad");
     expect(parsedProd.REDIS_URL).toBe(validProd.REDIS_URL);
 
-    // Also accept Supavisor-style <login_role>.<project_ref> usernames
+    // Reject arbitrary unconfigured dot-suffix, while permitting explicitly configured DB_POOLER_TENANT_ID + DB_USERNAME_PREFIX
     expect(() =>
       validateEnv({
         ...validProd,
         DATABASE_URL: `postgresql://app_user_login.projref123:${secretDbPassword}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=require`,
       })
+    ).toThrowError(/required production PostgreSQL login identity/);
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DB_POOLER_TENANT_ID: "projref123",
+        DATABASE_URL: `postgresql://app_user_login.projref123:${secretDbPassword}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=require`,
+      })
     ).not.toThrow();
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DB_USERNAME_PREFIX: "acme_",
+        DATABASE_URL: `postgresql://acme_app_user_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full`,
+        DATABASE_AUTH_URL: `postgresql://acme_auth_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=require`,
+        DATABASE_ADMIN_URL: `postgresql://acme_admin_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full`,
+        DIRECT_URL: `postgresql://acme_migration_owner:${secretDbPassword}@db.example.com:5432/mytravelroad?sslmode=verify-full`,
+      })
+    ).not.toThrow();
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DB_USERNAME_PREFIX: "INVALID-PREFIX",
+      })
+    ).toThrowError(/DB_USERNAME_PREFIX/);
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DB_POOLER_TENANT_ID: "bad.tenant!",
+      })
+    ).toThrowError(/DB_POOLER_TENANT_ID/);
 
     // Reject missing DIRECT_URL in production
     const { DIRECT_URL: _omitDirect, ...missingDirect } = validProd;
@@ -373,10 +406,18 @@ describe("Environment Configuration & Validation", () => {
     const { DATABASE_ADMIN_URL: _omitAdmin, ...missingAdmin } = validProd;
     expect(() => validateEnv(missingAdmin)).toThrowError(/DATABASE_ADMIN_URL/);
 
-    // Reject shared database role usernames (including percent-encoded lookalikes) across production pools
+    // Reject swapped or shared database role usernames (including percent-encoded lookalikes)
     expect(() =>
       validateEnv({
         ...validProd,
+        DATABASE_AUTH_URL: `postgresql://app_user_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=require`,
+      })
+    ).toThrowError(/distinct database roles/);
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DATABASE_URL: `postgresql://auth_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full`,
         DATABASE_AUTH_URL: `postgresql://app_user_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=require`,
       })
     ).toThrowError(/distinct database roles/);
@@ -388,28 +429,41 @@ describe("Environment Configuration & Validation", () => {
       })
     ).toThrowError(/distinct database roles/);
 
-    // Reject runtime pool reusing DIRECT_URL migration identity or postgres superuser
+    // Reject arbitrary custom usernames, DIRECT_URL runtime identities, runtime migration_owner, NOLOGIN names, and superusers
     expect(() =>
       validateEnv({
         ...validProd,
-        DATABASE_ADMIN_URL: `postgresql://custom_migrator:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full`,
         DIRECT_URL: `postgresql://custom_migrator:${secretDbPassword}@db.example.com:5432/mytravelroad?sslmode=verify-full`,
       })
-    ).toThrowError(/separate migration identity/);
+    ).toThrowError(/required production PostgreSQL login identity/);
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DIRECT_URL: `postgresql://admin_service_login:${secretDbPassword}@db.example.com:5432/mytravelroad?sslmode=verify-full`,
+      })
+    ).toThrowError(/must not use a runtime application identity/);
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DATABASE_ADMIN_URL: `postgresql://migration_owner:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full`,
+      })
+    ).toThrowError(/must not use migration_owner/);
 
     expect(() =>
       validateEnv({
         ...validProd,
         DATABASE_URL: `postgresql://postgres:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full`,
       })
-    ).toThrowError(/dedicated runtime LOGIN identity/);
+    ).toThrowError(/superuser role/);
 
     expect(() =>
       validateEnv({
         ...validProd,
-        DATABASE_URL: `postgresql://app_user.projref:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full`,
+        DATABASE_URL: `postgresql://app_user:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full`,
       })
-    ).toThrowError(/dedicated runtime LOGIN identity/);
+    ).toThrowError(/NOLOGIN capability group role/);
 
     // Reject omitted username on any production URL
     expect(() =>

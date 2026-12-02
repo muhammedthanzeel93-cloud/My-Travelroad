@@ -1,37 +1,64 @@
 /**
- * My Travelroad — Shared PostgreSQL URL & Role-Pool Validation Helpers
+ * My Travelroad — Shared PostgreSQL URL & Exact Identity Validation Helpers
  * Side-effect-free validation shared by environment parsing (env.ts)
  * and database lifecycle initialization (lib/db.ts).
  *
  * Security Invariants:
- * - Never interpolates passwords, full connection strings, or raw URLs into errors.
- * - Enforces distinct non-empty LOGIN identities across runtime pools and migration URL.
- * - Rejects superuser, migration, and NOLOGIN group names on runtime connection pools.
- * - Enforces shared intended database target, TLS, and non-pooled migration connection.
+ * - Never interpolates passwords, full connection strings, usernames, or hosts into errors.
+ * - Enforces exact production connection-to-identity mapping:
+ *     DATABASE_URL       -> app_user_login
+ *     DATABASE_AUTH_URL  -> auth_service_login
+ *     DATABASE_ADMIN_URL -> admin_service_login
+ *     DIRECT_URL         -> migration_owner
+ * - Supports explicit, regex-validated provider overrides only when configured:
+ *     DB_USERNAME_PREFIX (e.g. "proj123_")
+ *     DB_POOLER_TENANT_ID (e.g. Supavisor project ref appended ONLY on pooled runtime URLs)
+ * - Rejects NOLOGIN group names, migration_owner at runtime, superusers, runtime roles on DIRECT_URL,
+ *   arbitrary custom usernames, mismatched database names, missing TLS, and pooled DIRECT_URLs.
  */
 
 const LOCAL_DB_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 const STRICT_PG_SSL_MODES = new Set(["require", "verify-ca", "verify-full"]);
 
-const DISALLOWED_RUNTIME_DB_ROLES = new Set([
-  "postgres",
-  "migration_owner",
-  "supabase_admin",
-  "rdsadmin",
-  "cloudsqlsuperuser",
-  "azure_pg_admin",
+export const DB_USERNAME_PREFIX_REGEX = /^[a-z][a-z0-9_]{0,30}_$/;
+export const DB_POOLER_TENANT_ID_REGEX = /^[a-z0-9]{4,32}$/;
+
+export const CANONICAL_CONNECTION_IDENTITIES = {
+  DATABASE_URL: "app_user_login",
+  DATABASE_AUTH_URL: "auth_service_login",
+  DATABASE_ADMIN_URL: "admin_service_login",
+  DIRECT_URL: "migration_owner",
+} as const;
+
+const NOLOGIN_GROUP_ROLES = new Set([
   "app_user",
   "auth_service_role",
   "admin_service_role",
   "audit_maintenance_role",
 ]);
 
+const SUPERUSER_ROLES = new Set([
+  "postgres",
+  "supabase_admin",
+  "rdsadmin",
+  "cloudsqlsuperuser",
+  "azure_pg_admin",
+]);
+
+const RUNTIME_LOGIN_ROLES = new Set([
+  "app_user_login",
+  "auth_service_login",
+  "admin_service_login",
+  "audit_maintenance_login",
+]);
+
+export type PostgresConnectionField = keyof typeof CANONICAL_CONNECTION_IDENTITIES;
+
 export type PostgresEnvField =
-  | "DATABASE_URL"
-  | "DATABASE_AUTH_URL"
-  | "DATABASE_ADMIN_URL"
-  | "DIRECT_URL"
-  | "DATABASE_NAME";
+  | PostgresConnectionField
+  | "DATABASE_NAME"
+  | "DB_USERNAME_PREFIX"
+  | "DB_POOLER_TENANT_ID";
 
 export interface ProductionPostgresIssue {
   field: PostgresEnvField;
@@ -44,6 +71,8 @@ export interface ProductionPostgresInputs {
   adminUrl?: string;
   directUrl?: string;
   expectedDatabaseName?: string;
+  usernamePrefix?: string;
+  poolerTenantId?: string;
 }
 
 export function parseUrlSafely(raw: string): URL | null {
@@ -91,21 +120,7 @@ export function extractDatabaseName(url: URL): string | null {
   }
 }
 
-export function isDisallowedRuntimeDbUsername(username: string): boolean {
-  const lower = username.trim().toLowerCase();
-  if (!lower) return false;
-  if (DISALLOWED_RUNTIME_DB_ROLES.has(lower)) {
-    return true;
-  }
-  const dotIdx = lower.indexOf(".");
-  if (dotIdx > 0) {
-    const baseRole = lower.slice(0, dotIdx);
-    return DISALLOWED_RUNTIME_DB_ROLES.has(baseRole);
-  }
-  return false;
-}
-
-export function isDirectTransactionPoolerUrl(url: URL): boolean {
+export function isPooledPostgresUrl(url: URL): boolean {
   if (url.searchParams.get("pgbouncer")?.toLowerCase() === "true") {
     return true;
   }
@@ -126,8 +141,111 @@ export function isDirectTransactionPoolerUrl(url: URL): boolean {
   );
 }
 
+function stripPrefixAndTenant(
+  username: string,
+  validPrefix: string,
+  validTenantId?: string
+): string {
+  let base = username;
+  if (validTenantId && base.endsWith(`.${validTenantId}`)) {
+    base = base.slice(0, -(validTenantId.length + 1));
+  }
+  if (validPrefix && base.startsWith(validPrefix)) {
+    base = base.slice(validPrefix.length);
+  }
+  return base;
+}
+
+function stripAnyKnownSeparator(username: string, validPrefix: string): string {
+  const dotIdx = username.indexOf(".");
+  const withoutDot = dotIdx > 0 ? username.slice(0, dotIdx) : username;
+  if (validPrefix && withoutDot.startsWith(validPrefix)) {
+    return withoutDot.slice(validPrefix.length);
+  }
+  return withoutDot;
+}
+
+function classifyIdentityMismatch(
+  field: PostgresConnectionField,
+  isRuntime: boolean,
+  username: string,
+  url: URL,
+  expectedCanonical: string,
+  validPrefix: string,
+  validTenantId?: string
+): string | null {
+  const expectedBase = `${validPrefix}${expectedCanonical}`;
+  const isPooled = isPooledPostgresUrl(url);
+
+  if (username === expectedBase) {
+    return null;
+  }
+
+  if (isRuntime && validTenantId && isPooled && username === `${expectedBase}.${validTenantId}`) {
+    return null;
+  }
+
+  const lower = username.toLowerCase();
+  const strippedExact = stripPrefixAndTenant(lower, validPrefix, validTenantId);
+  const strippedAnyDot = stripAnyKnownSeparator(lower, validPrefix);
+
+  if (
+    SUPERUSER_ROLES.has(lower) ||
+    SUPERUSER_ROLES.has(strippedExact) ||
+    SUPERUSER_ROLES.has(strippedAnyDot)
+  ) {
+    return `${field} must not authenticate as a PostgreSQL superuser role in production; use ${expectedBase}.`;
+  }
+
+  if (
+    NOLOGIN_GROUP_ROLES.has(lower) ||
+    NOLOGIN_GROUP_ROLES.has(strippedExact) ||
+    NOLOGIN_GROUP_ROLES.has(strippedAnyDot)
+  ) {
+    return `${field} must not authenticate as a NOLOGIN capability group role; use the dedicated LOGIN identity ${expectedBase}.`;
+  }
+
+  if (
+    isRuntime &&
+    (lower === "migration_owner" ||
+      strippedExact === "migration_owner" ||
+      strippedAnyDot === "migration_owner")
+  ) {
+    return `${field} must not use migration_owner for runtime application traffic; use a dedicated runtime identity (${expectedBase}).`;
+  }
+
+  if (
+    !isRuntime &&
+    (RUNTIME_LOGIN_ROLES.has(lower) ||
+      RUNTIME_LOGIN_ROLES.has(strippedExact) ||
+      RUNTIME_LOGIN_ROLES.has(strippedAnyDot))
+  ) {
+    return `DIRECT_URL must not use a runtime application identity; use a separate migration identity (${expectedBase}).`;
+  }
+
+  if (isRuntime && validTenantId && username === `${expectedBase}.${validTenantId}` && !isPooled) {
+    return `${field} appended DB_POOLER_TENANT_ID without a pooled PostgreSQL endpoint; expected ${expectedBase}.`;
+  }
+
+  if (
+    isRuntime &&
+    (strippedExact === expectedCanonical || strippedAnyDot === expectedCanonical)
+  ) {
+    return `${field} does not match the required production PostgreSQL login identity (${expectedBase}); pooled tenant dot-suffixes require matching DB_POOLER_TENANT_ID configuration.`;
+  }
+
+  if (
+    isRuntime &&
+    (RUNTIME_LOGIN_ROLES.has(strippedExact) || RUNTIME_LOGIN_ROLES.has(strippedAnyDot))
+  ) {
+    return `${field} must authenticate as ${expectedBase} rather than another pool's runtime role (distinct database roles required).`;
+  }
+
+  return `${field} does not match the required production PostgreSQL login identity (${expectedBase}).`;
+}
+
 interface ParsedRoleUrlEntry {
-  field: Exclude<PostgresEnvField, "DATABASE_NAME">;
+  field: PostgresConnectionField;
   label: string;
   raw?: string;
   parsed: URL | null;
@@ -137,8 +255,8 @@ interface ParsedRoleUrlEntry {
 }
 
 /**
- * Validates production PostgreSQL URLs for existence, distinct LOGIN identities,
- * migration identity isolation, shared intended target database, TLS, and direct non-pooled migrations.
+ * Validates production PostgreSQL URLs for existence, exact canonical identity mapping,
+ * optional explicit provider prefix/tenant overrides, shared target database, TLS, and unpooled migrations.
  * Never exposes passwords, hosts, or raw URLs in returned error messages.
  */
 export function validateProductionPostgresEnvironment(
@@ -146,9 +264,37 @@ export function validateProductionPostgresEnvironment(
 ): ProductionPostgresIssue[] {
   const issues: ProductionPostgresIssue[] = [];
   const expectedDb = inputs.expectedDatabaseName?.trim() || undefined;
+  const rawPrefix = inputs.usernamePrefix?.trim() || undefined;
+  const rawTenantId = inputs.poolerTenantId?.trim() || undefined;
+
+  let validPrefix = "";
+  if (rawPrefix !== undefined) {
+    if (!DB_USERNAME_PREFIX_REGEX.test(rawPrefix)) {
+      issues.push({
+        field: "DB_USERNAME_PREFIX",
+        message:
+          "DB_USERNAME_PREFIX must match ^[a-z][a-z0-9_]{0,30}_$ (lowercase identifier ending with '_').",
+      });
+    } else {
+      validPrefix = rawPrefix;
+    }
+  }
+
+  let validTenantId: string | undefined;
+  if (rawTenantId !== undefined) {
+    if (!DB_POOLER_TENANT_ID_REGEX.test(rawTenantId)) {
+      issues.push({
+        field: "DB_POOLER_TENANT_ID",
+        message:
+          "DB_POOLER_TENANT_ID must match ^[a-z0-9]{4,32}$ (lowercase alphanumeric tenant identifier).",
+      });
+    } else {
+      validTenantId = rawTenantId;
+    }
+  }
 
   const definitions: Array<{
-    field: Exclude<PostgresEnvField, "DATABASE_NAME">;
+    field: PostgresConnectionField;
     label: string;
     raw?: string;
     isRuntime: boolean;
@@ -208,11 +354,25 @@ export function validateProductionPostgresEnvironment(
         field: entry.field,
         message: `${entry.field} must specify an explicit database login identity in production.`,
       });
-    } else if (entry.isRuntime && isDisallowedRuntimeDbUsername(entry.username)) {
-      issues.push({
-        field: entry.field,
-        message: `${entry.field} must authenticate as a dedicated runtime LOGIN identity rather than migration_owner, a superuser role, or a NOLOGIN privilege group.`,
-      });
+    } else if (
+      (!rawPrefix || validPrefix) &&
+      (!rawTenantId || validTenantId)
+    ) {
+      const mismatch = classifyIdentityMismatch(
+        entry.field,
+        entry.isRuntime,
+        entry.username,
+        entry.parsed,
+        CANONICAL_CONNECTION_IDENTITIES[entry.field],
+        validPrefix,
+        validTenantId
+      );
+      if (mismatch) {
+        issues.push({
+          field: entry.field,
+          message: mismatch,
+        });
+      }
     }
 
     if (!entry.databaseName) {
@@ -227,7 +387,7 @@ export function validateProductionPostgresEnvironment(
       });
     }
 
-    if (entry.field === "DIRECT_URL" && isDirectTransactionPoolerUrl(entry.parsed)) {
+    if (entry.field === "DIRECT_URL" && isPooledPostgresUrl(entry.parsed)) {
       issues.push({
         field: "DIRECT_URL",
         message:

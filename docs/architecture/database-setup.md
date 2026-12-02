@@ -146,7 +146,12 @@ Every unique constraint, composite unique constraint, and foreign key relationsh
 | `v_domain_audit_logs` | View | Reconstructs composite domain audit log model with decrypted telemetry |
 | `app_user`, `auth_service_role`, `admin_service_role`, `audit_maintenance_role` | Group Roles (`NOLOGIN`, `NOINHERIT`) | Least-privilege capability groups holding all table/view/column grants |
 | `app_user_login`, `auth_service_login`, `admin_service_login`, `audit_maintenance_login` | Runtime Service Accounts (`LOGIN`, `INHERIT`) | Password-isolated service identities inheriting strictly 1:1 from their matching `NOLOGIN` group role |
-| `migration_owner` | Migration Owner (`LOGIN`) | Unpooled schema & Prisma Migrate/seed identity (`DIRECT_URL`); never used by runtime pools |
+| `migration_owner` | Migration Owner (`LOGIN`, `NOINHERIT`) | Unpooled schema & Prisma Migrate/seed identity (`DIRECT_URL`); owns `public` app tables/views/functions without `SUPERUSER`, `CREATEDB`, or `CREATEROLE`; never used by runtime pools |
+
+### Complete Object Ownership Model
+- **Schema `public`**: `PUBLIC` and all 8 runtime roles hold `CREATE` revoked (runtime roles hold `USAGE` only). `migration_owner` holds explicit `USAGE, CREATE ON SCHEMA public` (plus `USAGE` on `extensions` if separate).
+- **PostGIS & Extensions (`uuid-ossp`, `postgis`)**: Pre-enabled once by provider/bootstrap owner (`postgres`/`rdsadmin`); `spatial_ref_sys`, `geometry_columns`, and `geography_columns` remain owned by the extension owner and are never altered to runtime roles.
+- **Application Tables (`15` + `_prisma_migrations`), Views (`2`), Functions & Triggers (`4` functions, `6` triggers)**: Owned exclusively by non-superuser **`migration_owner`**, including `v_public_destination_locations` (`security_barrier=true`, `security_invoker=false`) and `trg_prevent_system_account_child_records()` (`SECURITY DEFINER SET search_path = pg_catalog, public`). Because `migration_owner` owns existing relations and holds `CREATE` on `public`, subsequent Prisma migrations execute cleanly without `SUPERUSER`.
 
 ---
 
@@ -199,16 +204,20 @@ DIRECT_URL="postgresql://migration_owner:<your_secure_password>@localhost:5432/m
 NODE_ENV="development"
 ```
 
-### Hosted / Production Two-Layer RBAC Connection Pools
-In production (`NODE_ENV="production"`), the application enforces strict two-layer RBAC separation across four distinct PostgreSQL URLs targeting the same database:
+### Hosted / Production Exact Two-Layer Connection Identity Mapping
+In production (`NODE_ENV="production"`), the application enforces strict 1:1 connection-to-identity mapping and zero secret leakage across four URLs targeting the same database:
 - **`DATABASE_URL`**: `app_user_login` -> member of `app_user` (`NOLOGIN`) for public discovery (`v_public_destination_locations` only), categories, bookmarks, and traveler profiles.
 - **`DATABASE_AUTH_URL`**: `auth_service_login` -> member of `auth_service_role` (`NOLOGIN`) for registration, login, lockout updates, refresh validation, and `/me`.
 - **`DATABASE_ADMIN_URL`**: `admin_service_login` -> member of `admin_service_role` (`NOLOGIN`) for curator/admin destination management, raw coordinate inspection, and append-only audit insertion.
-- **`DIRECT_URL`**: `migration_owner` (`LOGIN`, strictly unpooled, non-transaction-pooler) for `prisma migrate deploy` and `prisma db seed`.
+- **`DIRECT_URL`**: `migration_owner` (`LOGIN`, `NOINHERIT`, strictly unpooled, non-transaction-pooler) for `prisma migrate deploy` and `prisma db seed`.
 - *(Scheduled telemetry worker)*: `audit_maintenance_login` -> member of `audit_maintenance_role` (`NOLOGIN`) for `audit_log_telemetry` PII anonymization/retention.
+- *(Optional explicit provider identity overrides)*: Only if a managed provider mandates role name prefixes or Supavisor pooled suffixes, explicitly set `DB_USERNAME_PREFIX` (`^[a-z][a-z0-9_]{0,30}_$`) and/or `DB_POOLER_TENANT_ID` (`^[a-z0-9]{4,32}$`). Arbitrary usernames are never accepted.
 
-For managed PostgreSQL providers that restrict `CREATEROLE`, a DBA must pre-create the 9 roles and 1:1 memberships (injecting strong secrets out-of-band via the provider dashboard/Secrets Manager) before running migrations:
+For fresh self-hosted setup or managed PostgreSQL providers that restrict `CREATEROLE`, a DBA must pre-enable extensions, create the 9 roles and 1:1 memberships, grant `USAGE, CREATE` on `public` to `migration_owner`, and transfer ownership of any pre-existing app objects (injecting strong secrets out-of-band) before running migrations:
 ```sql
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+CREATE EXTENSION IF NOT EXISTS "postgis";
+
 CREATE ROLE app_user WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 CREATE ROLE auth_service_role WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 CREATE ROLE admin_service_role WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
@@ -218,12 +227,14 @@ CREATE ROLE app_user_login WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERI
 CREATE ROLE auth_service_login WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS;
 CREATE ROLE admin_service_login WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS;
 CREATE ROLE audit_maintenance_login WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS;
-CREATE ROLE migration_owner WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE INHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE migration_owner WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS;
 
 GRANT app_user TO app_user_login;
 GRANT auth_service_role TO auth_service_login;
 GRANT admin_service_role TO admin_service_login;
 GRANT audit_maintenance_role TO audit_maintenance_login;
+
+GRANT USAGE, CREATE ON SCHEMA public TO migration_owner;
 ```
 
 ---
@@ -265,7 +276,7 @@ PSQL_BIN=/path/to/psql npm run test:sql
 ```
 *Authentication Note: The runner never supplies a hardcoded fallback password. It authenticates through standard PostgreSQL client configuration (the `PGPASSWORD` environment variable, `~/.pgpass` file, peer authentication, or an interactive prompt).*
 
-*Tests all 17 verification checks: extensions, 15 tables, 2 views (`security_barrier=true`), GiST indexes, root account immutability, child table guards, account-type transition checks, audit log immutability, 3-tier coordinate privacy redaction, 2-layer `NOLOGIN`/`LOGIN` role inventory, membership & ownership isolation, and live `SET LOCAL ROLE` least-privilege enforcement. Any missing role, missing membership, or assertion failure immediately aborts the transaction and exits with a non-zero status code.*
+*Tests all 17 verification suites (15+ security invariants): extensions, 15 tables, 2 views (`security_barrier=true`), GiST indexes, root account immutability, child table guards, account-type transition checks, audit log immutability, 3-tier coordinate privacy redaction, 9-role `NOLOGIN`/`LOGIN` inventory & attributes (including `migration_owner` `NOINHERIT`/`NOCREATEDB`/`NOCREATEROLE`), 1:1 memberships, complete `migration_owner` object ownership, zero direct grants, `SECURITY DEFINER` search_path hardening, live `SET LOCAL ROLE` runtime privilege isolation, and live `migration_owner` non-superuser DDL smoke verification. Any missing role, missing membership, ownership violation, or assertion failure immediately aborts cleanly.*
 
 ### 3. Prisma Schema Drift Check
 ```bash

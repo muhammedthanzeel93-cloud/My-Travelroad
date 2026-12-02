@@ -723,10 +723,30 @@ BEGIN
         RAISE EXCEPTION 'TEST 16 FAILED: PUBLIC must NOT have CREATE on schema public!';
     END IF;
 
-    -- D. Verify migration_owner exists, can log in, is not superuser, and is isolated from runtime roles
-    SELECT rolsuper, rolcanlogin INTO v_role_rec FROM pg_roles WHERE rolname = 'migration_owner';
-    IF NOT FOUND OR NOT v_role_rec.rolcanlogin OR v_role_rec.rolsuper THEN
-        RAISE EXCEPTION 'TEST 16 FAILED: migration_owner missing, lacks LOGIN, or is SUPERUSER!';
+    -- D. Verify migration_owner exists with strict non-superuser, non-admin, NOINHERIT attributes & schema privileges
+    SELECT rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin, rolreplication, rolbypassrls
+    INTO v_role_rec
+    FROM pg_roles WHERE rolname = 'migration_owner';
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: Dedicated "migration_owner" role does not exist!';
+    END IF;
+
+    IF NOT v_role_rec.rolcanlogin
+       OR v_role_rec.rolsuper
+       OR v_role_rec.rolcreatedb
+       OR v_role_rec.rolcreaterole
+       OR v_role_rec.rolinherit
+       OR v_role_rec.rolreplication
+       OR v_role_rec.rolbypassrls THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: migration_owner attributes invalid (login=%, super=%, createdb=%, createrole=%, inherit=%, replication=%, bypassrls=%)!',
+            v_role_rec.rolcanlogin, v_role_rec.rolsuper, v_role_rec.rolcreatedb,
+            v_role_rec.rolcreaterole, v_role_rec.rolinherit, v_role_rec.rolreplication, v_role_rec.rolbypassrls;
+    END IF;
+
+    IF NOT has_schema_privilege('migration_owner', 'public', 'USAGE')
+       OR NOT has_schema_privilege('migration_owner', 'public', 'CREATE') THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: migration_owner lacks USAGE or CREATE privilege on schema public!';
     END IF;
 
     -- E. Exact 1:1 membership matrix & cross-role isolation (including migration_owner)
@@ -761,7 +781,8 @@ BEGIN
         END IF;
     END LOOP;
 
-    -- F. Verify zero application object/schema ownership by runtime roles & zero direct grants on *_login roles
+    -- F. Verify zero application object/schema ownership by runtime roles, complete ownership by migration_owner,
+    -- and zero direct grants on *_login roles or cross-grants to migration_owner
     IF EXISTS (
         SELECT 1 FROM pg_tables
         WHERE schemaname = 'public'
@@ -772,18 +793,45 @@ BEGIN
               'destination_verifications', 'verification_evidence', 'verification_records',
               'saved_destinations', 'audit_logs', 'audit_log_telemetry'
           )
-          AND tableowner = ANY(v_runtime_all)
+          AND tableowner <> 'migration_owner'
     ) THEN
-        RAISE EXCEPTION 'TEST 16 FAILED: A runtime role owns an application table!';
+        RAISE EXCEPTION 'TEST 16 FAILED: All 15 application tables must be owned exclusively by migration_owner!';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM pg_tables
+        WHERE schemaname = 'public'
+          AND tablename = '_prisma_migrations'
+          AND tableowner <> 'migration_owner'
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: _prisma_migrations ledger table must be owned by migration_owner!';
     END IF;
 
     IF EXISTS (
         SELECT 1 FROM pg_views
         WHERE schemaname = 'public'
           AND viewname IN ('v_public_destination_locations', 'v_domain_audit_logs')
-          AND viewowner = ANY(v_runtime_all)
+          AND viewowner <> 'migration_owner'
     ) THEN
-        RAISE EXCEPTION 'TEST 16 FAILED: A runtime role owns an application view!';
+        RAISE EXCEPTION 'TEST 16 FAILED: Both application views must be owned exclusively by migration_owner!';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        JOIN pg_roles owner_r ON owner_r.oid = p.proowner
+        WHERE n.nspname = 'public'
+          AND p.proname IN (
+              'trg_protect_system_account',
+              'trg_prevent_system_account_child_records',
+              'trg_reject_system_type_with_children',
+              'trg_prevent_audit_log_mutation'
+          )
+          AND pg_get_function_identity_arguments(p.oid) = ''
+          AND owner_r.rolname <> 'migration_owner'
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: All 4 application trigger functions must be owned exclusively by migration_owner!';
     END IF;
 
     IF EXISTS (
@@ -802,7 +850,16 @@ BEGIN
         RAISE EXCEPTION 'TEST 16 FAILED: Runtime LOGIN roles must NOT receive direct table grants; privileges belong solely on NOLOGIN group roles!';
     END IF;
 
-    -- G. Verify SECURITY DEFINER trigger integrity & revoked EXECUTE
+    IF EXISTS (
+        SELECT 1 FROM information_schema.role_table_grants
+        WHERE table_schema = 'public'
+          AND grantee = 'migration_owner'
+          AND grantor <> 'migration_owner'
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: migration_owner must NOT receive delegated runtime table grants from external roles!';
+    END IF;
+
+    -- G. Verify SECURITY DEFINER trigger integrity, search_path lock, migration_owner ownership & revoked EXECUTE
     IF NOT EXISTS (
         SELECT 1 FROM pg_proc p
         JOIN pg_namespace n ON n.oid = p.pronamespace
@@ -810,16 +867,28 @@ BEGIN
         WHERE n.nspname = 'public'
           AND p.proname = 'trg_prevent_system_account_child_records'
           AND p.prosecdef = TRUE
-          AND owner_r.rolname <> ALL(v_runtime_all)
+          AND owner_r.rolname = 'migration_owner'
+          AND p.proconfig IS NOT NULL
+          AND EXISTS (
+              SELECT 1
+              FROM unnest(p.proconfig) AS cfg
+              WHERE replace(replace(cfg, ' ', ''), '"', '') = 'search_path=pg_catalog,public'
+          )
     ) THEN
-        RAISE EXCEPTION 'TEST 16 FAILED: trg_prevent_system_account_child_records must execute as SECURITY DEFINER owned by migration/DBA owner!';
+        RAISE EXCEPTION 'TEST 16 FAILED: trg_prevent_system_account_child_records must execute as SECURITY DEFINER owned by migration_owner with pinned pg_catalog, public search_path!';
     END IF;
 
     IF has_function_privilege('PUBLIC', 'public.trg_prevent_system_account_child_records()', 'EXECUTE') THEN
         RAISE EXCEPTION 'TEST 16 FAILED: EXECUTE on trg_prevent_system_account_child_records() must be revoked from PUBLIC!';
     END IF;
 
-    RAISE NOTICE 'Test 16 PASSED: View redaction, 2-layer LOGIN/NOLOGIN inventory, memberships, ownership isolation, and trigger hardening verified.';
+    FOREACH v_other IN ARRAY v_runtime_all LOOP
+        IF has_function_privilege(v_other, 'public.trg_prevent_system_account_child_records()', 'EXECUTE') THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: EXECUTE on trg_prevent_system_account_child_records() must be revoked from runtime role "%"!', v_other;
+        END IF;
+    END LOOP;
+
+    RAISE NOTICE 'Test 16 PASSED: View redaction, 9-role LOGIN/NOLOGIN inventory, memberships, migration_owner ownership, and trigger hardening verified.';
 END;
 $$;
 
@@ -873,15 +942,34 @@ BEGIN
         RAISE EXCEPTION 'TEST 17 FAILED: admin_service_role/admin_service_login credential or audit boundary violated!';
     END IF;
 
-    IF has_table_privilege('audit_maintenance_login', 'accounts', 'SELECT')
-       OR has_table_privilege('audit_maintenance_login', 'account_security_credentials', 'SELECT')
-       OR has_table_privilege('audit_maintenance_login', 'destination_locations', 'SELECT')
-       OR has_table_privilege('audit_maintenance_login', 'audit_logs', 'UPDATE')
+    IF has_table_privilege('audit_maintenance_login', 'audit_logs', 'UPDATE')
        OR has_table_privilege('audit_maintenance_login', 'audit_logs', 'DELETE')
+       OR NOT has_table_privilege('audit_maintenance_login', 'audit_logs', 'SELECT')
+       OR NOT has_table_privilege('audit_maintenance_login', 'audit_logs', 'INSERT')
+       OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'SELECT')
        OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'UPDATE')
-       OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'DELETE') THEN
-        RAISE EXCEPTION 'TEST 17 FAILED: audit_maintenance_role/audit_maintenance_login least-privilege boundary violated!';
+       OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'DELETE')
+       OR NOT has_table_privilege('audit_maintenance_login', 'v_domain_audit_logs', 'SELECT')
+       OR has_table_privilege('audit_maintenance_login', 'v_public_destination_locations', 'SELECT') THEN
+        RAISE EXCEPTION 'TEST 17 FAILED: audit_maintenance_role/audit_maintenance_login audit boundary violated!';
     END IF;
+
+    FOR v_addr IN
+        SELECT rel_name FROM unnest(ARRAY[
+            'accounts', 'account_security_credentials', 'tourist_profiles',
+            'destination_categories', 'destinations', 'destination_secondary_categories',
+            'destination_locations', 'destination_media', 'destination_opening_hours',
+            'destination_verifications', 'verification_evidence', 'verification_records',
+            'saved_destinations'
+        ]) AS rel_name
+    LOOP
+        IF has_table_privilege('audit_maintenance_login', v_addr, 'SELECT')
+           OR has_table_privilege('audit_maintenance_login', v_addr, 'INSERT')
+           OR has_table_privilege('audit_maintenance_login', v_addr, 'UPDATE')
+           OR has_table_privilege('audit_maintenance_login', v_addr, 'DELETE') THEN
+            RAISE EXCEPTION 'TEST 17 FAILED: audit_maintenance_login must have ZERO access to non-audit relation "%"!', v_addr;
+        END IF;
+    END LOOP;
 
     -- B. Live SET LOCAL ROLE runtime verification (runs when session role permits switching, e.g., superuser)
     SELECT (rolsuper OR pg_has_role(current_user, 'app_user_login', 'SET'))
@@ -1028,7 +1116,7 @@ BEGIN
         END;
         EXECUTE 'RESET ROLE';
 
-        -- 4. audit_maintenance_login: accounts & credentials & destination_locations denied
+        -- 4. audit_maintenance_login: accounts & audit_logs DELETE denied
         EXECUTE 'SET LOCAL ROLE audit_maintenance_login';
         BEGIN
             v_denied := FALSE;
@@ -1040,18 +1128,44 @@ BEGIN
             IF NOT v_denied THEN
                 RAISE EXCEPTION 'TEST 17 FAILED: audit_maintenance_login was allowed to read accounts!';
             END IF;
+
+            v_denied := FALSE;
+            BEGIN
+                EXECUTE 'DELETE FROM public.audit_logs WHERE false';
+            EXCEPTION WHEN insufficient_privilege THEN
+                v_denied := TRUE;
+            END;
+            IF NOT v_denied THEN
+                RAISE EXCEPTION 'TEST 17 FAILED: audit_maintenance_login holds DELETE privilege on audit_logs!';
+            END IF;
+        EXCEPTION WHEN OTHERS THEN
+            EXECUTE 'RESET ROLE';
+            RAISE;
+        END;
+        EXECUTE 'RESET ROLE';
+
+        -- 5. migration_owner: non-superuser DDL migration smoke test (CREATE / ALTER / DROP harmless test table)
+        EXECUTE 'SET LOCAL ROLE migration_owner';
+        BEGIN
+            EXECUTE 'CREATE TABLE public._r4_migration_owner_ddl_smoke (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), label TEXT NOT NULL)';
+            EXECUTE 'ALTER TABLE public._r4_migration_owner_ddl_smoke ADD COLUMN checked_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP';
+            EXECUTE 'DROP TABLE public._r4_migration_owner_ddl_smoke';
         EXCEPTION WHEN OTHERS THEN
             EXECUTE 'RESET ROLE';
             RAISE;
         END;
         EXECUTE 'RESET ROLE';
     ELSIF current_user = 'migration_owner' THEN
-        -- Running as isolated non-superuser migration_owner: confirm it cannot assume runtime permissions
+        -- Running directly as isolated non-superuser migration_owner: confirm isolation AND live DDL capability
         IF pg_has_role(current_user, 'app_user', 'USAGE')
            OR pg_has_role(current_user, 'auth_service_role', 'USAGE')
            OR pg_has_role(current_user, 'admin_service_role', 'USAGE') THEN
             RAISE EXCEPTION 'TEST 17 FAILED: migration_owner must remain isolated from runtime privilege groups!';
         END IF;
+
+        EXECUTE 'CREATE TABLE public._r4_migration_owner_ddl_smoke (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), label TEXT NOT NULL)';
+        EXECUTE 'ALTER TABLE public._r4_migration_owner_ddl_smoke ADD COLUMN checked_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP';
+        EXECUTE 'DROP TABLE public._r4_migration_owner_ddl_smoke';
     END IF;
 
     RAISE NOTICE 'Test 17 PASSED: 2-layer RBAC catalog boundaries and runtime SQL isolation verified.';
