@@ -20,7 +20,7 @@
     "test:sql:catalog": "tsx tests/sql/run_verification.ts --mode=catalog",
     "test:sql:roles": "tsx tests/sql/run_verification.ts --mode=roles",
     "test:sql:migrations": "tsx tests/sql/verify_migration_deploy.ts",
-    "test:integration:pg": "vitest run tests/server/auth/auth-e2e.integration.test.ts tests/server/auth/login-db.integration.test.ts tests/server/auth/refresh-db.integration.test.ts tests/server/auth/register-db.integration.test.ts tests/server/destinations/destination-management.integration.test.ts",
+    "test:integration:pg": "vitest run tests/server/auth/auth-e2e.integration.test.ts tests/server/auth/login-db.integration.test.ts tests/server/auth/refresh-db.integration.test.ts tests/server/auth/register-db.integration.test.ts tests/server/destinations/destination-management.integration.test.ts tests/server/db/multi-role-identity.integration.test.ts",
     "test:integration:redis": "vitest run tests/server/redis/real-redis.integration.test.ts"
   },
   "dependencies": {

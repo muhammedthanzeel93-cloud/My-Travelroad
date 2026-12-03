@@ -4,103 +4,30 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
-import net from "net";
 import { PrismaClient } from "@prisma/client";
-import { PRISMA_LOG_CONFIG } from "../../../src/lib/db";
-import { parseDatabaseConfig, assertTestDatabaseSafety } from "../../helpers/db-safety.helper";
-import { sanitizeUrlSecrets } from "../../../src/config/logger";
+import {
+  createMultiRoleTestClients,
+  disconnectMultiRoleTestClients,
+  type MultiRoleTestClients,
+} from "../../helpers/multi-role-pg.helper";
 import { registerTouristAccount } from "../../../src/server/services/registration.service";
 import { authenticateLogin } from "../../../src/server/services/login.service";
 import { verifyAccessToken } from "../../../src/server/auth/jwt";
 import { UnauthorizedError, LockedError, ForbiddenError } from "../../../src/server/errors/app-error";
 import { ErrorCode } from "../../../src/server/errors/error-codes";
 
-/**
- * Dedicated PrismaClient instance explicitly bound to the validated test database URL.
- * Guarantees zero target mismatch between safety checks and database operations.
- */
+let clients: MultiRoleTestClients;
 let testPrisma: PrismaClient;
-
-/**
- * Probes socket reachability with a strict timeout to prevent worker pool hangs.
- */
-async function isPortReachable(port: number, host: string, timeoutMs = 1000): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = new net.Socket();
-    socket.setTimeout(timeoutMs);
-    socket
-      .once("connect", () => {
-        socket.destroy();
-        resolve(true);
-      })
-      .once("error", () => {
-        socket.destroy();
-        resolve(false);
-      })
-      .once("timeout", () => {
-        socket.destroy();
-        resolve(false);
-      })
-      .connect(port, host);
-  });
-}
+let testAuthPrisma: PrismaClient;
 
 describe("PostgreSQL Integration: User Authentication & Login", () => {
   const createdAccountIds = new Set<string>();
   const createdEmails = new Set<string>();
 
   beforeAll(async () => {
-    // Strictly require dedicated TEST_DATABASE_URL (never fall back to DATABASE_URL)
-    const databaseUrl = process.env.TEST_DATABASE_URL;
-    const { host, port, database } = parseDatabaseConfig(databaseUrl);
-    assertTestDatabaseSafety(database, host, { testDatabaseUrl: databaseUrl });
-
-    const reachable = await isPortReachable(port, host, 1000);
-    if (!reachable) {
-      throw new Error(
-        `\n==============================================================================\n` +
-          `POSTGRESQL CONNECTION ERROR: Cannot reach PostgreSQL at ${host}:${port}.\n` +
-          `The login database integration suite requires a running PostgreSQL instance.\n\n` +
-          `How to configure and start the test database:\n` +
-          `  1. Ensure PostgreSQL is running (e.g. Docker:\n` +
-          `     docker run --name mytravelroad-pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 -d postgis/postgis:15-3.3)\n` +
-          `  2. Set ALLOW_DESTRUCTIVE_DB_TESTS=true in your environment\n` +
-          `  3. Set TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/mytravelroad_test?schema=public\n` +
-          `  4. Apply database migrations: npx prisma migrate deploy\n` +
-          `==============================================================================\n`
-      );
-    }
-
-    // Initialize dedicated PrismaClient explicitly configured with the validated test database URL
-    testPrisma = new PrismaClient({
-      datasources: {
-        db: {
-          url: databaseUrl,
-        },
-      },
-      log: PRISMA_LOG_CONFIG,
-    });
-
-    // Query active database identity to mathematically confirm the Prisma client matches the validated test target
-    try {
-      const identityResult = await testPrisma.$queryRaw<Array<{ current_database: string }>>`
-        SELECT current_database();
-      `;
-      const effectiveDatabase = identityResult[0]?.current_database;
-      if (effectiveDatabase !== database) {
-        throw new Error(
-          `SAFETY CHECK FAILED: Effective database identity '${effectiveDatabase}' does not match expected test database '${database}'. Aborting.`
-        );
-      }
-    } catch (err) {
-      await testPrisma.$disconnect();
-      const safeErrMsg = sanitizeUrlSecrets(
-        err instanceof Error ? err.message : String(err)
-      );
-      throw new Error(
-        `POSTGRESQL HEALTH/IDENTITY CHECK FAILED: Connected to port ${port} on ${host}, but database validation query failed: ${safeErrMsg}`
-      );
-    }
+    clients = await createMultiRoleTestClients();
+    testPrisma = clients.bootstrap;
+    testAuthPrisma = clients.auth;
   });
 
   afterEach(async () => {
@@ -136,9 +63,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
         createdEmails.clear();
       }
     } finally {
-      if (testPrisma) {
-        await testPrisma.$disconnect();
-      }
+      await disconnectMultiRoleTestClients(clients);
     }
   });
 
@@ -149,7 +74,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
     const handle = `pg_login_${uniqueSuffix}`;
     createdEmails.add(email);
 
-    // 1. Create account via registration service
+    // 1. Create account via registration service (auth_service_login)
     const regResult = await registerTouristAccount(
       {
         email,
@@ -158,11 +83,11 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
         handle,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
     createdAccountIds.add(regResult.account.id);
 
-    // Update account to active & emailVerified: true to test full active flow
+    // Update account to active & emailVerified: true via bootstrap fixture client
     await testPrisma.account.update({
       where: { id: regResult.account.id },
       data: {
@@ -171,13 +96,13 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
       },
     });
 
-    // 2. Execute login service
+    // 2. Execute login service (auth_service_login)
     const loginResult = await authenticateLogin(
       {
         email,
         password,
       },
-      testPrisma
+      testAuthPrisma
     );
 
     // 3. Verify response DTO
@@ -225,7 +150,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
         handle,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
     createdAccountIds.add(regResult.account.id);
 
@@ -234,7 +159,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
         email,
         password,
       },
-      testPrisma
+      testAuthPrisma
     );
 
     expect(loginResult.account.status).toBe("pending_verification");
@@ -260,7 +185,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
         handle,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
     createdAccountIds.add(regResult.account.id);
 
@@ -272,7 +197,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
           email,
           password: "WrongPassword999!",
         },
-        testPrisma
+        testAuthPrisma
       );
     } catch (err) {
       error = err;
@@ -304,7 +229,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
         handle,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
     createdAccountIds.add(regResult.account.id);
 
@@ -313,7 +238,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
       try {
         await authenticateLogin(
           { email, password: "WrongPassword!" },
-          testPrisma
+          testAuthPrisma
         );
       } catch (err) {
         expect(err).toBeInstanceOf(UnauthorizedError);
@@ -330,7 +255,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
     try {
       await authenticateLogin(
         { email, password: "WrongPassword!" },
-        testPrisma
+        testAuthPrisma
       );
     } catch (err) {
       expect(err).toBeInstanceOf(UnauthorizedError);
@@ -349,7 +274,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
     try {
       await authenticateLogin(
         { email, password },
-        testPrisma
+        testAuthPrisma
       );
     } catch (err) {
       lockedError = err;
@@ -375,7 +300,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
         handle,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
     createdAccountIds.add(regResult.account.id);
 
@@ -384,7 +309,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
       try {
         await authenticateLogin(
           { email, password: "WrongPassword!" },
-          testPrisma
+          testAuthPrisma
         );
       } catch (err) {
         expect(err).toBeInstanceOf(UnauthorizedError);
@@ -399,7 +324,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
     // 2. Succeed with correct password
     const loginResult = await authenticateLogin(
       { email, password },
-      testPrisma
+      testAuthPrisma
     );
     expect(loginResult.accessToken).toBeDefined();
 
@@ -430,7 +355,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
         handle,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
     createdAccountIds.add(regResult.account.id);
 
@@ -443,10 +368,10 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
 
     // Fire 4 concurrent failed login attempts with wrong password
     const results = await Promise.allSettled([
-      authenticateLogin({ email, password: "WrongPassword1" }, testPrisma),
-      authenticateLogin({ email, password: "WrongPassword2" }, testPrisma),
-      authenticateLogin({ email, password: "WrongPassword3" }, testPrisma),
-      authenticateLogin({ email, password: "WrongPassword4" }, testPrisma),
+      authenticateLogin({ email, password: "WrongPassword1" }, testAuthPrisma),
+      authenticateLogin({ email, password: "WrongPassword2" }, testAuthPrisma),
+      authenticateLogin({ email, password: "WrongPassword3" }, testAuthPrisma),
+      authenticateLogin({ email, password: "WrongPassword4" }, testAuthPrisma),
     ]);
 
     // All 4 attempts must be rejected with 401 INVALID_CREDENTIALS
@@ -481,7 +406,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
         handle,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
     createdAccountIds.add(regResult.account.id);
 
@@ -495,9 +420,9 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
 
     // Fire 3 concurrent failed login attempts (reaching 5 threshold)
     const results = await Promise.allSettled([
-      authenticateLogin({ email, password: "WrongPasswordA" }, testPrisma),
-      authenticateLogin({ email, password: "WrongPasswordB" }, testPrisma),
-      authenticateLogin({ email, password: "WrongPasswordC" }, testPrisma),
+      authenticateLogin({ email, password: "WrongPasswordA" }, testAuthPrisma),
+      authenticateLogin({ email, password: "WrongPasswordB" }, testAuthPrisma),
+      authenticateLogin({ email, password: "WrongPasswordC" }, testAuthPrisma),
     ]);
 
     // All 3 attempts rejected with UnauthorizedError
@@ -535,7 +460,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
         handle,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
     createdAccountIds.add(regResult.account.id);
 
@@ -551,7 +476,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
     // Attempt login with incorrect password
     let wrongPwError: unknown;
     try {
-      await authenticateLogin({ email, password: "WrongPassword!" }, testPrisma);
+      await authenticateLogin({ email, password: "WrongPassword!" }, testAuthPrisma);
     } catch (err) {
       wrongPwError = err;
     }
@@ -562,7 +487,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
     // Attempt login with correct password
     let correctPwError: unknown;
     try {
-      await authenticateLogin({ email, password }, testPrisma);
+      await authenticateLogin({ email, password }, testAuthPrisma);
     } catch (err) {
       correctPwError = err;
     }
@@ -593,7 +518,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
         handle,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
     createdAccountIds.add(regResult.account.id);
 
@@ -609,9 +534,9 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
 
     // Concurrently execute 3 failed login attempts
     const results = await Promise.allSettled([
-      authenticateLogin({ email, password: "WrongPassword1" }, testPrisma),
-      authenticateLogin({ email, password: "WrongPassword2" }, testPrisma),
-      authenticateLogin({ email, password: "WrongPassword3" }, testPrisma),
+      authenticateLogin({ email, password: "WrongPassword1" }, testAuthPrisma),
+      authenticateLogin({ email, password: "WrongPassword2" }, testAuthPrisma),
+      authenticateLogin({ email, password: "WrongPassword3" }, testAuthPrisma),
     ]);
 
     for (const res of results) {
@@ -644,7 +569,7 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
         handle,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
     createdAccountIds.add(regResult.account.id);
 
@@ -656,9 +581,9 @@ describe("PostgreSQL Integration: User Authentication & Login", () => {
 
     // Concurrently execute 1 legitimate login and 2 failed logins
     const results = await Promise.allSettled([
-      authenticateLogin({ email, password }, testPrisma),
-      authenticateLogin({ email, password: "WrongPassword1" }, testPrisma),
-      authenticateLogin({ email, password: "WrongPassword2" }, testPrisma),
+      authenticateLogin({ email, password }, testAuthPrisma),
+      authenticateLogin({ email, password: "WrongPassword1" }, testAuthPrisma),
+      authenticateLogin({ email, password: "WrongPassword2" }, testAuthPrisma),
     ]);
 
     // Inspect PostgreSQL database state to verify consistency invariants

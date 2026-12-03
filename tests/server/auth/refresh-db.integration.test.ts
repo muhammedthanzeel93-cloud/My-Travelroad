@@ -4,12 +4,14 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
-import net from "net";
 import { PrismaClient } from "@prisma/client";
 import RedisMock from "ioredis-mock";
 import { setupRedisMock } from "../helpers/redis-mock.helper";
-import { PRISMA_LOG_CONFIG } from "../../../src/lib/db";
-import { parseDatabaseConfig, assertTestDatabaseSafety } from "../../helpers/db-safety.helper";
+import {
+  createMultiRoleTestClients,
+  disconnectMultiRoleTestClients,
+  type MultiRoleTestClients,
+} from "../../helpers/multi-role-pg.helper";
 import { registerTouristAccount } from "../../../src/server/services/registration.service";
 import { authenticateLogin } from "../../../src/server/services/login.service";
 import { SessionService } from "../../../src/server/services/session.service";
@@ -17,28 +19,9 @@ import { RedisSessionStore } from "../../../src/server/redis/session.store";
 import { UnauthorizedError, ForbiddenError } from "../../../src/server/errors/app-error";
 import { ErrorCode } from "../../../src/server/errors/error-codes";
 
+let clients: MultiRoleTestClients;
 let testPrisma: PrismaClient;
-
-async function isPortReachable(port: number, host: string, timeoutMs = 1000): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = new net.Socket();
-    socket.setTimeout(timeoutMs);
-    socket
-      .once("connect", () => {
-        socket.destroy();
-        resolve(true);
-      })
-      .once("error", () => {
-        socket.destroy();
-        resolve(false);
-      })
-      .once("timeout", () => {
-        socket.destroy();
-        resolve(false);
-      })
-      .connect(port, host);
-  });
-}
+let testAuthPrisma: PrismaClient;
 
 describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
   const createdAccountIds = new Set<string>();
@@ -47,28 +30,9 @@ describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
   let sessionService: SessionService;
 
   beforeAll(async () => {
-    const databaseUrl = process.env.TEST_DATABASE_URL;
-    const { host, port, database } = parseDatabaseConfig(databaseUrl);
-
-    assertTestDatabaseSafety(database, host, { testDatabaseUrl: databaseUrl });
-
-    const reachable = await isPortReachable(port, host, 2000);
-    if (!reachable) {
-      throw new Error(
-        `Database connection failed: Could not establish TCP connection to PostgreSQL server.`
-      );
-    }
-
-    testPrisma = new PrismaClient({
-      datasources: {
-        db: {
-          url: databaseUrl,
-        },
-      },
-      log: PRISMA_LOG_CONFIG,
-    });
-
-    await testPrisma.$connect();
+    clients = await createMultiRoleTestClients();
+    testPrisma = clients.bootstrap;
+    testAuthPrisma = clients.auth;
 
     const redis = new RedisMock();
     setupRedisMock(redis);
@@ -88,17 +52,15 @@ describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
   });
 
   afterAll(async () => {
-    if (testPrisma) {
-      try {
-        if (createdAccountIds.size > 0) {
-          const ids = Array.from(createdAccountIds);
-          await testPrisma.account.deleteMany({
-            where: { id: { in: ids } },
-          });
-        }
-      } finally {
-        await testPrisma.$disconnect();
+    try {
+      if (testPrisma && createdAccountIds.size > 0) {
+        const ids = Array.from(createdAccountIds);
+        await testPrisma.account.deleteMany({
+          where: { id: { in: ids } },
+        });
       }
+    } finally {
+      await disconnectMultiRoleTestClients(clients);
     }
   });
 
@@ -115,7 +77,7 @@ describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
         handle: `real_tourist_${suffix}`,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
 
     createdAccountIds.add(registered.account.id);
@@ -124,7 +86,7 @@ describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
     // 1. Log in with sessionStore
     const loginRes = await authenticateLogin(
       { email, password },
-      testPrisma,
+      testAuthPrisma,
       sessionStore,
       { ipAddress: "127.0.0.1", userAgent: "TestClient/1.0" }
     );
@@ -136,7 +98,7 @@ describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
     const refreshRes = await sessionService.rotateRefreshSession(
       loginRes.rawRefreshToken,
       { ipAddress: "127.0.0.1", userAgent: "TestClient/2.0" },
-      testPrisma
+      testAuthPrisma
     );
 
     expect(refreshRes.accessToken).toBeDefined();
@@ -157,7 +119,7 @@ describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
         handle: `susp_tourist_${suffix}`,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
 
     createdAccountIds.add(registered.account.id);
@@ -165,7 +127,7 @@ describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
 
     const loginRes = await authenticateLogin(
       { email, password },
-      testPrisma,
+      testAuthPrisma,
       sessionStore
     );
 
@@ -176,7 +138,7 @@ describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
     });
 
     await expect(
-      sessionService.rotateRefreshSession(loginRes.rawRefreshToken, {}, testPrisma)
+      sessionService.rotateRefreshSession(loginRes.rawRefreshToken, {}, testAuthPrisma)
     ).rejects.toThrow(ForbiddenError);
   });
 
@@ -193,7 +155,7 @@ describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
         handle: `pwd_tourist_${suffix}`,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
 
     createdAccountIds.add(registered.account.id);
@@ -201,7 +163,7 @@ describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
 
     const loginRes = await authenticateLogin(
       { email, password },
-      testPrisma,
+      testAuthPrisma,
       sessionStore
     );
 
@@ -212,7 +174,7 @@ describe("PostgreSQL Integration: Refresh Token & Session Management", () => {
     });
 
     await expect(
-      sessionService.rotateRefreshSession(loginRes.rawRefreshToken, {}, testPrisma)
+      sessionService.rotateRefreshSession(loginRes.rawRefreshToken, {}, testAuthPrisma)
     ).rejects.toThrow(
       new UnauthorizedError("Session has been invalidated due to a password change", ErrorCode.TOKEN_INVALID)
     );

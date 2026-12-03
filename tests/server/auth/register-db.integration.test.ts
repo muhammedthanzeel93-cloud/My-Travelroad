@@ -4,102 +4,29 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, afterEach } from "vitest";
-import net from "net";
 import { PrismaClient } from "@prisma/client";
-import { PRISMA_LOG_CONFIG } from "../../../src/lib/db";
-import { parseDatabaseConfig, assertTestDatabaseSafety } from "../../helpers/db-safety.helper";
-import { sanitizeUrlSecrets } from "../../../src/config/logger";
+import {
+  createMultiRoleTestClients,
+  disconnectMultiRoleTestClients,
+  type MultiRoleTestClients,
+} from "../../helpers/multi-role-pg.helper";
 import { registerTouristAccount } from "../../../src/server/services/registration.service";
 import { verifyPassword } from "../../../src/server/auth/password";
 import { ConflictError } from "../../../src/server/errors/app-error";
 import { ErrorCode } from "../../../src/server/errors/error-codes";
 
-/**
- * Dedicated PrismaClient instance explicitly bound to the validated test database URL.
- * Guarantees zero target mismatch between safety checks and database operations.
- */
+let clients: MultiRoleTestClients;
 let testPrisma: PrismaClient;
-
-/**
- * Probes socket reachability with a strict timeout to prevent worker pool hangs.
- */
-async function isPortReachable(port: number, host: string, timeoutMs = 1000): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = new net.Socket();
-    socket.setTimeout(timeoutMs);
-    socket
-      .once("connect", () => {
-        socket.destroy();
-        resolve(true);
-      })
-      .once("error", () => {
-        socket.destroy();
-        resolve(false);
-      })
-      .once("timeout", () => {
-        socket.destroy();
-        resolve(false);
-      })
-      .connect(port, host);
-  });
-}
+let testAuthPrisma: PrismaClient;
 
 describe("PostgreSQL Integration: Tourist Account Registration", () => {
   const createdAccountIds = new Set<string>();
   const createdEmails = new Set<string>();
 
   beforeAll(async () => {
-    // Strictly require dedicated TEST_DATABASE_URL (never fall back to DATABASE_URL)
-    const databaseUrl = process.env.TEST_DATABASE_URL;
-    const { host, port, database } = parseDatabaseConfig(databaseUrl);
-    assertTestDatabaseSafety(database, host, { testDatabaseUrl: databaseUrl });
-
-    const reachable = await isPortReachable(port, host, 1000);
-    if (!reachable) {
-      throw new Error(
-        `\n==============================================================================\n` +
-          `POSTGRESQL CONNECTION ERROR: Cannot reach PostgreSQL at ${host}:${port}.\n` +
-          `The tourist registration database integration suite requires a running PostgreSQL instance.\n\n` +
-          `How to configure and start the test database:\n` +
-          `  1. Ensure PostgreSQL is running (e.g. Docker:\n` +
-          `     docker run --name mytravelroad-pg -e POSTGRES_PASSWORD=postgres -p 5432:5432 -d postgis/postgis:15-3.3)\n` +
-          `  2. Set ALLOW_DESTRUCTIVE_DB_TESTS=true in your environment\n` +
-          `  3. Set TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/mytravelroad_test?schema=public\n` +
-          `  4. Apply database migrations: npx prisma migrate deploy\n` +
-          `==============================================================================\n`
-      );
-    }
-
-    // Initialize dedicated PrismaClient explicitly configured with the validated test database URL
-    testPrisma = new PrismaClient({
-      datasources: {
-        db: {
-          url: databaseUrl,
-        },
-      },
-      log: PRISMA_LOG_CONFIG,
-    });
-
-    // Query active database identity to mathematically confirm the Prisma client matches the validated test target
-    try {
-      const identityResult = await testPrisma.$queryRaw<Array<{ current_database: string }>>`
-        SELECT current_database();
-      `;
-      const effectiveDatabase = identityResult[0]?.current_database;
-      if (effectiveDatabase !== database) {
-        throw new Error(
-          `SAFETY CHECK FAILED: Effective database identity '${effectiveDatabase}' does not match expected test database '${database}'. Aborting.`
-        );
-      }
-    } catch (err) {
-      await testPrisma.$disconnect();
-      const safeErrMsg = sanitizeUrlSecrets(
-        err instanceof Error ? err.message : String(err)
-      );
-      throw new Error(
-        `POSTGRESQL HEALTH/IDENTITY CHECK FAILED: Connected to port ${port} on ${host}, but database validation query failed: ${safeErrMsg}`
-      );
-    }
+    clients = await createMultiRoleTestClients();
+    testPrisma = clients.bootstrap;
+    testAuthPrisma = clients.auth;
   });
 
   afterEach(async () => {
@@ -140,9 +67,7 @@ describe("PostgreSQL Integration: Tourist Account Registration", () => {
         createdEmails.clear();
       }
     } finally {
-      if (testPrisma) {
-        await testPrisma.$disconnect();
-      }
+      await disconnectMultiRoleTestClients(clients);
     }
   });
 
@@ -161,7 +86,7 @@ describe("PostgreSQL Integration: Tourist Account Registration", () => {
         handle,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
 
     expect(result.account.id).toBeDefined();
@@ -207,10 +132,10 @@ describe("PostgreSQL Integration: Tourist Account Registration", () => {
     const handle = `pg_rb_fail_${uniqueSuffix}`;
     createdEmails.add(email);
 
-    // Test-only failure injection: Proxy testPrisma to simulate a profile-creation failure
+    // Test-only failure injection: Proxy testAuthPrisma to simulate a profile-creation failure
     // inside the real PostgreSQL transaction, triggering Prisma's authoritative ROLLBACK
     // without creating or modifying ANY database triggers, functions, or schema objects.
-    const failingPrismaClient = new Proxy(testPrisma, {
+    const failingPrismaClient = new Proxy(testAuthPrisma, {
       get(target, prop, receiver) {
         if (prop === "$transaction") {
           return async (fn: (tx: any) => Promise<any>) => {
@@ -286,7 +211,7 @@ describe("PostgreSQL Integration: Tourist Account Registration", () => {
         handle: `user_one_${uniqueSuffix}`,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
     createdAccountIds.add(firstRes.account.id);
 
@@ -301,7 +226,7 @@ describe("PostgreSQL Integration: Tourist Account Registration", () => {
           handle: `user_two_${uniqueSuffix}`,
           preferredLanguage: "en",
         },
-        testPrisma
+        testAuthPrisma
       );
     } catch (err) {
       if (err instanceof ConflictError) {
@@ -338,7 +263,7 @@ describe("PostgreSQL Integration: Tourist Account Registration", () => {
         handle: sharedHandle,
         preferredLanguage: "en",
       },
-      testPrisma
+      testAuthPrisma
     );
     createdAccountIds.add(firstRes.account.id);
 
@@ -353,7 +278,7 @@ describe("PostgreSQL Integration: Tourist Account Registration", () => {
           handle: sharedHandle,
           preferredLanguage: "en",
         },
-        testPrisma
+        testAuthPrisma
       );
     } catch (err) {
       if (err instanceof ConflictError) {
@@ -396,8 +321,8 @@ describe("PostgreSQL Integration: Tourist Account Registration", () => {
 
     // Fire both registration requests concurrently into PostgreSQL
     const [resultA, resultB] = await Promise.allSettled([
-      registerTouristAccount(payloadA, testPrisma),
-      registerTouristAccount(payloadB, testPrisma),
+      registerTouristAccount(payloadA, testAuthPrisma),
+      registerTouristAccount(payloadB, testAuthPrisma),
     ]);
 
     const successes = [resultA, resultB].filter((r) => r.status === "fulfilled");
@@ -450,8 +375,8 @@ describe("PostgreSQL Integration: Tourist Account Registration", () => {
 
     // Fire both registration requests concurrently into PostgreSQL
     const [resultA, resultB] = await Promise.allSettled([
-      registerTouristAccount(payloadA, testPrisma),
-      registerTouristAccount(payloadB, testPrisma),
+      registerTouristAccount(payloadA, testAuthPrisma),
+      registerTouristAccount(payloadB, testAuthPrisma),
     ]);
 
     const successes = [resultA, resultB].filter((r) => r.status === "fulfilled");

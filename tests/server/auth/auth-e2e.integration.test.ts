@@ -13,7 +13,6 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from "vitest";
-import net from "node:net";
 import crypto from "node:crypto";
 import express, { Express } from "express";
 import request from "supertest";
@@ -21,7 +20,14 @@ import { PrismaClient } from "@prisma/client";
 import Redis from "ioredis";
 import { createApp } from "../../../src/server/app";
 import { RedisSessionStore } from "../../../src/server/redis/session.store";
-import { PRISMA_LOG_CONFIG } from "../../../src/lib/db";
+import {
+  cleanupTestRedisData,
+  createIsolatedTestApp,
+  createIsolatedTestRedisClient,
+  createMultiRoleTestClients,
+  disconnectMultiRoleTestClients,
+  type MultiRoleTestClients,
+} from "../../helpers/multi-role-pg.helper";
 import { REFRESH_COOKIE_NAME } from "../../../src/server/auth/cookie";
 import { signAccessToken } from "../../../src/server/auth/jwt";
 import { ErrorCode } from "../../../src/server/errors/error-codes";
@@ -29,68 +35,14 @@ import { requireRole, requireEmailVerified } from "../../../src/server/middlewar
 import { createAuthenticateMiddleware } from "../../../src/server/middleware/authenticate";
 import { errorHandler } from "../../../src/server/middleware/error-handler";
 import { loginRateLimiter, registrationRateLimiter } from "../../../src/server/middleware/rate-limiter";
-import {
-  parseDatabaseConfig,
-  assertTestDatabaseSafety,
-} from "../../helpers/db-safety.helper";
 
+let clients: MultiRoleTestClients;
 let testPrisma: PrismaClient;
+let testAuthPrisma: PrismaClient;
 let realRedis: Redis;
 let sessionStore: RedisSessionStore;
 let app: ReturnType<typeof createApp>;
 let testRoleApp: Express;
-
-/**
- * Surgically deletes test-created Redis family keys and account-session inverted indexes.
- * Prevents leaving orphaned entries without performing broad, dangerous global flushes.
- */
-async function cleanupTestRedisData(
-  redisClient: Redis,
-  familyIds: Iterable<string>,
-  accountIds: Iterable<string>
-): Promise<void> {
-  const pipeline = redisClient.pipeline();
-
-  // 1. Remove family-specific keys strictly scoped to test familyId UUIDs
-  const familyList = Array.from(familyIds);
-  for (const familyId of familyList) {
-    if (!familyId) continue;
-    const keys = await redisClient.keys(`*{${familyId}}*`);
-    for (const key of keys) {
-      pipeline.del(key);
-    }
-  }
-
-  // 2. Remove test-created account session indexes
-  const accountList = Array.from(accountIds);
-  for (const accountId of accountList) {
-    if (!accountId) continue;
-    pipeline.del(`account_sessions:${accountId}`);
-  }
-
-  await pipeline.exec();
-}
-
-async function isPortReachable(port: number, host: string, timeoutMs = 1000): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = new net.Socket();
-    socket.setTimeout(timeoutMs);
-    socket
-      .once("connect", () => {
-        socket.destroy();
-        resolve(true);
-      })
-      .once("error", () => {
-        socket.destroy();
-        resolve(false);
-      })
-      .once("timeout", () => {
-        socket.destroy();
-        resolve(false);
-      })
-      .connect(port, host);
-  });
-}
 
 describe("End-to-End Authentication & Security Verification Suite (Task 10.7-R1)", () => {
   const createdAccountIds = new Set<string>();
@@ -98,63 +50,26 @@ describe("End-to-End Authentication & Security Verification Suite (Task 10.7-R1)
   const createdFamilyIds = new Set<string>();
 
   beforeAll(async () => {
-    // 1. Validate and connect to PostgreSQL strictly requiring TEST_DATABASE_URL
-    const testDatabaseUrl = process.env.TEST_DATABASE_URL;
-    if (!testDatabaseUrl || typeof testDatabaseUrl !== "string" || testDatabaseUrl.trim().length === 0) {
-      throw new Error(
-        "TEST DATABASE SAFETY ERROR: TEST_DATABASE_URL must be explicitly set for destructive integration tests. Falling back to DATABASE_URL is strictly forbidden."
-      );
-    }
+    // 1. Initialize multi-role PostgreSQL test clients and verify real server identities
+    clients = await createMultiRoleTestClients();
+    testPrisma = clients.bootstrap;
+    testAuthPrisma = clients.auth;
 
-    const dbConfig = parseDatabaseConfig(testDatabaseUrl);
-    assertTestDatabaseSafety(dbConfig.database, dbConfig.host, { testDatabaseUrl });
-
-    const isDbReachable = await isPortReachable(dbConfig.port, dbConfig.host, 1500);
-    if (!isDbReachable) {
-      throw new Error(`PostgreSQL is unreachable at ${dbConfig.host}:${dbConfig.port}`);
-    }
-
-    testPrisma = new PrismaClient({
-      datasources: { db: { url: testDatabaseUrl } },
-      log: PRISMA_LOG_CONFIG,
-    });
-    await testPrisma.$connect();
-
-    // Verify DB identity matches test database name
-    const identityResult = await testPrisma.$queryRaw<Array<{ current_database: string }>>`
-      SELECT current_database();
-    `;
-    expect(identityResult[0]?.current_database).toBe(dbConfig.database);
-
-    // 2. Connect to live Native Redis
-    const isRedisReachable = await isPortReachable(6379, "127.0.0.1", 1500);
-    if (!isRedisReachable) {
-      throw new Error("Native Redis is unreachable at 127.0.0.1:6379");
-    }
-
-    realRedis = new Redis({
-      host: "127.0.0.1",
-      port: 6379,
-      lazyConnect: false,
-      maxRetriesPerRequest: 1,
-      retryStrategy: () => null,
-    });
-    const pong = await realRedis.ping();
-    expect(pong).toBe("PONG");
-
+    // 2. Connect to isolated live Redis DB (USE_REAL_REDIS=true, DB 1..15)
+    const redisSetup = await createIsolatedTestRedisClient();
+    realRedis = redisSetup.redis;
     sessionStore = new RedisSessionStore(realRedis);
 
-    // 3. Create real Express app with testPrisma and sessionStore
-    app = createApp({
-      prismaClient: testPrisma,
+    // 3. Create real Express app with dedicated least-privilege runtime clients (never bootstrap)
+    app = createIsolatedTestApp(clients, {
       sessionStore,
       corsOrigins: ["http://localhost:3000", "https://mytravelroad.com"],
     });
 
-    // 4. Create dedicated role testing app covering all 5 discrete caller tiers
+    // 4. Create dedicated role testing app covering all 5 discrete caller tiers (via auth_service_login)
     testRoleApp = express();
     testRoleApp.use(express.json());
-    const authMiddleware = createAuthenticateMiddleware(testPrisma);
+    const authMiddleware = createAuthenticateMiddleware(testAuthPrisma);
 
     // Tier 1: Traveler-only endpoint
     testRoleApp.get(
@@ -220,25 +135,27 @@ describe("End-to-End Authentication & Security Verification Suite (Task 10.7-R1)
   });
 
   afterAll(async () => {
-    // Final DB cleanup
     const ids = Array.from(createdAccountIds).filter(Boolean);
     const emails = Array.from(createdEmails).filter(Boolean);
-    if (testPrisma && (ids.length > 0 || emails.length > 0)) {
-      await testPrisma.account.deleteMany({
-        where: {
-          OR: [
-            ...(ids.length > 0 ? [{ id: { in: ids } }] : []),
-            ...(emails.length > 0 ? [{ email: { in: emails } }] : []),
-          ],
-        },
-      });
-    }
-    await testPrisma?.$disconnect();
-
-    // Final targeted Redis cleanup
-    if (realRedis) {
-      await cleanupTestRedisData(realRedis, createdFamilyIds, createdAccountIds);
-      await realRedis.quit();
+    try {
+      if (testPrisma && (ids.length > 0 || emails.length > 0)) {
+        await testPrisma.account.deleteMany({
+          where: {
+            OR: [
+              ...(ids.length > 0 ? [{ id: { in: ids } }] : []),
+              ...(emails.length > 0 ? [{ email: { in: emails } }] : []),
+            ],
+          },
+        });
+      }
+      if (realRedis) {
+        await cleanupTestRedisData(realRedis, createdFamilyIds, createdAccountIds);
+      }
+    } finally {
+      await disconnectMultiRoleTestClients(clients);
+      if (realRedis) {
+        await realRedis.quit().catch(() => realRedis.disconnect());
+      }
     }
   });
 

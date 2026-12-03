@@ -243,7 +243,7 @@ jobs:
           npx tsc --noEmit --incremental false
           npm run lint
           npm run test:db
-          npx vitest run tests/server/sql-verification-runner.unit.test.ts tests/server/migration-owner-deploy-verifier.unit.test.ts
+          npx vitest run tests/server/sql-verification-runner.unit.test.ts tests/server/migration-owner-deploy-verifier.unit.test.ts tests/server/db/multi-role-test-harness.unit.test.ts
 
       - name: Verify PostgreSQL 16, PostGIS availability, and isolated database
         run: |
@@ -507,10 +507,12 @@ jobs:
           DIRECT_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
         run: npm run test:sql
 
-      - name: Run PostgreSQL/PostGIS Vitest integration suite (isolated CI DB + CI Redis DB 0)
+      - name: Run PostgreSQL/PostGIS Vitest integration suite (multi-role CI DB + isolated Redis DB 15)
         id: pg_suite
         if: steps.mig_owner_verify.outcome == 'success' && !cancelled()
         env:
+          USE_REAL_REDIS: "true"
+          TEST_REDIS_DB: "15"
           DATABASE_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
           DIRECT_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
         run: npm run test:integration:pg

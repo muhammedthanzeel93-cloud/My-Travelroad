@@ -19,25 +19,29 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
-import net from "node:net";
 import crypto from "node:crypto";
 import request from "supertest";
 import { PrismaClient, Prisma } from "@prisma/client";
 import Redis from "ioredis";
 import { createApp } from "../../../src/server/app";
 import { RedisSessionStore } from "../../../src/server/redis/session.store";
-import { PRISMA_LOG_CONFIG } from "../../../src/lib/db";
 import { signAccessToken } from "../../../src/server/auth/jwt";
 import { logger } from "../../../src/config/logger";
 import {
-  parseDatabaseConfig,
-  assertTestDatabaseSafety,
-} from "../../helpers/db-safety.helper";
+  cleanupNonAuditedTestAccounts,
+  createIsolatedTestApp,
+  createIsolatedTestRedisClient,
+  createMultiRoleTestClients,
+  disconnectMultiRoleTestClients,
+  type MultiRoleTestClients,
+} from "../../helpers/multi-role-pg.helper";
 import { DestinationService } from "../../../src/server/destinations/destination.service";
 import { AppError } from "../../../src/server/errors/app-error";
 import { ErrorCode } from "../../../src/server/errors/error-codes";
 
+let clients: MultiRoleTestClients;
 let testPrisma: PrismaClient;
+let testAdminPrisma: PrismaClient;
 let realRedis: Redis;
 let sessionStore: RedisSessionStore;
 let app: ReturnType<typeof createApp>;
@@ -46,27 +50,6 @@ let app: ReturnType<typeof createApp>;
 const createdAccountIds = new Set<string>();
 const createdCategoryIds = new Set<string>();
 const createdDestinationIds = new Set<string>();
-
-async function isPortReachable(port: number, host: string, timeoutMs = 1500): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = new net.Socket();
-    socket.setTimeout(timeoutMs);
-    socket
-      .once("connect", () => {
-        socket.destroy();
-        resolve(true);
-      })
-      .once("error", () => {
-        socket.destroy();
-        resolve(false);
-      })
-      .once("timeout", () => {
-        socket.destroy();
-        resolve(false);
-      })
-      .connect(port, host);
-  });
-}
 
 // Helpers to create test accounts and tokens
 async function createTestAccount(role: "traveler" | "contributor" | "curator" | "super_admin"): Promise<{
@@ -113,47 +96,18 @@ describe("Destination Management Integration Test Suite (Task 11)", () => {
   let secondaryCategory: { id: string; slug: string; name: string };
 
   beforeAll(async () => {
-    // 1. Database Safety Verification
-    const testDatabaseUrl = process.env.TEST_DATABASE_URL;
-    if (!testDatabaseUrl || typeof testDatabaseUrl !== "string" || testDatabaseUrl.trim().length === 0) {
-      throw new Error(
-        "TEST DATABASE SAFETY ERROR: TEST_DATABASE_URL must be explicitly set for destructive integration tests."
-      );
-    }
+    // 1. Multi-Role PostgreSQL Setup & Live Identity Verification
+    clients = await createMultiRoleTestClients();
+    testPrisma = clients.bootstrap;
+    testAdminPrisma = clients.admin;
 
-    const dbConfig = parseDatabaseConfig(testDatabaseUrl);
-    assertTestDatabaseSafety(dbConfig.database, dbConfig.host, { testDatabaseUrl });
-
-    const isDbReachable = await isPortReachable(dbConfig.port, dbConfig.host);
-    if (!isDbReachable) {
-      throw new Error(`PostgreSQL is unreachable at ${dbConfig.host}:${dbConfig.port}`);
-    }
-
-    testPrisma = new PrismaClient({
-      datasources: { db: { url: testDatabaseUrl } },
-      log: PRISMA_LOG_CONFIG,
-    });
-    await testPrisma.$connect();
-
-    // 2. Redis Connection
-    const isRedisReachable = await isPortReachable(6379, "127.0.0.1");
-    if (!isRedisReachable) {
-      throw new Error("Redis is unreachable at 127.0.0.1:6379");
-    }
-
-    realRedis = new Redis({
-      host: "127.0.0.1",
-      port: 6379,
-      lazyConnect: false,
-      maxRetriesPerRequest: 1,
-      retryStrategy: () => null,
-    });
-    await realRedis.ping();
+    // 2. Isolated Redis Connection (USE_REAL_REDIS=true, DB 1..15)
+    const redisSetup = await createIsolatedTestRedisClient();
+    realRedis = redisSetup.redis;
     sessionStore = new RedisSessionStore(realRedis);
 
-    // 3. Application instance
-    app = createApp({
-      prismaClient: testPrisma,
+    // 3. Application instance with strict least-privilege runtime clients
+    app = createIsolatedTestApp(clients, {
       sessionStore,
       corsOrigins: ["http://localhost:3000", "https://mytravelroad.com"],
     });
@@ -202,42 +156,46 @@ describe("Destination Management Integration Test Suite (Task 11)", () => {
 
   afterAll(async () => {
     // Clean up created resources in strict dependency order.
-    // Note: audit_logs is append-only with an immutable trigger, so audit_logs and accounts with audit_logs remain.
-    if (testPrisma) {
-      const destIds = Array.from(createdDestinationIds);
-      const catIds = Array.from(createdCategoryIds);
+    // Note: audit_logs is append-only with an immutable trigger, so audit_logs and accounts referenced by audit_logs remain.
+    try {
+      if (testPrisma) {
+        const destIds = Array.from(createdDestinationIds);
+        const catIds = Array.from(createdCategoryIds);
 
-      // Clean up destination sub-tables and destinations
-      if (destIds.length > 0) {
-        await testPrisma.destinationOpeningHour.deleteMany({
-          where: { destinationId: { in: destIds } },
-        });
-        await testPrisma.destinationMedia.deleteMany({
-          where: { destinationId: { in: destIds } },
-        });
-        await testPrisma.destinationSecondaryCategory.deleteMany({
-          where: { destinationId: { in: destIds } },
-        });
-        await testPrisma.destinationLocation.deleteMany({
-          where: { destinationId: { in: destIds } },
-        });
-        await testPrisma.destination.deleteMany({
-          where: { id: { in: destIds } },
-        });
+        // Clean up destination sub-tables and destinations
+        if (destIds.length > 0) {
+          await testPrisma.destinationOpeningHour.deleteMany({
+            where: { destinationId: { in: destIds } },
+          });
+          await testPrisma.destinationMedia.deleteMany({
+            where: { destinationId: { in: destIds } },
+          });
+          await testPrisma.destinationSecondaryCategory.deleteMany({
+            where: { destinationId: { in: destIds } },
+          });
+          await testPrisma.destinationLocation.deleteMany({
+            where: { destinationId: { in: destIds } },
+          });
+          await testPrisma.destination.deleteMany({
+            where: { id: { in: destIds } },
+          });
+        }
+
+        // Clean up categories
+        if (catIds.length > 0) {
+          await testPrisma.destinationCategory.deleteMany({
+            where: { id: { in: catIds } },
+          });
+        }
+
+        // Clean up non-audited test accounts cleanly while preserving immutable audit history
+        await cleanupNonAuditedTestAccounts(testPrisma, createdAccountIds);
       }
-
-      // Clean up categories
-      if (catIds.length > 0) {
-        await testPrisma.destinationCategory.deleteMany({
-          where: { id: { in: catIds } },
-        });
+    } finally {
+      await disconnectMultiRoleTestClients(clients);
+      if (realRedis) {
+        await realRedis.quit().catch(() => realRedis.disconnect());
       }
-
-      await testPrisma.$disconnect();
-    }
-
-    if (realRedis) {
-      await realRedis.quit();
     }
   });
 
@@ -910,8 +868,8 @@ describe("Destination Management Integration Test Suite (Task 11)", () => {
         }
       );
 
-      const origTransaction = testPrisma.$transaction.bind(testPrisma);
-      const txSpy = vi.spyOn(testPrisma, "$transaction").mockImplementation(async (callback: any) => {
+      const origTransaction = testAdminPrisma.$transaction.bind(testAdminPrisma);
+      const txSpy = vi.spyOn(testAdminPrisma, "$transaction").mockImplementation(async (callback: any) => {
         return origTransaction(async (tx: any) => {
           vi.spyOn(tx.auditLog, "create").mockRejectedValueOnce(simulatedPrismaError);
           return callback(tx);
@@ -1151,8 +1109,8 @@ describe("Destination Management Integration Test Suite (Task 11)", () => {
           clientVersion: "5.14.0",
         }
       );
-      const origTransaction = testPrisma.$transaction.bind(testPrisma);
-      const txSpy = vi.spyOn(testPrisma, "$transaction").mockImplementation(async (callback: any) => {
+      const origTransaction = testAdminPrisma.$transaction.bind(testAdminPrisma);
+      const txSpy = vi.spyOn(testAdminPrisma, "$transaction").mockImplementation(async (callback: any) => {
         return origTransaction(async (tx: any) => {
           vi.spyOn(tx.auditLog, "create").mockRejectedValueOnce(simulatedPrismaError);
           return callback(tx);
