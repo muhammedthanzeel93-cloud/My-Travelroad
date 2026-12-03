@@ -12,11 +12,41 @@ import {
   type SafePsqlInvocation,
   type SqlEnv,
 } from "./run_verification";
+import {
+  assertServerMigrationIdentity,
+  buildForbiddenSuperuserMigrationSql,
+  buildForwardProbeMigrationSql,
+  buildPostDeployOwnershipCheckSql,
+  buildServerIdentityQuerySql,
+  classifyCommittedMigrations,
+  FORBIDDEN_SUPERUSER_MIGRATION_NAME,
+  FORWARD_PROBE_MIGRATION_NAME,
+  parseMigrationVerifyPhase,
+  parseServerIdentityRecord,
+  STAGE1_BOOTSTRAP_MIGRATIONS,
+  STAGE2_OWNERSHIP_MIGRATION,
+  type MigrationVerifyPhase,
+  type ServerMigrationIdentityRecord,
+} from "./migration_identity_helpers";
+
+export {
+  assertServerMigrationIdentity,
+  buildForbiddenSuperuserMigrationSql,
+  buildForwardProbeMigrationSql,
+  buildPostDeployOwnershipCheckSql,
+  buildServerIdentityQuerySql,
+  classifyCommittedMigrations,
+  FORBIDDEN_SUPERUSER_MIGRATION_NAME,
+  FORWARD_PROBE_MIGRATION_NAME,
+  parseMigrationVerifyPhase,
+  parseServerIdentityRecord,
+  STAGE1_BOOTSTRAP_MIGRATIONS,
+  STAGE2_OWNERSHIP_MIGRATION,
+};
+export type { MigrationVerifyPhase, ServerMigrationIdentityRecord };
 
 export const UNREACHABLE_DATABASE_SENTINEL =
   "postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test";
-export const FORWARD_PROBE_MIGRATION_NAME =
-  "20991231000007_ci_verify_migration_owner_forward";
 
 const PRISMA_TLS_ENV_KEYS = new Set<string>(["SSL_CERT_FILE", "SSL_CERT_DIR"]);
 
@@ -51,17 +81,27 @@ export type PsqlCapturedExecutor = (
   label: string
 ) => PsqlCapturedResult;
 
+export interface BootstrapDeployConfig {
+  bootstrapUrl: string;
+  bootstrapTarget: PsqlTarget;
+  baseDatabaseName: string;
+}
+
 export interface MigrationDeployConfig {
   bootstrapUrl: string;
   bootstrapAdminUrl: string;
   verifyBootstrapUrl: string;
   migrationUrl: string;
   verifyMigrationUrl: string;
+  appNegativeUrl?: string;
+  verifyAppUrl?: string;
   bootstrapTarget: PsqlTarget;
   bootstrapAdminTarget: PsqlTarget;
   verifyBootstrapTarget: PsqlTarget;
   migrationTarget: PsqlTarget;
   verifyMigrationTarget: PsqlTarget;
+  appNegativeTarget?: PsqlTarget;
+  verifyAppTarget?: PsqlTarget;
   baseDatabaseName: string;
   verifyDatabaseName: string;
 }
@@ -69,6 +109,7 @@ export interface MigrationDeployConfig {
 export interface StagedPrismaWorkspace {
   tempDir: string;
   tempSchemaPath: string;
+  tempMigrationsDir: string;
   committedMigrations: string[];
 }
 
@@ -83,11 +124,21 @@ export interface RunMigrationVerifyOptions {
   log?: (line: string) => void;
 }
 
+export interface BootstrapDeployOutcome {
+  ok: boolean;
+  phase: "bootstrap";
+  baseDatabaseName: string;
+  stage1AppliedCount: number;
+  stage2AppliedCount: number;
+}
+
 export interface MigrationDeployOutcome {
   ok: boolean;
+  phase?: "verify";
   baseDatabaseName: string;
   verifyDatabaseName: string;
   committedMigrationCount: number;
+  postBootstrapMigrationCount: number;
   forwardMigrationName: string;
   appliedSessionUser: string;
 }
@@ -155,21 +206,39 @@ export function withReplacedDatabase(rawUrl: string, databaseName: string): stri
   return parsed.toString();
 }
 
-/**
- * Validates all environment targets fail-closed before launching Prisma or PostgreSQL clients.
- */
-export function validateMigrationDeployConfig(
-  env: SqlEnv = process.env
-): MigrationDeployConfig {
+function assertCommonEnvSafety(env: SqlEnv, purpose: string): void {
   if (env.NODE_ENV === "production") {
-    throw new Error("Refusing migration-owner deploy verification while NODE_ENV=production.");
+    throw new Error(`Refusing ${purpose} while NODE_ENV=production.`);
   }
 
   if (env.ALLOW_DESTRUCTIVE_DB_TESTS !== "true") {
     throw new Error(
-      "ALLOW_DESTRUCTIVE_DB_TESTS=true is required to run migration-owner Prisma verification."
+      `ALLOW_DESTRUCTIVE_DB_TESTS=true is required to run ${purpose}.`
     );
   }
+}
+
+function assertSameDbInstance(
+  candidate: PsqlTarget,
+  baseline: PsqlTarget,
+  candidateEnvVar: string
+): void {
+  if (
+    normalizeHost(candidate.host) !== normalizeHost(baseline.host) ||
+    candidate.port !== baseline.port ||
+    candidate.database !== baseline.database
+  ) {
+    throw new Error(
+      `${candidateEnvVar} (${normalizeHost(candidate.host)}:${candidate.port}/${candidate.database}) must target the exact same database instance as TEST_DATABASE_URL (${normalizeHost(baseline.host)}:${baseline.port}/${baseline.database}).`
+    );
+  }
+}
+
+/**
+ * Validates configuration for bootstrap Stage 1 & Stage 2 execution (before migration_owner passwords exist).
+ */
+export function validateBootstrapConfig(env: SqlEnv = process.env): BootstrapDeployConfig {
+  assertCommonEnvSafety(env, "bootstrap Prisma migration staging");
 
   const bootstrapTarget = parseAndValidateTestTarget(
     "TEST_DATABASE_URL",
@@ -182,6 +251,32 @@ export function validateMigrationDeployConfig(
     );
   }
 
+  const bootstrapUrl = env.TEST_DATABASE_URL!.trim();
+  if (isPooledPostgresUrl(new URL(bootstrapUrl))) {
+    throw new Error(
+      "TEST_DATABASE_URL must point to an unpooled direct PostgreSQL endpoint (PgBouncer/pooler URLs rejected)."
+    );
+  }
+
+  return {
+    bootstrapUrl,
+    bootstrapTarget,
+    baseDatabaseName: bootstrapTarget.database,
+  };
+}
+
+/**
+ * Validates all environment targets fail-closed before launching Prisma or PostgreSQL clients.
+ */
+export function validateMigrationDeployConfig(
+  env: SqlEnv = process.env
+): MigrationDeployConfig {
+  assertCommonEnvSafety(env, "migration-owner Prisma verification");
+
+  const bootstrapCfg = validateBootstrapConfig(env);
+  const bootstrapTarget = bootstrapCfg.bootstrapTarget;
+  const bootstrapUrl = bootstrapCfg.bootstrapUrl;
+
   const rawMigrationUrl = env.TEST_MIGRATION_DATABASE_URL?.trim();
   const migrationTarget = parseAndValidateTestTarget(
     "TEST_MIGRATION_DATABASE_URL",
@@ -190,24 +285,29 @@ export function validateMigrationDeployConfig(
     "migration_owner"
   );
 
-  const parsedMigUrl = new URL(rawMigrationUrl!);
-  if (isPooledPostgresUrl(parsedMigUrl)) {
+  if (isPooledPostgresUrl(new URL(rawMigrationUrl!))) {
     throw new Error(
       "TEST_MIGRATION_DATABASE_URL must point to an unpooled direct PostgreSQL endpoint (PgBouncer/pooler URLs rejected)."
     );
   }
 
-  if (
-    normalizeHost(migrationTarget.host) !== normalizeHost(bootstrapTarget.host) ||
-    migrationTarget.port !== bootstrapTarget.port ||
-    migrationTarget.database !== bootstrapTarget.database
-  ) {
-    throw new Error(
-      `TEST_MIGRATION_DATABASE_URL (${normalizeHost(migrationTarget.host)}:${migrationTarget.port}/${migrationTarget.database}) must target the exact same database instance as TEST_DATABASE_URL (${normalizeHost(bootstrapTarget.host)}:${bootstrapTarget.port}/${bootstrapTarget.database}).`
+  assertSameDbInstance(migrationTarget, bootstrapTarget, "TEST_MIGRATION_DATABASE_URL");
+
+  const requireAppNegative =
+    env.GITHUB_ACTIONS === "true" ||
+    env.REQUIRE_RUNTIME_NEGATIVE_MIGRATION_TEST === "true";
+  const rawAppUrl = env.TEST_APP_DATABASE_URL?.trim();
+  let appNegativeTarget: PsqlTarget | undefined;
+  if (rawAppUrl || requireAppNegative) {
+    appNegativeTarget = parseAndValidateTestTarget(
+      "TEST_APP_DATABASE_URL",
+      rawAppUrl,
+      env,
+      "app_user_login"
     );
+    assertSameDbInstance(appNegativeTarget, bootstrapTarget, "TEST_APP_DATABASE_URL");
   }
 
-  const bootstrapUrl = env.TEST_DATABASE_URL!.trim();
   const migrationUrl = rawMigrationUrl!;
   const baseDatabaseName = bootstrapTarget.database;
   const verifyDatabaseName = deriveVerifyDatabaseName(baseDatabaseName);
@@ -228,6 +328,7 @@ export function validateMigrationDeployConfig(
   const bootstrapAdminUrl = withReplacedDatabase(bootstrapUrl, "postgres");
   const verifyBootstrapUrl = withReplacedDatabase(bootstrapUrl, verifyDatabaseName);
   const verifyMigrationUrl = withReplacedDatabase(migrationUrl, verifyDatabaseName);
+  const verifyAppUrl = rawAppUrl ? withReplacedDatabase(rawAppUrl, verifyDatabaseName) : undefined;
 
   const verifyBootstrapTarget = parseAndValidateTestTarget(
     "TEST_DATABASE_URL",
@@ -240,6 +341,9 @@ export function validateMigrationDeployConfig(
     env,
     "migration_owner"
   );
+  const verifyAppTarget = verifyAppUrl
+    ? parseAndValidateTestTarget("TEST_APP_DATABASE_URL", verifyAppUrl, env, "app_user_login")
+    : undefined;
   const bootstrapAdminTarget: PsqlTarget = {
     ...bootstrapTarget,
     database: "postgres",
@@ -251,11 +355,15 @@ export function validateMigrationDeployConfig(
     verifyBootstrapUrl,
     migrationUrl,
     verifyMigrationUrl,
+    appNegativeUrl: rawAppUrl,
+    verifyAppUrl,
     bootstrapTarget,
     bootstrapAdminTarget,
     verifyBootstrapTarget,
     migrationTarget,
     verifyMigrationTarget,
+    appNegativeTarget,
+    verifyAppTarget,
     baseDatabaseName,
     verifyDatabaseName,
   };
@@ -324,142 +432,17 @@ function defaultPsqlCapturedExecutor(invocation: SafePsqlInvocation): PsqlCaptur
   };
 }
 
-export function buildForwardProbeMigrationSql(): string {
-  return `-- Ephemeral CI-only forward migration verifying non-superuser migration_owner execution.
--- Never committed to repository migration history.
-
-DO $$
-DECLARE
-    v_role_rec RECORD;
-    v_runtime_role TEXT;
-    v_dummy BIGINT;
-BEGIN
-    IF current_user <> 'migration_owner' OR session_user <> 'migration_owner' THEN
-        RAISE EXCEPTION 'MIGRATION IDENTITY CHECK FAILED: Expected current_user/session_user = "migration_owner", got current_user="%", session_user="%"',
-            current_user, session_user;
-    END IF;
-
-    SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolinherit, rolreplication, rolbypassrls
-    INTO v_role_rec
-    FROM pg_roles
-    WHERE rolname = 'migration_owner';
-
-    IF NOT FOUND
-       OR NOT v_role_rec.rolcanlogin
-       OR v_role_rec.rolsuper
-       OR v_role_rec.rolcreatedb
-       OR v_role_rec.rolcreaterole
-       OR v_role_rec.rolinherit
-       OR v_role_rec.rolreplication
-       OR v_role_rec.rolbypassrls THEN
-        RAISE EXCEPTION 'MIGRATION SECURITY CHECK FAILED: migration_owner holds unsafe role attributes.';
-    END IF;
-
-    FOREACH v_runtime_role IN ARRAY ARRAY[
-        'app_user', 'auth_service_role', 'admin_service_role', 'audit_maintenance_role',
-        'app_user_login', 'auth_service_login', 'admin_service_login', 'audit_maintenance_login'
-    ] LOOP
-        IF pg_has_role(current_user, v_runtime_role, 'USAGE') THEN
-            RAISE EXCEPTION 'MIGRATION SECURITY CHECK FAILED: migration_owner unexpectedly inherits "%".', v_runtime_role;
-        END IF;
-    END LOOP;
-
-    -- Assert unauthorized administrative actions are strictly denied (SQLSTATE 42501)
-    BEGIN
-        CREATE ROLE _ci_forbidden_role;
-        RAISE EXCEPTION 'SECURITY FAILURE: migration_owner was permitted to CREATE ROLE.';
-    EXCEPTION
-        WHEN insufficient_privilege THEN NULL;
-    END;
-
-    BEGIN
-        ALTER ROLE app_user_login WITH NOLOGIN;
-        RAISE EXCEPTION 'SECURITY FAILURE: migration_owner was permitted to ALTER ROLE app_user_login.';
-    EXCEPTION
-        WHEN insufficient_privilege THEN NULL;
-    END;
-
-    BEGIN
-        GRANT app_user TO migration_owner;
-        RAISE EXCEPTION 'SECURITY FAILURE: migration_owner was permitted to GRANT runtime role to self.';
-    EXCEPTION
-        WHEN insufficient_privilege THEN NULL;
-    END;
-
-    BEGIN
-        CREATE SCHEMA _ci_forbidden_schema;
-        RAISE EXCEPTION 'SECURITY FAILURE: migration_owner was permitted to CREATE SCHEMA in database.';
-    EXCEPTION
-        WHEN insufficient_privilege THEN NULL;
-    END;
-
-    BEGIN
-        CREATE TABLE _ci_unrelated_admin_schema.forbidden_tbl (id INT);
-        RAISE EXCEPTION 'SECURITY FAILURE: migration_owner was permitted to create object in unrelated schema.';
-    EXCEPTION
-        WHEN insufficient_privilege THEN NULL;
-    END;
-
-    BEGIN
-        SELECT count(*) INTO v_dummy FROM _ci_unrelated_admin_schema.protected_records;
-        RAISE EXCEPTION 'SECURITY FAILURE: migration_owner was permitted to SELECT from unrelated schema.';
-    EXCEPTION
-        WHEN insufficient_privilege THEN NULL;
-    END;
-
-    BEGIN
-        ALTER TABLE public.spatial_ref_sys OWNER TO migration_owner;
-        RAISE EXCEPTION 'SECURITY FAILURE: migration_owner was permitted to alter PostGIS extension table owner.';
-    EXCEPTION
-        WHEN insufficient_privilege THEN NULL;
-    END;
-
-    BEGIN
-        SELECT count(*) INTO v_dummy FROM pg_catalog.pg_authid;
-        RAISE EXCEPTION 'SECURITY FAILURE: migration_owner was permitted to query pg_authid password hashes.';
-    EXCEPTION
-        WHEN insufficient_privilege THEN NULL;
-    END;
-END;
-$$;
-
-CREATE TABLE public._ci_migration_owner_forward_probe (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    destination_id UUID NULL REFERENCES public.destinations(id) ON DELETE CASCADE,
-    applied_by_user NAME NOT NULL,
-    session_identity NAME NOT NULL,
-    label VARCHAR(64) NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-ALTER TABLE public._ci_migration_owner_forward_probe
-    ADD COLUMN verified_note TEXT NOT NULL DEFAULT 'forward-ddl-ok';
-
-CREATE INDEX idx_ci_mig_owner_forward_probe_label
-    ON public._ci_migration_owner_forward_probe (label);
-
-INSERT INTO public._ci_migration_owner_forward_probe (applied_by_user, session_identity, label)
-VALUES (current_user, session_user, 'applied_via_prisma_migrate_deploy');
-
-ALTER TABLE public.destinations ADD COLUMN _ci_forward_mig_col VARCHAR(32) NULL;
-ALTER TABLE public.destinations DROP COLUMN _ci_forward_mig_col;
-`;
-}
-
 /**
- * Stages a temporary copy of prisma/schema.prisma + committed migrations in os.tmpdir()
- * alongside one forward CI probe migration, keeping the repository workspace pristine.
+ * Lists repository migrations containing a `migration.sql` file, sorted chronologically.
  */
-export function stageTempPrismaWorkspace(repoRoot: string): StagedPrismaWorkspace {
-  const sourceSchema = path.join(repoRoot, "prisma", "schema.prisma");
+export function listCommittedMigrations(repoRoot: string): string[] {
   const sourceMigrationsDir = path.join(repoRoot, "prisma", "migrations");
-
-  if (!fs.existsSync(sourceSchema) || !fs.existsSync(sourceMigrationsDir)) {
-    throw new Error(`Missing prisma schema or migrations directory under "${repoRoot}".`);
+  if (!fs.existsSync(sourceMigrationsDir)) {
+    throw new Error(`Missing prisma migrations directory under "${repoRoot}".`);
   }
 
-  const entries = fs.readdirSync(sourceMigrationsDir, { withFileTypes: true });
-  const committedMigrations = entries
+  return fs
+    .readdirSync(sourceMigrationsDir, { withFileTypes: true })
     .filter(
       (entry) =>
         entry.isDirectory() &&
@@ -468,14 +451,26 @@ export function stageTempPrismaWorkspace(repoRoot: string): StagedPrismaWorkspac
     )
     .map((entry) => entry.name)
     .sort();
+}
 
-  if (committedMigrations.length < 6) {
-    throw new Error(
-      `Expected at least 6 committed Prisma migrations, found ${committedMigrations.length}.`
-    );
+/**
+ * Stages a temporary copy of prisma/schema.prisma and an explicit list of migration directories
+ * in os.tmpdir(), optionally adding ephemeral CI probe migrations without touching the repo.
+ */
+export function stageTempMigrationsSubset(
+  repoRoot: string,
+  migrationDirs: readonly string[],
+  tempPrefix: string,
+  extraMigrations: Array<{ name: string; sql: string }> = []
+): StagedPrismaWorkspace {
+  const sourceSchema = path.join(repoRoot, "prisma", "schema.prisma");
+  const sourceMigrationsDir = path.join(repoRoot, "prisma", "migrations");
+
+  if (!fs.existsSync(sourceSchema) || !fs.existsSync(sourceMigrationsDir)) {
+    throw new Error(`Missing prisma schema or migrations directory under "${repoRoot}".`);
   }
 
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "travelroad-mig-verify-"));
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), tempPrefix));
   const tempSchemaPath = path.join(tempDir, "schema.prisma");
   const tempMigrationsDir = path.join(tempDir, "migrations");
 
@@ -488,7 +483,7 @@ export function stageTempPrismaWorkspace(repoRoot: string): StagedPrismaWorkspac
       fs.copyFileSync(lockFile, path.join(tempMigrationsDir, "migration_lock.toml"));
     }
 
-    for (const dirName of committedMigrations) {
+    for (const dirName of migrationDirs) {
       fs.cpSync(
         path.join(sourceMigrationsDir, dirName),
         path.join(tempMigrationsDir, dirName),
@@ -496,19 +491,46 @@ export function stageTempPrismaWorkspace(repoRoot: string): StagedPrismaWorkspac
       );
     }
 
-    const forwardDir = path.join(tempMigrationsDir, FORWARD_PROBE_MIGRATION_NAME);
-    fs.mkdirSync(forwardDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(forwardDir, "migration.sql"),
-      buildForwardProbeMigrationSql(),
-      "utf8"
-    );
+    for (const extra of extraMigrations) {
+      const extraDir = path.join(tempMigrationsDir, extra.name);
+      fs.mkdirSync(extraDir, { recursive: true });
+      fs.writeFileSync(path.join(extraDir, "migration.sql"), extra.sql, "utf8");
+    }
 
-    return { tempDir, tempSchemaPath, committedMigrations };
+    return {
+      tempDir,
+      tempSchemaPath,
+      tempMigrationsDir,
+      committedMigrations: [...migrationDirs],
+    };
   } catch (err) {
     fs.rmSync(tempDir, { recursive: true, force: true });
     throw err;
   }
+}
+
+/**
+ * Stages a temporary copy of all committed migrations alongside one forward CI probe migration.
+ */
+export function stageTempPrismaWorkspace(repoRoot: string): StagedPrismaWorkspace {
+  const committed = listCommittedMigrations(repoRoot);
+  classifyCommittedMigrations(committed);
+  return stageTempMigrationsSubset(repoRoot, committed, "travelroad-mig-verify-", [
+    { name: FORWARD_PROBE_MIGRATION_NAME, sql: buildForwardProbeMigrationSql() },
+  ]);
+}
+
+function runPrismaRaw(
+  execPrisma: PrismaExecutor,
+  prismaArgs: string[],
+  directUrl: string,
+  repoRoot: string,
+  env: SqlEnv,
+  prismaBin: string | undefined,
+  label: string
+): PrismaExecutionResult {
+  const invocation = buildSafePrismaInvocation(prismaArgs, directUrl, repoRoot, env, prismaBin);
+  return execPrisma(invocation, repoRoot, label);
 }
 
 function runPrismaOrThrow(
@@ -521,14 +543,7 @@ function runPrismaOrThrow(
   secrets: string[],
   label: string
 ): PrismaExecutionResult {
-  const invocation = buildSafePrismaInvocation(
-    prismaArgs,
-    directUrl,
-    repoRoot,
-    env,
-    prismaBin
-  );
-  const result = execPrisma(invocation, repoRoot, label);
+  const result = runPrismaRaw(execPrisma, prismaArgs, directUrl, repoRoot, env, prismaBin, label);
 
   if (result.error) {
     throw new Error(
@@ -574,6 +589,34 @@ function runPsqlSqlOrThrow(
   }
 
   return result.stdout;
+}
+
+function inspectServerIdentity(
+  execPsql: PsqlCapturedExecutor,
+  target: PsqlTarget,
+  tempDir: string,
+  scriptName: string,
+  env: SqlEnv,
+  psqlBin: string | undefined,
+  secrets: string[],
+  label: string
+): ServerMigrationIdentityRecord {
+  const raw = runPsqlSqlOrThrow(
+    execPsql,
+    target,
+    tempDir,
+    scriptName,
+    buildServerIdentityQuerySql(),
+    env,
+    psqlBin,
+    secrets,
+    label
+  );
+  const payload = extractPrefixedLine(raw, "__SERVER_IDENTITY__:");
+  if (payload === null) {
+    throw new Error(`${label} did not emit a __SERVER_IDENTITY__ record.`);
+  }
+  return parseServerIdentityRecord(payload);
 }
 
 async function cloneCleanVerifyDatabase(
@@ -628,8 +671,194 @@ async function cloneCleanVerifyDatabase(
 }
 
 /**
- * Executes end-to-end live verification proving Prisma runs forward migrations strictly as
- * non-superuser `migration_owner` via DIRECT_URL without touching committed migrations or base DB ledger.
+ * Applies strictly Stage 1 (000001-000005) and Stage 2 (000006) immutable migrations via postgres
+ * so post-bootstrap committed migrations (000007+) can never execute under bootstrap superuser.
+ */
+export async function runBootstrapMigrationSequence(
+  options: RunMigrationVerifyOptions = {}
+): Promise<BootstrapDeployOutcome> {
+  const env = options.env ?? process.env;
+  const repoRoot = options.repoRoot ?? path.resolve(__dirname, "../..");
+  const execPrisma = options.execPrisma ?? defaultPrismaExecutor;
+  const execPsql = options.execPsql ?? defaultPsqlCapturedExecutor;
+  const log = options.log ?? ((line: string) => console.log(line));
+
+  const config = validateBootstrapConfig(env);
+  const secrets = [config.bootstrapTarget.password ?? ""];
+  const committed = listCommittedMigrations(repoRoot);
+  const classified = classifyCommittedMigrations(committed);
+
+  const stage1 = stageTempMigrationsSubset(
+    repoRoot,
+    classified.bootstrapMigrations,
+    "travelroad-bootstrap-s1-"
+  );
+  let stage2: StagedPrismaWorkspace | null = null;
+
+  try {
+    const preRaw = runPsqlSqlOrThrow(
+      execPsql,
+      config.bootstrapTarget,
+      stage1.tempDir,
+      "check_empty_db.sql",
+      `\\set QUIET on
+\\pset tuples_only on
+\\pset format unaligned
+SELECT '__PRE_COUNT__:' || CASE
+  WHEN to_regclass('public._prisma_migrations') IS NULL THEN 0
+  ELSE (SELECT COUNT(*) FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL)
+END;
+`,
+      env,
+      options.psqlBin,
+      secrets,
+      "Verify empty or unbootstrapped database before Stage 1"
+    );
+    const preStr = extractPrefixedLine(preRaw, "__PRE_COUNT__:");
+    const preCount = preStr !== null ? Number.parseInt(preStr, 10) : Number.NaN;
+    if (preCount !== 0) {
+      throw new Error(
+        `Bootstrap sequence requires a clean database with 0 applied migrations; found ${preStr ?? "unknown"}.`
+      );
+    }
+
+    runPrismaOrThrow(
+      execPrisma,
+      ["migrate", "deploy", "--schema", stage1.tempSchemaPath],
+      config.bootstrapUrl,
+      repoRoot,
+      env,
+      options.prismaBin,
+      secrets,
+      "Stage 1 bootstrap Prisma migrate deploy (000001-000005)"
+    );
+
+    const s1Raw = runPsqlSqlOrThrow(
+      execPsql,
+      config.bootstrapTarget,
+      stage1.tempDir,
+      "verify_stage1.sql",
+      `\\set QUIET on
+\\pset tuples_only on
+\\pset format unaligned
+DO $$
+DECLARE
+  v_count INT;
+BEGIN
+  SELECT COUNT(*) INTO v_count FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;
+  IF v_count <> ${classified.bootstrapMigrations.length} THEN
+    RAISE EXCEPTION 'Stage 1 expected ${classified.bootstrapMigrations.length} migrations, got %', v_count;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'migration_owner' AND rolcanlogin = TRUE AND rolsuper = FALSE) THEN
+    RAISE EXCEPTION 'Stage 1 failed to provision migration_owner login identity.';
+  END IF;
+END;
+$$;
+SELECT '__S1_COUNT__:' || COUNT(*) FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;
+`,
+      env,
+      options.psqlBin,
+      secrets,
+      "Verify Stage 1 bootstrap ledger and migration_owner creation"
+    );
+    const s1CountStr = extractPrefixedLine(s1Raw, "__S1_COUNT__:");
+    log(
+      `[test:sql:migrations] Stage 1 PASSED (${s1CountStr ?? "?"} bootstrap migrations 000001-000005 applied via bootstrap role; migration_owner created).`
+    );
+
+    stage2 = stageTempMigrationsSubset(
+      repoRoot,
+      classified.stage2AllMigrations,
+      "travelroad-bootstrap-s2-"
+    );
+
+    runPrismaOrThrow(
+      execPrisma,
+      ["migrate", "deploy", "--schema", stage2.tempSchemaPath],
+      config.bootstrapUrl,
+      repoRoot,
+      env,
+      options.prismaBin,
+      secrets,
+      "Stage 2 ownership Prisma migrate deploy (000006)"
+    );
+
+    const s2Raw = runPsqlSqlOrThrow(
+      execPsql,
+      config.bootstrapTarget,
+      stage2.tempDir,
+      "verify_stage2.sql",
+      `\\set QUIET on
+\\pset tuples_only on
+\\pset format unaligned
+DO $$
+DECLARE
+  v_count INT;
+BEGIN
+  SELECT COUNT(*) INTO v_count FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;
+  IF v_count <> ${classified.stage2AllMigrations.length} THEN
+    RAISE EXCEPTION 'Stage 2 expected ${classified.stage2AllMigrations.length} migrations, got %', v_count;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = '_prisma_migrations' AND tableowner = 'migration_owner') THEN
+    RAISE EXCEPTION 'Stage 2 failed to transfer _prisma_migrations ownership to migration_owner.';
+  END IF;
+END;
+$$;
+SELECT '__S2_COUNT__:' || COUNT(*) FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;
+`,
+      env,
+      options.psqlBin,
+      secrets,
+      "Verify Stage 2 ownership-hardening ledger and _prisma_migrations owner"
+    );
+    const s2CountStr = extractPrefixedLine(s2Raw, "__S2_COUNT__:");
+    log(
+      `[test:sql:migrations] Stage 2 PASSED (${s2CountStr ?? "?"} total migrations through ${STAGE2_OWNERSHIP_MIGRATION} applied via bootstrap; ownership handed to migration_owner; ${classified.postBootstrapMigrations.length} post-bootstrap migration(s) strictly deferred to migration_owner).`
+    );
+
+    return {
+      ok: true,
+      phase: "bootstrap",
+      baseDatabaseName: config.baseDatabaseName,
+      stage1AppliedCount: classified.bootstrapMigrations.length,
+      stage2AppliedCount: classified.stage2AllMigrations.length,
+    };
+  } finally {
+    fs.rmSync(stage1.tempDir, { recursive: true, force: true });
+    if (stage2) {
+      fs.rmSync(stage2.tempDir, { recursive: true, force: true });
+    }
+  }
+}
+
+function assertExpectedRejection(
+  result: PrismaExecutionResult,
+  secrets: string[],
+  label: string,
+  expectedPatterns: RegExp[]
+): void {
+  if (result.error) {
+    throw new Error(
+      `${label} failed to execute Prisma CLI: ${scrubCredentialUrls(result.error.message, secrets)}`
+    );
+  }
+  if (result.status === 0) {
+    throw new Error(
+      `SECURITY FAILURE: ${label} unexpectedly succeeded (exit 0) instead of failing closed!`
+    );
+  }
+  const combined = scrubCredentialUrls(`${result.stdout}\n${result.stderr}`, secrets);
+  if (!expectedPatterns.some((pattern) => pattern.test(combined))) {
+    throw new Error(
+      `${label} failed with unexpected error instead of permission denial:\n${combined.trim()}`
+    );
+  }
+}
+
+/**
+ * Executes Stage 3 (real committed post-bootstrap migrations 000007+ strictly as migration_owner)
+ * and Stage 4 (server-side identity assertions, superuser/runtime rejection tests, forward migration
+ * probe, and forbidden CREATE ROLE rejection) without modifying committed migrations or base DB ledger.
  */
 export async function runMigrationOwnerDeploymentVerification(
   options: RunMigrationVerifyOptions = {}
@@ -638,19 +867,92 @@ export async function runMigrationOwnerDeploymentVerification(
   const repoRoot = options.repoRoot ?? path.resolve(__dirname, "../..");
   const execPrisma = options.execPrisma ?? defaultPrismaExecutor;
   const execPsql = options.execPsql ?? defaultPsqlCapturedExecutor;
-  const sleep = options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const sleep =
+    options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   const log = options.log ?? ((line: string) => console.log(line));
 
   const config = validateMigrationDeployConfig(env);
-  const secrets = [config.bootstrapTarget.password ?? "", config.migrationTarget.password ?? ""];
+  const secrets = [
+    config.bootstrapTarget.password ?? "",
+    config.migrationTarget.password ?? "",
+    config.appNegativeTarget?.password ?? "",
+  ];
+  const committedAll = listCommittedMigrations(repoRoot);
+  const classified = classifyCommittedMigrations(committedAll);
+  const expectedStage2Count = classified.stage2AllMigrations.length;
+  const expectedTotalCount = committedAll.length;
   const staged = stageTempPrismaWorkspace(repoRoot);
-  const expectedBaselineCount = staged.committedMigrations.length;
   let verifyDbCreated = false;
   let primaryError: Error | null = null;
 
   try {
-    // 1. Prove migration_owner authenticates and reads _prisma_migrations directly on base DB
-    const baseStatusRes = runPrismaOrThrow(
+    // 1. Live server-side identity verification over migration_owner's exact DIRECT_URL target
+    const migrationServerIdentity = inspectServerIdentity(
+      execPsql,
+      config.migrationTarget,
+      staged.tempDir,
+      "check_migration_identity.sql",
+      env,
+      options.psqlBin,
+      secrets,
+      "Inspect live PostgreSQL identity on TEST_MIGRATION_DATABASE_URL"
+    );
+    assertServerMigrationIdentity(migrationServerIdentity);
+    log(
+      `[test:sql:migrations] Server-side identity verified: current_user="${migrationServerIdentity.currentUser}", session_user="${migrationServerIdentity.sessionUser}", rolsuper=${migrationServerIdentity.rolsuper}.`
+    );
+
+    // 2. Verify bootstrap stopped cleanly at Phase 6 (never ran 000007+ as postgres)
+    const preStage3Raw = runPsqlSqlOrThrow(
+      execPsql,
+      config.bootstrapTarget,
+      staged.tempDir,
+      "check_pre_stage3_ledger.sql",
+      `\\set QUIET on
+\\pset tuples_only on
+\\pset format unaligned
+SELECT '__PRE_STAGE3_COUNT__:' || COUNT(*) FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;
+`,
+      env,
+      options.psqlBin,
+      secrets,
+      "Inspect pre-Stage-3 _prisma_migrations count on base DB"
+    );
+    const preStage3Str = extractPrefixedLine(preStage3Raw, "__PRE_STAGE3_COUNT__:");
+    const preStage3Count =
+      preStage3Str !== null ? Number.parseInt(preStage3Str, 10) : Number.NaN;
+    if (preStage3Count !== expectedStage2Count) {
+      throw new Error(
+        `Bootstrap boundary violation: expected exactly ${expectedStage2Count} migrations prior to Stage 3, found ${preStage3Str ?? "unknown"} (post-bootstrap migrations must not apply under bootstrap superuser).`
+      );
+    }
+
+    // 3. Stage 3: Execute real repository prisma migrate deploy + status strictly as migration_owner
+    const repoDeployRes = runPrismaOrThrow(
+      execPrisma,
+      ["migrate", "deploy"],
+      config.migrationUrl,
+      repoRoot,
+      env,
+      options.prismaBin,
+      secrets,
+      "Stage 3 committed repository prisma migrate deploy as migration_owner"
+    );
+    const cleanRepoDeploy = stripAnsi(repoDeployRes.stdout);
+    if (!cleanRepoDeploy.includes(config.baseDatabaseName)) {
+      throw new Error(
+        `Stage 3 Prisma deploy did not confirm target database "${config.baseDatabaseName}".`
+      );
+    }
+    for (const postMig of classified.postBootstrapMigrations) {
+      if (!cleanRepoDeploy.includes(postMig)) {
+        throw new Error(
+          `Stage 3 Prisma deploy did not apply committed post-bootstrap migration "${postMig}" as migration_owner.`
+        );
+      }
+    }
+
+    runPrismaOrThrow(
       execPrisma,
       ["migrate", "status"],
       config.migrationUrl,
@@ -658,39 +960,60 @@ export async function runMigrationOwnerDeploymentVerification(
       env,
       options.prismaBin,
       secrets,
-      "Base DB prisma migrate status as migration_owner"
-    );
-    if (!stripAnsi(baseStatusRes.stdout).includes(config.baseDatabaseName)) {
-      throw new Error(
-        `Prisma migrate status output did not confirm target database "${config.baseDatabaseName}".`
-      );
-    }
-    log(
-      `[test:sql:migrations] Verified 'prisma migrate status' directly on "${config.baseDatabaseName}" as role "migration_owner" (DATABASE_URL pointed at unreachable sentinel).`
+      "Stage 3 committed repository prisma migrate status as migration_owner"
     );
 
-    // 2. Confirm clean baseline migration ledger count on base DB
-    const baseCountRaw = runPsqlSqlOrThrow(
+    // Assert final committed migration count and universal non-extension public ownership
+    const postStage3Raw = runPsqlSqlOrThrow(
       execPsql,
       config.bootstrapTarget,
       staged.tempDir,
-      "check_base_ledger.sql",
-      `\\set QUIET on\n\\pset tuples_only on\n\\pset format unaligned\nSELECT '__BASE_COUNT__:' || COUNT(*) FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;\n`,
+      "verify_stage3_base.sql",
+      `\\set QUIET on
+\\pset tuples_only on
+\\pset format unaligned
+${buildPostDeployOwnershipCheckSql().replace("\\set QUIET on\n\\pset tuples_only on\n\\pset format unaligned\n", "")}
+SELECT '__STAGE3_COUNT__:' || COUNT(*) FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;
+`,
       env,
       options.psqlBin,
       secrets,
-      "Inspect baseline _prisma_migrations ledger count"
+      "Verify Stage 3 migration ledger and non-extension object ownership"
     );
-    const baseCountStr = extractPrefixedLine(baseCountRaw, "__BASE_COUNT__:");
-    const baseLedgerCount =
-      baseCountStr !== null ? Number.parseInt(baseCountStr, 10) : Number.NaN;
-    if (baseLedgerCount !== expectedBaselineCount) {
+    const stage3CountStr = extractPrefixedLine(postStage3Raw, "__STAGE3_COUNT__:");
+    const stage3Count = stage3CountStr !== null ? Number.parseInt(stage3CountStr, 10) : Number.NaN;
+    if (stage3Count !== expectedTotalCount) {
       throw new Error(
-        `Expected ${expectedBaselineCount} applied baseline migrations on "${config.baseDatabaseName}", found ${baseCountStr ?? "unknown"}.`
+        `Stage 3 expected ${expectedTotalCount} applied committed migrations on "${config.baseDatabaseName}", found ${stage3CountStr ?? "unknown"}.`
+      );
+    }
+    log(
+      `[test:sql:migrations] Stage 3 PASSED: Repository post-bootstrap check/deploy succeeded as "migration_owner" (${expectedTotalCount} total committed migrations, ${classified.postBootstrapMigrations.length} post-bootstrap applied, all non-extension public objects owned by migration_owner).`
+    );
+
+    // 4. Stage 4: Negative superuser/runtime identity checks + isolated forward/forbidden probes
+    const bootstrapServerIdentity = inspectServerIdentity(
+      execPsql,
+      config.bootstrapTarget,
+      staged.tempDir,
+      "check_superuser_rejection.sql",
+      env,
+      options.psqlBin,
+      secrets,
+      "Inspect live postgres superuser identity for negative rejection proof"
+    );
+    let superuserRejected = false;
+    try {
+      assertServerMigrationIdentity(bootstrapServerIdentity);
+    } catch {
+      superuserRejected = true;
+    }
+    if (!superuserRejected) {
+      throw new Error(
+        "SECURITY FAILURE: Server-side identity guard failed to reject bootstrap superuser."
       );
     }
 
-    // 3. Create isolated verification clone and unrelated restricted schema for denial tests
     await cloneCleanVerifyDatabase(
       execPsql,
       config,
@@ -728,7 +1051,46 @@ $$;
       "Prepare unrelated schema & verify ownership in disposable clone DB"
     );
 
-    // 4. Execute real forward Prisma migration deploy + status strictly as migration_owner
+    if (config.verifyAppTarget && config.verifyAppUrl) {
+      const appIdentity = inspectServerIdentity(
+        execPsql,
+        config.verifyAppTarget,
+        staged.tempDir,
+        "check_runtime_identity.sql",
+        env,
+        options.psqlBin,
+        secrets,
+        "Inspect runtime app_user_login identity for negative rejection proof"
+      );
+      let runtimeRejected = false;
+      try {
+        assertServerMigrationIdentity(appIdentity);
+      } catch {
+        runtimeRejected = true;
+      }
+      if (!runtimeRejected) {
+        throw new Error(
+          "SECURITY FAILURE: Server-side identity guard failed to reject runtime identity app_user_login."
+        );
+      }
+
+      const runtimeDeployRes = runPrismaRaw(
+        execPrisma,
+        ["migrate", "deploy", "--schema", staged.tempSchemaPath],
+        config.verifyAppUrl,
+        repoRoot,
+        env,
+        options.prismaBin,
+        "Negative runtime app_user_login Prisma migrate deploy attempt"
+      );
+      assertExpectedRejection(
+        runtimeDeployRes,
+        secrets,
+        "Runtime app_user_login Prisma migrate deploy",
+        [/permission denied/i, /42501/, /P3018/, /P1010/]
+      );
+    }
+
     const deployRes = runPrismaOrThrow(
       execPrisma,
       ["migrate", "deploy", "--schema", staged.tempSchemaPath],
@@ -737,7 +1099,7 @@ $$;
       env,
       options.prismaBin,
       secrets,
-      "Forward prisma migrate deploy as migration_owner"
+      "Stage 4 forward prisma migrate deploy as migration_owner"
     );
     const cleanDeployStdout = stripAnsi(deployRes.stdout);
     if (
@@ -757,10 +1119,9 @@ $$;
       env,
       options.prismaBin,
       secrets,
-      "Post-deploy prisma migrate status as migration_owner"
+      "Stage 4 post-deploy prisma migrate status as migration_owner"
     );
 
-    // 5. Inspect _prisma_migrations ledger and server-side recorded identity in verify DB
     const proofRaw = runPsqlSqlOrThrow(
       execPsql,
       config.verifyBootstrapTarget,
@@ -775,8 +1136,8 @@ DECLARE
   v_rec RECORD;
 BEGIN
   SELECT COUNT(*) INTO v_total FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;
-  IF v_total <> ${expectedBaselineCount + 1} THEN
-    RAISE EXCEPTION 'Expected ${expectedBaselineCount + 1} applied migrations in verify DB, found %', v_total;
+  IF v_total <> ${expectedTotalCount + 1} THEN
+    RAISE EXCEPTION 'Expected ${expectedTotalCount + 1} applied migrations in verify DB, found %', v_total;
   END IF;
   SELECT migration_name, checksum, applied_steps_count, finished_at
   INTO v_rec
@@ -806,19 +1167,70 @@ LIMIT 1;
     );
 
     const proofOut = extractPrefixedLine(proofRaw, "__PROOF__:");
-    if (proofOut !== "migration_owner|migration_owner|forward-ddl-ok|applied_via_prisma_migrate_deploy") {
-      throw new Error(`Unexpected forward probe proof row output: "${proofOut ?? proofRaw.trim()}".`);
+    if (
+      proofOut !==
+      "migration_owner|migration_owner|forward-ddl-ok|applied_via_prisma_migrate_deploy"
+    ) {
+      throw new Error(
+        `Unexpected forward probe proof row output: "${proofOut ?? proofRaw.trim()}".`
+      );
     }
 
+    // Negative Proof D: Stage unguarded CREATE ROLE migration and assert Prisma fails closed
+    const forbiddenDir = path.join(staged.tempMigrationsDir, FORBIDDEN_SUPERUSER_MIGRATION_NAME);
+    fs.mkdirSync(forbiddenDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(forbiddenDir, "migration.sql"),
+      buildForbiddenSuperuserMigrationSql(),
+      "utf8"
+    );
+    const forbiddenDeployRes = runPrismaRaw(
+      execPrisma,
+      ["migrate", "deploy", "--schema", staged.tempSchemaPath],
+      config.verifyMigrationUrl,
+      repoRoot,
+      env,
+      options.prismaBin,
+      "Negative privileged CREATE ROLE migration attempt as migration_owner"
+    );
+    assertExpectedRejection(
+      forbiddenDeployRes,
+      secrets,
+      "Privileged CREATE ROLE migration via migration_owner",
+      [/permission denied/i, /42501/, /P3018/]
+    );
+
+    runPsqlSqlOrThrow(
+      execPsql,
+      config.verifyBootstrapTarget,
+      staged.tempDir,
+      "verify_forbidden_absent.sql",
+      `\\set QUIET on
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '_ci_forbidden_role_from_deploy') THEN
+    RAISE EXCEPTION 'SECURITY FAILURE: _ci_forbidden_role_from_deploy exists despite rejected migration!';
+  END IF;
+END;
+$$;
+`,
+      env,
+      options.psqlBin,
+      secrets,
+      "Verify rejected superuser migration created no role"
+    );
+
     log(
-      `[test:sql:migrations] PASSED: Prisma migrate deploy applied "${FORWARD_PROBE_MIGRATION_NAME}" strictly as non-superuser "${proofOut.split("|")[0]}" against isolated "${config.verifyDatabaseName}" (ledger=${expectedBaselineCount + 1}, 8 privilege denials verified).`
+      `[test:sql:migrations] PASSED: Prisma migrate deploy applied "${FORWARD_PROBE_MIGRATION_NAME}" strictly as non-superuser "${proofOut.split("|")[0]}" against isolated "${config.verifyDatabaseName}" (ledger=${expectedTotalCount + 1}, superuser & runtime identity rejections + privileged CREATE ROLE denial verified).`
     );
 
     return {
       ok: true,
+      phase: "verify",
       baseDatabaseName: config.baseDatabaseName,
       verifyDatabaseName: config.verifyDatabaseName,
-      committedMigrationCount: expectedBaselineCount,
+      committedMigrationCount: expectedTotalCount,
+      postBootstrapMigrationCount: classified.postBootstrapMigrations.length,
       forwardMigrationName: FORWARD_PROBE_MIGRATION_NAME,
       appliedSessionUser: "migration_owner",
     };
@@ -855,8 +1267,8 @@ DECLARE
   v_count INT;
 BEGIN
   SELECT COUNT(*) INTO v_count FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;
-  IF v_count <> ${expectedBaselineCount} THEN
-    RAISE EXCEPTION 'Base database ledger contamination detected: expected ${expectedBaselineCount}, got %', v_count;
+  IF v_count <> ${expectedTotalCount} THEN
+    RAISE EXCEPTION 'Base database ledger contamination detected: expected ${expectedTotalCount}, got %', v_count;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = '_ci_migration_owner_forward_probe') THEN
     RAISE EXCEPTION 'Base database contamination detected: _ci_migration_owner_forward_probe exists';
@@ -905,7 +1317,13 @@ function isCliEntrypoint(): boolean {
 }
 
 if (isCliEntrypoint()) {
-  runMigrationOwnerDeploymentVerification()
+  const phase = parseMigrationVerifyPhase(process.argv.slice(2));
+  const runner =
+    phase === "bootstrap"
+      ? runBootstrapMigrationSequence()
+      : runMigrationOwnerDeploymentVerification();
+
+  runner
     .then(() => {
       process.exit(0);
     })

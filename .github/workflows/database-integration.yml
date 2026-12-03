@@ -294,14 +294,11 @@ jobs:
           process.exit(res.status ?? 1);
           EOF
 
-      - name: Apply bootstrap and ownership migrations (Phases 1-6 via postgres)
+      - name: Apply bootstrap Stage 1 (000001-000005) and Stage 2 Ownership (000006) via postgres
         env:
           DATABASE_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
-          DIRECT_URL: ${{ env.TEST_DATABASE_URL }}
-        run: |
-          set -euo pipefail
-          npx prisma migrate deploy
-          npx prisma migrate status
+          DIRECT_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
+        run: npm run test:sql:migrations -- --phase=bootstrap
 
       - name: Provision random passwords onto migrated LOGIN roles via stdin
         run: |
@@ -494,13 +491,13 @@ jobs:
           process.exit(res.status ?? 1);
           EOF
 
-      - name: Verify Prisma Migrate execution as non-superuser migration_owner
+      - name: Deploy committed post-bootstrap migrations & verify migration_owner enforcement
         id: mig_owner_verify
         if: steps.schema_verify.outcome == 'success' && !cancelled()
         env:
           DATABASE_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
           DIRECT_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
-        run: npm run test:sql:migrations
+        run: npm run test:sql:migrations -- --phase=verify
 
       - name: Run SQL catalog, 5 real LOGIN role sessions, and migration_owner DDL verification
         id: sql_suite
@@ -533,8 +530,8 @@ jobs:
         run: |
           {
             echo "### Database & Redis Integration Summary";
-            echo "- Schema & Ownership Verification: \`${{ steps.schema_verify.outcome }}\`";
-            echo "- Dedicated migration_owner Forward Deploy (\`npm run test:sql:migrations\`): \`${{ steps.mig_owner_verify.outcome }}\`";
+            echo "- Bootstrap Schema & Ownership Verification (000001-000006): \`${{ steps.schema_verify.outcome }}\`";
+            echo "- Committed Post-Bootstrap & migration_owner Verification (\`npm run test:sql:migrations -- --phase=verify\`): \`${{ steps.mig_owner_verify.outcome }}\`";
             echo "- Multi-LOGIN SQL Suite (\`npm run test:sql\`): \`${{ steps.sql_suite.outcome }}\`";
             echo "- PostgreSQL/PostGIS Integration (\`npm run test:integration:pg\`): \`${{ steps.pg_suite.outcome }}\`";
             echo "- Redis Integration (\`npm run test:integration:redis\`, DB 15): \`${{ steps.redis_suite.outcome }}\`";

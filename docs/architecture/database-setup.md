@@ -244,10 +244,12 @@ GRANT USAGE, CREATE ON SCHEMA public TO migration_owner;
 ### Staged Migration Privilege Model (`bootstrap` vs `migration_owner`)
 `prisma/schema.prisma` sets `url = env("DATABASE_URL")` and `directUrl = env("DIRECT_URL")`. On Prisma `5.22.0`, `prisma migrate deploy` and `prisma migrate status` connect strictly via `DIRECT_URL` (`directUrl` takes precedence over `url` in Prisma's `getConfig` / `schema-engine`, though `DATABASE_URL` must remain syntactically defined).
 
-1. **Bootstrap & Ownership Establishment (Phases `000001`–`000006` on a fresh empty database):**
-   - Executed once via bootstrap `postgres` (or DBA pre-provisioning + ownership handoff) because Phase `000001` enables PostgreSQL extensions (`uuid-ossp`, `postgis`), Phase `000003`/`000005` provision the 9 cluster roles (`NOLOGIN` capability groups, runtime `*_login` identities, and `migration_owner` itself), and Phase `000006` hardens `migration_owner` (`NOINHERIT`), grants `USAGE, CREATE ON SCHEMA public`, and transfers ownership of `_prisma_migrations`, all `15` tables, `2` views, and `4` trigger functions to `migration_owner`.
-2. **Ongoing Application Migrations (`000007+`, non-superuser `migration_owner`):**
-   - Once Phase `000006` completes and passwords are provisioned out-of-band, all forward Prisma migrations run exclusively over unpooled `DIRECT_URL` as `migration_owner` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`) without bootstrap privileges or touching `DATABASE_URL` (`app_user_login`).
+1. **Stage 1 — Initial Bootstrap Prerequisites (`000001`–`000005` via bootstrap `postgres`):**
+   - Executed strictly for the immutable first 5 migrations (`000001` enables `uuid-ossp` & `postgis`; `000003`/`000005` provision the 9 cluster roles including `migration_owner` itself).
+2. **Stage 2 — Ownership Establishment (`000006` via schema/object owner `postgres`):**
+   - Executes strictly `20261202000006_phase6_migration_ownership_hardening`, which hardens `migration_owner` (`NOINHERIT`), grants `USAGE, CREATE ON SCHEMA public`, and transfers ownership of `_prisma_migrations`, all `15` tables, `2` views, and `4` trigger functions to `migration_owner`. Immediately afterward, passwords are provisioned via stdin.
+3. **Stage 3 — All Post-Bootstrap Migrations (`000007+`, non-superuser `migration_owner` only):**
+   - Every committed migration after `20261202000006` runs exclusively over unpooled `DIRECT_URL` as `migration_owner` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`) with `DATABASE_URL` pointing at `app_user_login` (or the unreachable sentinel in CI). In CI (`--phase=bootstrap` followed by `--phase=verify`), backdated migrations `<= 20261202000006` and superuser post-bootstrap executions are rejected fail-closed server-side.
 
 ```bash
 # 1. Generate Prisma Client
@@ -299,11 +301,16 @@ TEST_AUDIT_DATABASE_URL="postgresql://audit_maintenance_login:<password>@127.0.0
 TEST_MIGRATION_DATABASE_URL="postgresql://migration_owner:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
 npm run test:sql:roles
 
-# 4. Forward Prisma Migrate verification strictly as non-superuser migration_owner
+# 4. Staged bootstrap + non-superuser migration_owner verification (CI sequence)
 ALLOW_DESTRUCTIVE_DB_TESTS=true \
 TEST_DATABASE_URL="postgresql://postgres:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+npm run test:sql:migrations -- --phase=bootstrap
+
+ALLOW_DESTRUCTIVE_DB_TESTS=true \
+TEST_DATABASE_URL="postgresql://postgres:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+TEST_APP_DATABASE_URL="postgresql://app_user_login:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
 TEST_MIGRATION_DATABASE_URL="postgresql://migration_owner:<password>@127.0.0.1:5432/mytravelroad_test?schema=public&sslmode=disable" \
-npm run test:sql:migrations
+npm run test:sql:migrations -- --phase=verify
 
 # 5. Separate Vitest PostgreSQL/PostGIS & Redis integration suites
 npm run test:integration:pg
