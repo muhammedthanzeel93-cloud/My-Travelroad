@@ -666,7 +666,14 @@ BEGIN
         END IF;
     END LOOP;
 
-    IF has_schema_privilege('PUBLIC', 'public', 'CREATE') THEN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_namespace n
+        CROSS JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) AS acl
+        WHERE n.nspname = 'public'
+          AND acl.grantee = 0::oid
+          AND acl.privilege_type = 'CREATE'
+    ) THEN
         RAISE EXCEPTION 'TEST 16 FAILED: PUBLIC must NOT have CREATE on schema public!';
     END IF;
 
@@ -815,7 +822,17 @@ BEGIN
         RAISE EXCEPTION 'TEST 16 FAILED: trg_prevent_system_account_child_records must execute as SECURITY DEFINER owned by migration_owner with pinned pg_catalog, public search_path!';
     END IF;
 
-    IF has_function_privilege('PUBLIC', 'public.trg_prevent_system_account_child_records()', 'EXECUTE') THEN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS acl
+        WHERE n.nspname = 'public'
+          AND p.proname = 'trg_prevent_system_account_child_records'
+          AND pg_catalog.pg_get_function_identity_arguments(p.oid) = ''
+          AND acl.grantee = 0::oid
+          AND acl.privilege_type = 'EXECUTE'
+    ) THEN
         RAISE EXCEPTION 'TEST 16 FAILED: EXECUTE on trg_prevent_system_account_child_records() must be revoked from PUBLIC!';
     END IF;
 
@@ -876,6 +893,7 @@ BEGIN
        OR has_table_privilege('audit_maintenance_login', 'audit_logs', 'DELETE')
        OR NOT has_table_privilege('audit_maintenance_login', 'audit_logs', 'SELECT')
        OR NOT has_table_privilege('audit_maintenance_login', 'audit_logs', 'INSERT')
+       OR has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'INSERT')
        OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'SELECT')
        OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'UPDATE')
        OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'DELETE')
@@ -902,5 +920,134 @@ BEGIN
     END LOOP;
 
     RAISE NOTICE 'Test 17A PASSED: Role catalog privilege boundaries verified across all 5 identities.';
+END;
+$$;
+
+-- ------------------------------------------------------------------------------
+-- Test 17C: PUBLIC Pseudo-Role Catalog ACL Inspection & Regression Coverage
+-- ------------------------------------------------------------------------------
+DO $$
+DECLARE
+    v_rel TEXT;
+    v_app_user_oid OID;
+    v_owner_oid OID;
+    v_public_exec BOOLEAN;
+    v_app_user_exec BOOLEAN;
+BEGIN
+    SELECT oid INTO v_app_user_oid FROM pg_catalog.pg_roles WHERE rolname = 'app_user';
+    SELECT oid INTO v_owner_oid FROM pg_catalog.pg_roles WHERE rolname = 'migration_owner';
+
+    IF v_app_user_oid IS NULL OR v_owner_oid IS NULL THEN
+        RAISE EXCEPTION 'TEST 17C FAILED: Required roles (app_user, migration_owner) missing!';
+    END IF;
+
+    -- 1. Confirm PUBLIC (grantee = 0) holds zero relation ACL grants on restricted internal objects
+    FOREACH v_rel IN ARRAY ARRAY[
+        'destination_locations',
+        'account_security_credentials',
+        'accounts',
+        'audit_logs',
+        'audit_log_telemetry',
+        'v_domain_audit_logs'
+    ] LOOP
+        IF NOT EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'public' AND c.relname = v_rel
+        ) THEN
+            RAISE EXCEPTION 'TEST 17C FAILED: Restricted relation "public.%" does not exist!', v_rel;
+        END IF;
+
+        IF EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) AS acl
+            WHERE n.nspname = 'public'
+              AND c.relname = v_rel
+              AND acl.grantee = 0::oid
+        ) THEN
+            RAISE EXCEPTION 'TEST 17C FAILED: PUBLIC (grantee = 0) retains direct ACL grant on restricted relation "public.%"!', v_rel;
+        END IF;
+    END LOOP;
+
+    -- 2. Confirm NULL schema default ACL expansion evaluates cleanly without confusing owner with PUBLIC
+    IF EXISTS (
+        SELECT 1
+        FROM aclexplode(acldefault('n', v_owner_oid)) AS acl
+        WHERE acl.grantee = 0::oid AND acl.privilege_type = 'CREATE'
+    ) THEN
+        RAISE EXCEPTION 'TEST 17C FAILED: Default schema ACL unexpectedly grants CREATE to PUBLIC!';
+    END IF;
+
+    -- 3. Regression coverage on real pg_proc ACL states (NULL -> named-role only -> PUBLIC -> revoked)
+    EXECUTE 'CREATE FUNCTION pg_temp._b1c_acl_probe() RETURNS INT LANGUAGE sql AS ''SELECT 1''';
+
+    SELECT
+        EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_proc p
+            JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+            CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS acl
+            WHERE n.oid = pg_my_temp_schema()
+              AND p.proname = '_b1c_acl_probe'
+              AND acl.grantee = 0::oid
+              AND acl.privilege_type = 'EXECUTE'
+        )
+    INTO v_public_exec;
+
+    IF NOT v_public_exec THEN
+        RAISE EXCEPTION 'TEST 17C FAILED (Regression): NULL proacl must detect default PUBLIC EXECUTE via acldefault!';
+    END IF;
+
+    EXECUTE 'REVOKE ALL ON FUNCTION pg_temp._b1c_acl_probe() FROM PUBLIC';
+    EXECUTE 'GRANT EXECUTE ON FUNCTION pg_temp._b1c_acl_probe() TO app_user';
+
+    SELECT
+        EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_proc p
+            CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS acl
+            WHERE p.pronamespace = pg_my_temp_schema()
+              AND p.proname = '_b1c_acl_probe'
+              AND acl.grantee = 0::oid
+              AND acl.privilege_type = 'EXECUTE'
+        ),
+        EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_proc p
+            CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS acl
+            WHERE p.pronamespace = pg_my_temp_schema()
+              AND p.proname = '_b1c_acl_probe'
+              AND acl.grantee = v_app_user_oid
+              AND acl.privilege_type = 'EXECUTE'
+        )
+    INTO v_public_exec, v_app_user_exec;
+
+    IF v_public_exec OR NOT v_app_user_exec THEN
+        RAISE EXCEPTION 'TEST 17C FAILED (Regression): Named-role ACL confused with PUBLIC or missed named role grant (public=%, app_user=%)!',
+            v_public_exec, v_app_user_exec;
+    END IF;
+
+    EXECUTE 'GRANT EXECUTE ON FUNCTION pg_temp._b1c_acl_probe() TO PUBLIC';
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_proc p
+        CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS acl
+        WHERE p.pronamespace = pg_my_temp_schema()
+          AND p.proname = '_b1c_acl_probe'
+          AND acl.grantee = 0::oid
+          AND acl.privilege_type = 'EXECUTE'
+    ) INTO v_public_exec;
+
+    IF NOT v_public_exec THEN
+        RAISE EXCEPTION 'TEST 17C FAILED (Regression): Explicit GRANT EXECUTE TO PUBLIC was not detected by aclexplode!';
+    END IF;
+
+    EXECUTE 'REVOKE ALL ON FUNCTION pg_temp._b1c_acl_probe() FROM PUBLIC, app_user';
+    EXECUTE 'DROP FUNCTION pg_temp._b1c_acl_probe()';
+
+    RAISE NOTICE 'Test 17C PASSED: PUBLIC (grantee = 0) catalog ACL checks and NULL/named-role regression probes verified.';
 END;
 $$;

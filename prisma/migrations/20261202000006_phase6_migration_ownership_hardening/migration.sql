@@ -322,7 +322,14 @@ BEGIN
         RAISE EXCEPTION 'MIGRATION VERIFICATION FAILED [Phase 6]: migration_owner must hold USAGE and CREATE on schema public.';
     END IF;
 
-    IF has_schema_privilege('PUBLIC', 'public', 'CREATE') THEN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_namespace n
+        CROSS JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) AS acl
+        WHERE n.nspname = 'public'
+          AND acl.grantee = 0::oid
+          AND acl.privilege_type = 'CREATE'
+    ) THEN
         RAISE EXCEPTION 'MIGRATION VERIFICATION FAILED [Phase 6]: PUBLIC must not hold CREATE on schema public.';
     END IF;
 
@@ -417,7 +424,17 @@ BEGIN
         RAISE EXCEPTION 'MIGRATION VERIFICATION FAILED [Phase 6]: trg_prevent_system_account_child_records() SECURITY DEFINER owner or search_path invalid.';
     END IF;
 
-    IF has_function_privilege('PUBLIC', 'public.trg_prevent_system_account_child_records()', 'EXECUTE') THEN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS acl
+        WHERE n.nspname = 'public'
+          AND p.proname = 'trg_prevent_system_account_child_records'
+          AND pg_catalog.pg_get_function_identity_arguments(p.oid) = ''
+          AND acl.grantee = 0::oid
+          AND acl.privilege_type = 'EXECUTE'
+    ) THEN
         RAISE EXCEPTION 'MIGRATION VERIFICATION FAILED [Phase 6]: PUBLIC must not hold EXECUTE on trg_prevent_system_account_child_records().';
     END IF;
 END;

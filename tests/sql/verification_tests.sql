@@ -27,11 +27,13 @@ DECLARE
     v_dest_id UUID := gen_random_uuid();
     v_acc_id UUID := gen_random_uuid();
     v_log_id UUID := gen_random_uuid();
+    v_sweep_log_id UUID := gen_random_uuid();
     v_can_switch_all BOOLEAN;
     v_denied BOOLEAN;
     v_postal VARCHAR(20);
     v_addr TEXT;
     v_cnt BIGINT;
+    v_row_cnt INT;
 BEGIN
     SELECT (
         rolsuper OR (
@@ -186,6 +188,9 @@ BEGIN
         INSERT INTO public.audit_logs (id, actor_account_id, actor_role, action, entity_type, entity_id)
         VALUES (v_log_id, '00000000-0000-4000-8000-000000000001'::uuid, 'super_admin', 'R5_ADMIN_CHECK', 'destination', v_dest_id::text);
 
+        INSERT INTO public.audit_log_telemetry (audit_log_id, actor_email, retention_expires_at, is_anonymized)
+        VALUES (v_log_id, 'retention@mytravelroad.local', CURRENT_TIMESTAMP - INTERVAL '1 day', FALSE);
+
         v_denied := FALSE;
         BEGIN
             EXECUTE 'SELECT password_hash FROM public.account_security_credentials LIMIT 1';
@@ -231,22 +236,38 @@ BEGIN
     END;
     EXECUTE 'RESET ROLE';
 
-    -- 4. audit_maintenance_login: telemetry lifecycle succeeds; accounts & audit_logs mutation & DDL denied
+    -- 4. audit_maintenance_login: telemetry retention lifecycle & sweep audit succeed; telemetry INSERT, accounts, audit_logs mutation & DDL denied
     EXECUTE 'SET LOCAL ROLE audit_maintenance_login';
     BEGIN
-        v_log_id := gen_random_uuid();
-        INSERT INTO public.audit_logs (id, actor_account_id, actor_role, action, entity_type, entity_id)
-        VALUES (v_log_id, '00000000-0000-4000-8000-000000000001'::uuid, 'super_admin', 'R5_RETENTION_CHECK', 'telemetry', v_log_id::text);
-
-        INSERT INTO public.audit_log_telemetry (audit_log_id, actor_email, retention_expires_at, is_anonymized)
-        VALUES (v_log_id, 'retention@mytravelroad.local', CURRENT_TIMESTAMP - INTERVAL '1 day', FALSE);
-
-        UPDATE public.audit_log_telemetry SET is_anonymized = TRUE, actor_email = NULL WHERE audit_log_id = v_log_id;
-        DELETE FROM public.audit_log_telemetry WHERE audit_log_id = v_log_id;
-
         SELECT COUNT(*) INTO v_cnt FROM public.v_domain_audit_logs WHERE id = v_log_id;
         IF v_cnt <> 1 THEN
             RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login could not query v_domain_audit_logs!';
+        END IF;
+
+        UPDATE public.audit_log_telemetry SET is_anonymized = TRUE, actor_email = NULL WHERE audit_log_id = v_log_id;
+        GET DIAGNOSTICS v_row_cnt = ROW_COUNT;
+        IF v_row_cnt <> 1 THEN
+            RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login anonymized % telemetry rows instead of 1!', v_row_cnt;
+        END IF;
+
+        DELETE FROM public.audit_log_telemetry WHERE audit_log_id = v_log_id;
+        GET DIAGNOSTICS v_row_cnt = ROW_COUNT;
+        IF v_row_cnt <> 1 THEN
+            RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login deleted % telemetry rows instead of 1!', v_row_cnt;
+        END IF;
+
+        INSERT INTO public.audit_logs (id, actor_account_id, actor_role, action, entity_type, entity_id)
+        VALUES (v_sweep_log_id, '00000000-0000-4000-8000-000000000001'::uuid, 'super_admin', 'R5_RETENTION_CHECK', 'telemetry', v_sweep_log_id::text);
+
+        v_denied := FALSE;
+        BEGIN
+            INSERT INTO public.audit_log_telemetry (audit_log_id, actor_email, retention_expires_at, is_anonymized)
+            VALUES (v_sweep_log_id, 'unauthorized_insert@mytravelroad.local', CURRENT_TIMESTAMP + INTERVAL '1 day', FALSE);
+        EXCEPTION WHEN insufficient_privilege THEN
+            v_denied := TRUE;
+        END;
+        IF NOT v_denied THEN
+            RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login unexpectedly holds INSERT on audit_log_telemetry!';
         END IF;
 
         v_denied := FALSE;
@@ -267,6 +288,16 @@ BEGIN
         END;
         IF NOT v_denied THEN
             RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login holds DELETE on audit_logs!';
+        END IF;
+
+        v_denied := FALSE;
+        BEGIN
+            EXECUTE 'CREATE TABLE public._r5_unauth_audit_ddl (id INT)';
+        EXCEPTION WHEN insufficient_privilege THEN
+            v_denied := TRUE;
+        END;
+        IF NOT v_denied THEN
+            RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login created table in schema public!';
         END IF;
 
         v_denied := FALSE;

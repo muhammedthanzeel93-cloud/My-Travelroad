@@ -363,7 +363,14 @@ BEGIN
         EXECUTE 'REVOKE CREATE ON SCHEMA public FROM PUBLIC';
     EXCEPTION
         WHEN insufficient_privilege THEN
-            IF has_schema_privilege('PUBLIC', 'public', 'CREATE') THEN
+            IF EXISTS (
+                SELECT 1
+                FROM pg_catalog.pg_namespace n
+                CROSS JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) AS acl
+                WHERE n.nspname = 'public'
+                  AND acl.grantee = 0::oid
+                  AND acl.privilege_type = 'CREATE'
+            ) THEN
                 RAISE EXCEPTION 'MIGRATION FAILED [Phase 5]: PUBLIC still holds CREATE privilege on schema public and "%" lacks authority to revoke it.',
                     current_user;
             END IF;
@@ -477,7 +484,14 @@ DECLARE
     v_login TEXT;
     v_role TEXT;
 BEGIN
-    IF has_schema_privilege('PUBLIC', 'public', 'CREATE') THEN
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_namespace n
+        CROSS JOIN LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) AS acl
+        WHERE n.nspname = 'public'
+          AND acl.grantee = 0::oid
+          AND acl.privilege_type = 'CREATE'
+    ) THEN
         RAISE EXCEPTION 'MIGRATION VERIFICATION FAILED [Phase 5]: PUBLIC must not hold CREATE privilege on schema public.';
     END IF;
 
@@ -573,6 +587,8 @@ BEGIN
        OR has_table_privilege('audit_maintenance_login', 'destination_locations', 'SELECT')
        OR has_table_privilege('audit_maintenance_login', 'audit_logs', 'UPDATE')
        OR has_table_privilege('audit_maintenance_login', 'audit_logs', 'DELETE')
+       OR has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'INSERT')
+       OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'SELECT')
        OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'UPDATE')
        OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'DELETE') THEN
         RAISE EXCEPTION 'MIGRATION VERIFICATION FAILED [Phase 5]: audit_maintenance_login isolation check failed.';
