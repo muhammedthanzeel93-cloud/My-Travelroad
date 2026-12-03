@@ -189,7 +189,7 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
         ${restrictedDestId}::uuid,
         ST_SetSRID(ST_MakePoint(76.25, 11.29), 4326)::geography,
         true,
-        'ecological_sensitivity',
+        'wildlife_protection',
         ST_SetSRID(ST_MakePoint(76.20, 11.25), 4326)::geography,
         'Protected Nilambur Buffer',
         'Secret Hamlet Lane 9',
