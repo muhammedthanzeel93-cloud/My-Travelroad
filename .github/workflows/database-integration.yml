@@ -1,0 +1,510 @@
+name: Database & Redis Integration Verification
+
+on:
+  push:
+    branches:
+      - feat/task-12-destination-verification
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: database-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  database-integration:
+    name: PostgreSQL 16 / PostGIS 3.4 & Redis 7 Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: mytravelroad_test
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256
+          POSTGRES_PASSWORD: ci_boot_${{ github.run_id }}_${{ github.run_attempt }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d mytravelroad_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
+          --health-start-period 10s
+
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Checkout repository cleanly
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 20 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+
+      - name: Install project dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client (schema-only local placeholder)
+        env:
+          DATABASE_URL: postgresql://prisma_cli:unused@127.0.0.1:59999/prisma_schema_only
+          DIRECT_URL: postgresql://prisma_cli:unused@127.0.0.1:59999/prisma_schema_only
+        run: npx prisma generate
+
+      - name: Ensure PostgreSQL client tools (psql & pg_isready)
+        run: |
+          set -euo pipefail
+          if ! command -v psql >/dev/null 2>&1 || ! command -v pg_isready >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+          psql --version
+          pg_isready --version
+
+      - name: Wait for services, rotate bootstrap password, and generate masked CI credentials
+        env:
+          INIT_BOOTSTRAP_PW: ci_boot_${{ github.run_id }}_${{ github.run_attempt }}
+        run: |
+          node <<'EOF'
+          const crypto = require("node:crypto");
+          const fs = require("node:fs");
+          const net = require("node:net");
+          const { spawnSync } = require("node:child_process");
+
+          const initPw = process.env.INIT_BOOTSTRAP_PW;
+          if (!initPw) {
+            throw new Error("Missing INIT_BOOTSTRAP_PW");
+          }
+          console.log(`::add-mask::${initPw}`);
+
+          function randomSecret(bytes = 24) {
+            const secret = crypto.randomBytes(bytes).toString("base64url");
+            console.log(`::add-mask::${secret}`);
+            return secret;
+          }
+
+          function sleep(ms) {
+            return new Promise((resolve) => setTimeout(resolve, ms));
+          }
+
+          async function waitForTcp(host, port, label) {
+            for (let attempt = 1; attempt <= 30; attempt += 1) {
+              const ok = await new Promise((resolve) => {
+                const sock = new net.Socket();
+                sock.setTimeout(1000);
+                sock
+                  .once("connect", () => {
+                    sock.destroy();
+                    resolve(true);
+                  })
+                  .once("error", () => {
+                    sock.destroy();
+                    resolve(false);
+                  })
+                  .once("timeout", () => {
+                    sock.destroy();
+                    resolve(false);
+                  })
+                  .connect(port, host);
+              });
+              if (ok) {
+                console.log(`${label} TCP endpoint reachable on ${host}:${port} (attempt ${attempt}).`);
+                return;
+              }
+              await sleep(2000);
+            }
+            throw new Error(`Timed out waiting for ${label} on ${host}:${port}.`);
+          }
+
+          async function verifyRedisPing(host, port) {
+            const response = await new Promise((resolve, reject) => {
+              const sock = new net.Socket();
+              sock.setTimeout(2000);
+              let data = "";
+              sock
+                .once("connect", () => sock.write("*1\r\n$4\r\nPING\r\n"))
+                .on("data", (chunk) => {
+                  data += chunk.toString("utf8");
+                  if (data.includes("\r\n")) {
+                    sock.destroy();
+                    resolve(data.trim());
+                  }
+                })
+                .once("error", reject)
+                .once("timeout", () => reject(new Error("Redis PING timeout")));
+              sock.connect(port, host);
+            });
+            if (response !== "+PONG") {
+              throw new Error(`Unexpected Redis PING response: ${response}`);
+            }
+            console.log("Redis 7 service responded +PONG cleanly.");
+          }
+
+          (async () => {
+            await waitForTcp("127.0.0.1", 5432, "PostgreSQL/PostGIS");
+            await waitForTcp("127.0.0.1", 6379, "Redis");
+            await verifyRedisPing("127.0.0.1", 6379);
+
+            const pgPw = randomSecret(24);
+            const appPw = randomSecret(24);
+            const authPw = randomSecret(24);
+            const adminPw = randomSecret(24);
+            const auditPw = randomSecret(24);
+            const migPw = randomSecret(24);
+            const jwtSecret = randomSecret(36);
+
+            let rotated = false;
+            for (let attempt = 1; attempt <= 20; attempt += 1) {
+              const res = spawnSync(
+                "psql",
+                ["-X", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "5432", "-U", "postgres", "-d", "mytravelroad_test"],
+                {
+                  input: `ALTER ROLE postgres WITH PASSWORD '${pgPw}';\n`,
+                  encoding: "utf8",
+                  env: {
+                    PATH: process.env.PATH,
+                    PGPASSWORD: initPw,
+                    PGSSLMODE: "disable",
+                  },
+                }
+              );
+              if (res.status === 0) {
+                rotated = true;
+                console.log(`Rotated ephemeral CI postgres password on attempt ${attempt}.`);
+                break;
+              }
+              await sleep(2000);
+            }
+            if (!rotated) {
+              throw new Error("Failed to authenticate and rotate bootstrap postgres password in CI.");
+            }
+
+            const urls = {
+              TEST_DATABASE_URL: `postgresql://postgres:${pgPw}@127.0.0.1:5432/mytravelroad_test?schema=public&sslmode=disable`,
+              TEST_APP_DATABASE_URL: `postgresql://app_user_login:${appPw}@127.0.0.1:5432/mytravelroad_test?sslmode=disable`,
+              TEST_AUTH_DATABASE_URL: `postgresql://auth_service_login:${authPw}@127.0.0.1:5432/mytravelroad_test?sslmode=disable`,
+              TEST_ADMIN_DATABASE_URL: `postgresql://admin_service_login:${adminPw}@127.0.0.1:5432/mytravelroad_test?sslmode=disable`,
+              TEST_AUDIT_DATABASE_URL: `postgresql://audit_maintenance_login:${auditPw}@127.0.0.1:5432/mytravelroad_test?sslmode=disable`,
+              TEST_MIGRATION_DATABASE_URL: `postgresql://migration_owner:${migPw}@127.0.0.1:5432/mytravelroad_test?schema=public&sslmode=disable`,
+            };
+
+            for (const urlValue of Object.values(urls)) {
+              console.log(`::add-mask::${urlValue}`);
+            }
+
+            const envPath = process.env.GITHUB_ENV;
+            if (!envPath) {
+              throw new Error("GITHUB_ENV path is missing.");
+            }
+
+            const entries = {
+              NODE_ENV: "test",
+              ALLOW_DESTRUCTIVE_DB_TESTS: "true",
+              JWT_SECRET: jwtSecret,
+              ...urls,
+            };
+
+            const lines = Object.entries(entries).map(([k, v]) => `${k}=${v}`);
+            fs.appendFileSync(envPath, `${lines.join("\n")}\n`, "utf8");
+            console.log("Populated masked ephemeral CI credentials into job environment.");
+          })().catch((err) => {
+            console.error(err instanceof Error ? err.message : String(err));
+            process.exit(1);
+          });
+          EOF
+
+      - name: Verify PostgreSQL 16, PostGIS availability, and isolated database
+        run: |
+          node <<'EOF'
+          const { spawnSync } = require("node:child_process");
+
+          const parsed = new URL(process.env.TEST_DATABASE_URL);
+          const sql = `
+          SELECT 'CREATE DATABASE mytravelroad_test'
+          WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'mytravelroad_test')\\gexec
+          \\connect mytravelroad_test
+          SELECT
+            current_database() AS database_name,
+            current_user AS bootstrap_role,
+            current_setting('server_version') AS server_version;
+          DO $$
+          BEGIN
+            IF current_setting('server_version_num')::int < 160000 THEN
+              RAISE EXCEPTION 'Expected PostgreSQL 16+, got %', current_setting('server_version');
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'postgis') THEN
+              RAISE EXCEPTION 'PostGIS extension is not available on CI PostgreSQL server';
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'uuid-ossp') THEN
+              RAISE EXCEPTION 'uuid-ossp extension is not available on CI PostgreSQL server';
+            END IF;
+          END;
+          $$;
+          SELECT name, default_version
+          FROM pg_available_extensions
+          WHERE name IN ('postgis', 'uuid-ossp')
+          ORDER BY name;
+          `;
+
+          const res = spawnSync(
+            "psql",
+            ["-X", "-v", "ON_ERROR_STOP=1", "-h", parsed.hostname, "-p", parsed.port || "5432", "-U", decodeURIComponent(parsed.username), "-d", "postgres"],
+            {
+              input: sql,
+              stdio: ["pipe", "inherit", "inherit"],
+              env: {
+                PATH: process.env.PATH,
+                PGPASSWORD: decodeURIComponent(parsed.password),
+                PGSSLMODE: "disable",
+              },
+            }
+          );
+          process.exit(res.status ?? 1);
+          EOF
+
+      - name: Apply all Prisma migrations to isolated CI database
+        env:
+          DATABASE_URL: ${{ env.TEST_DATABASE_URL }}
+          DIRECT_URL: ${{ env.TEST_DATABASE_URL }}
+        run: |
+          set -euo pipefail
+          npx prisma migrate deploy
+          npx prisma migrate status
+
+      - name: Provision random passwords onto migrated LOGIN roles via stdin
+        run: |
+          node <<'EOF'
+          const { spawnSync } = require("node:child_process");
+
+          const roleSpecs = [
+            ["app_user_login", "TEST_APP_DATABASE_URL"],
+            ["auth_service_login", "TEST_AUTH_DATABASE_URL"],
+            ["admin_service_login", "TEST_ADMIN_DATABASE_URL"],
+            ["audit_maintenance_login", "TEST_AUDIT_DATABASE_URL"],
+            ["migration_owner", "TEST_MIGRATION_DATABASE_URL"],
+          ];
+
+          const bootstrapUrl = new URL(process.env.TEST_DATABASE_URL);
+          const alterStatements = [];
+          for (const [role, envVar] of roleSpecs) {
+            const parsedRole = new URL(process.env[envVar]);
+            const pw = decodeURIComponent(parsedRole.password);
+            if (!pw || !/^[A-Za-z0-9_-]{32,64}$/.test(pw)) {
+              throw new Error(`Invalid generated password format for ${role}`);
+            }
+            alterStatements.push(`ALTER ROLE ${role} WITH PASSWORD '${pw}';`);
+          }
+
+          const sql = ["\\set ON_ERROR_STOP on", "BEGIN;", ...alterStatements, "COMMIT;", ""].join("\n");
+          const res = spawnSync(
+            "psql",
+            ["-X", "-v", "ON_ERROR_STOP=1", "-h", bootstrapUrl.hostname, "-p", bootstrapUrl.port || "5432", "-U", decodeURIComponent(bootstrapUrl.username), "-d", "mytravelroad_test"],
+            {
+              input: sql,
+              encoding: "utf8",
+              env: {
+                PATH: process.env.PATH,
+                PGPASSWORD: decodeURIComponent(bootstrapUrl.password),
+                PGSSLMODE: "disable",
+              },
+            }
+          );
+
+          if (res.status !== 0) {
+            console.error(res.stderr || "Role password provisioning failed.");
+            process.exit(res.status ?? 1);
+          }
+          console.log("Provisioned ephemeral CSPRNG passwords onto all 5 LOGIN identities cleanly.");
+          EOF
+
+      - name: Verify applied migrations, objects, roles, and migration_owner ownership
+        id: schema_verify
+        run: |
+          node <<'EOF'
+          const { spawnSync } = require("node:child_process");
+
+          const bootstrapUrl = new URL(process.env.TEST_DATABASE_URL);
+          const sql = `
+          \\set ON_ERROR_STOP on
+          SELECT migration_name, finished_at IS NOT NULL AS applied, rolled_back_at IS NULL AS intact
+          FROM public._prisma_migrations
+          ORDER BY migration_name;
+
+          SELECT extname, extversion
+          FROM pg_extension
+          WHERE extname IN ('uuid-ossp', 'postgis')
+          ORDER BY extname;
+
+          DO $$
+          DECLARE
+            v_migration_count INT;
+            v_obj TEXT;
+            v_expected_tables TEXT[] := ARRAY[
+              'accounts', 'account_security_credentials', 'tourist_profiles',
+              'destination_categories', 'destinations', 'destination_secondary_categories',
+              'destination_locations', 'destination_media', 'destination_opening_hours',
+              'destination_verifications', 'verification_evidence', 'verification_records',
+              'saved_destinations', 'audit_logs', 'audit_log_telemetry'
+            ];
+            v_expected_views TEXT[] := ARRAY['v_public_destination_locations', 'v_domain_audit_logs'];
+            v_expected_funcs TEXT[] := ARRAY[
+              'trg_protect_system_account',
+              'trg_prevent_system_account_child_records',
+              'trg_reject_system_type_with_children',
+              'trg_prevent_audit_log_mutation'
+            ];
+            v_expected_roles TEXT[] := ARRAY[
+              'app_user', 'auth_service_role', 'admin_service_role', 'audit_maintenance_role',
+              'app_user_login', 'auth_service_login', 'admin_service_login', 'audit_maintenance_login',
+              'migration_owner'
+            ];
+          BEGIN
+            SELECT COUNT(*) INTO v_migration_count
+            FROM public._prisma_migrations
+            WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL;
+            IF v_migration_count <> 6 THEN
+              RAISE EXCEPTION 'Expected 6 cleanly applied Prisma migrations, found %', v_migration_count;
+            END IF;
+
+            IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'postgis')
+               OR NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'uuid-ossp') THEN
+              RAISE EXCEPTION 'Required extensions (postgis, uuid-ossp) missing after migrations.';
+            END IF;
+
+            FOREACH v_obj IN ARRAY v_expected_roles LOOP
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_obj) THEN
+                RAISE EXCEPTION 'Missing expected PostgreSQL role: %', v_obj;
+              END IF;
+            END LOOP;
+
+            FOREACH v_obj IN ARRAY v_expected_tables LOOP
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_tables
+                WHERE schemaname = 'public' AND tablename = v_obj AND tableowner = 'migration_owner'
+              ) THEN
+                RAISE EXCEPTION 'Table public.% missing or not owned by migration_owner.', v_obj;
+              END IF;
+            END LOOP;
+
+            IF EXISTS (
+              SELECT 1 FROM pg_tables
+              WHERE schemaname = 'public' AND tablename = '_prisma_migrations' AND tableowner <> 'migration_owner'
+            ) THEN
+              RAISE EXCEPTION '_prisma_migrations must be owned by migration_owner.';
+            END IF;
+
+            FOREACH v_obj IN ARRAY v_expected_views LOOP
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_views
+                WHERE schemaname = 'public' AND viewname = v_obj AND viewowner = 'migration_owner'
+              ) THEN
+                RAISE EXCEPTION 'View public.% missing or not owned by migration_owner.', v_obj;
+              END IF;
+            END LOOP;
+
+            FOREACH v_obj IN ARRAY v_expected_funcs LOOP
+              IF NOT EXISTS (
+                SELECT 1 FROM pg_proc p
+                JOIN pg_namespace n ON n.oid = p.pronamespace
+                JOIN pg_roles r ON r.oid = p.proowner
+                WHERE n.nspname = 'public' AND p.proname = v_obj AND r.rolname = 'migration_owner'
+              ) THEN
+                RAISE EXCEPTION 'Trigger function public.%() missing or not owned by migration_owner.', v_obj;
+              END IF;
+            END LOOP;
+
+            IF NOT has_schema_privilege('migration_owner', 'public', 'USAGE')
+               OR NOT has_schema_privilege('migration_owner', 'public', 'CREATE') THEN
+              RAISE EXCEPTION 'migration_owner missing USAGE or CREATE on schema public.';
+            END IF;
+
+            IF has_schema_privilege('PUBLIC', 'public', 'CREATE') THEN
+              RAISE EXCEPTION 'PUBLIC still holds CREATE on schema public.';
+            END IF;
+          END;
+          $$;
+          `;
+
+          const res = spawnSync(
+            "psql",
+            ["-X", "-v", "ON_ERROR_STOP=1", "-h", bootstrapUrl.hostname, "-p", bootstrapUrl.port || "5432", "-U", decodeURIComponent(bootstrapUrl.username), "-d", "mytravelroad_test"],
+            {
+              input: sql,
+              stdio: ["pipe", "inherit", "inherit"],
+              env: {
+                PATH: process.env.PATH,
+                PGPASSWORD: decodeURIComponent(bootstrapUrl.password),
+                PGSSLMODE: "disable",
+              },
+            }
+          );
+          process.exit(res.status ?? 1);
+          EOF
+
+      - name: Run offline schema, TypeScript, lint, PostGIS helper, and SQL runner unit checks
+        env:
+          DATABASE_URL: postgresql://prisma_cli:unused@127.0.0.1:59999/prisma_schema_only
+          DIRECT_URL: postgresql://prisma_cli:unused@127.0.0.1:59999/prisma_schema_only
+        run: |
+          set -euo pipefail
+          npx prisma validate
+          npx tsc --noEmit --incremental false
+          npm run lint
+          npm run test:db
+          npx vitest run tests/server/sql-verification-runner.unit.test.ts
+
+      - name: Run SQL catalog, 5 real LOGIN role sessions, and migration_owner DDL verification
+        id: sql_suite
+        if: steps.schema_verify.outcome == 'success'
+        env:
+          DATABASE_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
+          DIRECT_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
+        run: npm run test:sql
+
+      - name: Run PostgreSQL/PostGIS Vitest integration suite (isolated CI DB + CI Redis DB 0)
+        id: pg_suite
+        if: steps.schema_verify.outcome == 'success' && !cancelled()
+        env:
+          DATABASE_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
+          DIRECT_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
+        run: npm run test:integration:pg
+
+      - name: Run Redis integration suite (strict isolated DB 15, zero DB 0 / FLUSHALL)
+        id: redis_suite
+        if: steps.schema_verify.outcome == 'success' && !cancelled()
+        env:
+          USE_REAL_REDIS: "true"
+          TEST_REDIS_DB: "15"
+          DATABASE_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
+          DIRECT_URL: postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test
+        run: npm run test:integration:redis
+
+      - name: Publish non-secret verification summary
+        if: always()
+        run: |
+          {
+            echo "### Database & Redis Integration Summary";
+            echo "- Schema & Ownership Verification: \`${{ steps.schema_verify.outcome }}\`";
+            echo "- Multi-LOGIN SQL Suite (\`npm run test:sql\`): \`${{ steps.sql_suite.outcome }}\`";
+            echo "- PostgreSQL/PostGIS Integration (\`npm run test:integration:pg\`): \`${{ steps.pg_suite.outcome }}\`";
+            echo "- Redis Integration (\`npm run test:integration:redis\`, DB 15): \`${{ steps.redis_suite.outcome }}\`";
+          } >> "$GITHUB_STEP_SUMMARY"
