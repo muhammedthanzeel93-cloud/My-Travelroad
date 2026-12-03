@@ -33,6 +33,7 @@ export interface AppOptions {
   readinessTimeoutMs?: number;
   dbReadinessTimeoutMs?: number;
   redisReadinessTimeoutMs?: number;
+  isShuttingDown?: () => boolean;
   trustProxy?: boolean | number | string;
 }
 
@@ -94,6 +95,7 @@ export function createApp(options: AppOptions): Express {
       readinessTimeoutMs: options.readinessTimeoutMs,
       dbTimeoutMs: options.dbReadinessTimeoutMs,
       redisTimeoutMs: options.redisReadinessTimeoutMs,
+      isShuttingDown: options.isShuttingDown,
     })
   );
 
@@ -110,6 +112,7 @@ export function createApp(options: AppOptions): Express {
       readinessTimeoutMs: options.readinessTimeoutMs,
       dbReadinessTimeoutMs: options.dbReadinessTimeoutMs,
       redisReadinessTimeoutMs: options.redisReadinessTimeoutMs,
+      isShuttingDown: options.isShuttingDown,
     })
   );
 

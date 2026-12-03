@@ -31,6 +31,7 @@ export interface HealthRouterOptions {
   readinessTimeoutMs?: number;
   dbTimeoutMs?: number;
   redisTimeoutMs?: number;
+  isShuttingDown?: () => boolean;
 }
 
 function sendReadinessUnavailable(
@@ -77,6 +78,7 @@ export function createHealthRouter(options: HealthRouterOptions): Router {
       : baseTimeoutMs;
 
   const checkRedis = Boolean(options?.includeRedisProbe);
+  const isShuttingDown = options?.isShuttingDown;
   const sessionStore: ReadinessPingableStore | undefined = checkRedis
     ? (options?.sessionStore ?? new RedisSessionStore())
     : undefined;
@@ -118,6 +120,19 @@ export function createHealthRouter(options: HealthRouterOptions): Router {
   router.get("/ready", async (req: Request, res: Response) => {
     const requestId = req.id || "unknown";
     const timestamp = new Date().toISOString();
+
+    if (isShuttingDown?.()) {
+      if (req.log) {
+        req.log.warn({ requestId }, "Readiness probe rejected because server is shutting down");
+      }
+      sendReadinessUnavailable(
+        res,
+        requestId,
+        timestamp,
+        "Server is shutting down"
+      );
+      return;
+    }
 
     const dbTargets = [
       { label: "app_db", client: prismaClient },

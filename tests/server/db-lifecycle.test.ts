@@ -11,6 +11,7 @@ import {
   checkPostgisHealth,
   connectDatabase,
   disconnectDatabase,
+  hasActiveRuntimeClients,
   prisma as defaultPublicSingleton,
 } from "../../src/lib/db";
 import { DatabaseConfigurationError } from "../../src/lib/runtime-clients";
@@ -104,7 +105,9 @@ describe("Production Database Role Pool Isolation Guard", () => {
     expect(clients.identities.app.rolsuper).toBe(false);
     expect(clients.identities.auth.currentUser).toBe("auth_service_login");
     expect(clients.identities.admin.currentUser).toBe("admin_service_login");
+    expect(hasActiveRuntimeClients()).toBe(true);
     await disconnectDatabase();
+    expect(hasActiveRuntimeClients()).toBe(false);
   });
 
   it("throws in production when DATABASE_AUTH_URL, DATABASE_ADMIN_URL, or DIRECT_URL is missing", () => {

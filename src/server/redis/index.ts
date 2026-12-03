@@ -4,5 +4,13 @@
 
 export * from "./redis.types";
 export * from "./lua-scripts";
-export { createRedisClient, getRedisClient, disconnectRedis } from "./redis.client";
+export {
+  DEFAULT_REDIS_DISCONNECT_TIMEOUT_MS,
+  createRedisClient,
+  getRedisClient,
+  getActiveSingletonRedisClient,
+  disconnectRedisClient,
+  disconnectRedis,
+  type RedisDisconnectOptions,
+} from "./redis.client";
 export { RedisSessionStore } from "./session.store";

@@ -7,7 +7,13 @@
  */
 
 import { Redis as RedisInstance } from "ioredis";
-import { getRedisClient } from "./redis.client";
+import {
+  disconnectRedis,
+  disconnectRedisClient,
+  getActiveSingletonRedisClient,
+  getRedisClient,
+  type RedisDisconnectOptions,
+} from "./redis.client";
 import {
   SESSION_TTL_SECONDS,
   TOMBSTONE_TTL_SECONDS,
@@ -69,6 +75,24 @@ export class RedisSessionStore {
 
   constructor(customClient?: RedisInstance) {
     this.client = customClient ?? getRedisClient();
+  }
+
+  /**
+   * Returns the underlying Redis client bound to this session store.
+   */
+  public getClient(): RedisInstance {
+    return this.client;
+  }
+
+  /**
+   * Closes the Redis client owned by this session store within bounded time.
+   */
+  public async close(options: RedisDisconnectOptions = {}): Promise<void> {
+    if (this.client === getActiveSingletonRedisClient()) {
+      await disconnectRedis(options);
+      return;
+    }
+    await disconnectRedisClient(this.client, options);
   }
 
   // Key naming helpers with explicit {familyId} hash tags for Redis Cluster single-slot guarantees

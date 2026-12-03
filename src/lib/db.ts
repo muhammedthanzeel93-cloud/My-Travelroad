@@ -19,6 +19,7 @@ import {
   probePostgresReadiness,
   runWithBoundedTimeout,
 } from "./readiness";
+import { raceWithTimeout } from "./timeout";
 
 export { DatabaseConfigurationError };
 
@@ -100,16 +101,59 @@ export const db = prisma;
 
 let activeRuntimeClients: ConnectedRuntimeClients | null = null;
 
+/**
+ * Returns whether connectDatabase() currently holds active runtime clients.
+ */
+export function hasActiveRuntimeClients(): boolean {
+  return activeRuntimeClients !== null;
+}
+
 function getUniqueActiveClients(): PrismaClient[] {
   const targets: Array<PrismaClient | undefined> = activeRuntimeClients
     ? [
         activeRuntimeClients.appPrisma,
         activeRuntimeClients.authPrisma,
         activeRuntimeClients.adminPrisma,
-        prisma,
       ]
     : [prisma, authPrisma, adminPrisma];
   return Array.from(new Set(targets.filter((c): c is PrismaClient => Boolean(c))));
+}
+
+async function disconnectSingleClient(
+  client: PrismaClient,
+  timeoutMs?: number
+): Promise<void> {
+  if (timeoutMs !== undefined) {
+    await raceWithTimeout(
+      () => client.$disconnect(),
+      timeoutMs,
+      () => new Error(`PostgreSQL client disconnect timed out after ${timeoutMs}ms`)
+    );
+    return;
+  }
+  await client.$disconnect();
+}
+
+async function disconnectUniqueClients(
+  targets: PrismaClient[],
+  timeoutMs?: number
+): Promise<string[]> {
+  const uniqueTargets = Array.from(new Set(targets));
+  if (uniqueTargets.length === 0) {
+    return [];
+  }
+  const results = await Promise.allSettled(
+    uniqueTargets.map((client) => disconnectSingleClient(client, timeoutMs))
+  );
+  const errors: string[] = [];
+  for (const result of results) {
+    if (result.status === "rejected") {
+      const raw =
+        result.reason instanceof Error ? result.reason.message : String(result.reason);
+      errors.push(sanitizeUrlSecrets(raw));
+    }
+  }
+  return errors;
 }
 
 /**
@@ -314,26 +358,28 @@ export async function connectDatabase(
   const makeClient = options.clientFactory ?? createPrismaClient;
   const executor = options.identityExecutor ?? queryPostgresRoleIdentity;
 
-  const appPrisma = makeClient(sourceEnv.DATABASE_URL!.trim());
-  const authClient = makeClient(sourceEnv.DATABASE_AUTH_URL!.trim());
-  const adminClient = makeClient(sourceEnv.DATABASE_ADMIN_URL!.trim());
-
-  if (
-    Object.is(appPrisma, authClient) ||
-    Object.is(appPrisma, adminClient) ||
-    Object.is(authClient, adminClient)
-  ) {
-    await Promise.allSettled([
-      appPrisma.$disconnect(),
-      authClient.$disconnect(),
-      adminClient.$disconnect(),
-    ]);
-    throw new DatabaseConfigurationError(
-      "RUNTIME DATABASE CONFIGURATION ERROR: Runtime Prisma clients must be distinct instances."
-    );
-  }
+  const createdClients: PrismaClient[] = [];
 
   try {
+    const appPrisma = makeClient(sourceEnv.DATABASE_URL!.trim());
+    createdClients.push(appPrisma);
+
+    const authClient = makeClient(sourceEnv.DATABASE_AUTH_URL!.trim());
+    createdClients.push(authClient);
+
+    const adminClient = makeClient(sourceEnv.DATABASE_ADMIN_URL!.trim());
+    createdClients.push(adminClient);
+
+    if (
+      Object.is(appPrisma, authClient) ||
+      Object.is(appPrisma, adminClient) ||
+      Object.is(authClient, adminClient)
+    ) {
+      throw new DatabaseConfigurationError(
+        "RUNTIME DATABASE CONFIGURATION ERROR: Runtime Prisma clients must be distinct instances."
+      );
+    }
+
     await Promise.all([
       appPrisma.$connect(),
       authClient.$connect(),
@@ -371,11 +417,7 @@ export async function connectDatabase(
     return connected;
   } catch (err) {
     activeRuntimeClients = null;
-    await Promise.allSettled([
-      appPrisma.$disconnect(),
-      authClient.$disconnect(),
-      adminClient.$disconnect(),
-    ]);
+    await disconnectUniqueClients(createdClients);
     if (err instanceof DatabaseConfigurationError) {
       throw new DatabaseConfigurationError(sanitizeUrlSecrets(err.message));
     }
@@ -386,13 +428,43 @@ export async function connectDatabase(
   }
 }
 
+export interface DisconnectDatabaseOptions {
+  timeoutMs?: number;
+}
+
 /**
- * Gracefully disconnects all active role-separated Prisma Clients and closes pools.
+ * Gracefully disconnects active role-separated Prisma Clients strictly once per instance
+ * and resets the active runtime client registry, surfacing any disconnect errors cleanly.
  */
-export async function disconnectDatabase(): Promise<void> {
-  const targets = getUniqueActiveClients();
-  activeRuntimeClients = null;
-  await Promise.allSettled(targets.map((client) => client.$disconnect()));
+export async function disconnectDatabase(
+  explicitClients?: Pick<ConnectedRuntimeClients, "appPrisma" | "authPrisma" | "adminPrisma">,
+  options: DisconnectDatabaseOptions = {}
+): Promise<void> {
+  const targets = explicitClients
+    ? [
+        explicitClients.appPrisma,
+        explicitClients.authPrisma,
+        explicitClients.adminPrisma,
+      ].filter((c): c is PrismaClient => Boolean(c))
+    : getUniqueActiveClients();
+
+  if (
+    !explicitClients ||
+    (activeRuntimeClients &&
+      (Object.is(explicitClients, activeRuntimeClients) ||
+        Object.is(explicitClients.appPrisma, activeRuntimeClients.appPrisma) ||
+        Object.is(explicitClients.authPrisma, activeRuntimeClients.authPrisma) ||
+        Object.is(explicitClients.adminPrisma, activeRuntimeClients.adminPrisma)))
+  ) {
+    activeRuntimeClients = null;
+  }
+
+  const disconnectErrors = await disconnectUniqueClients(targets, options.timeoutMs);
+  if (disconnectErrors.length > 0) {
+    throw new Error(
+      `PostgreSQL disconnect failed (${disconnectErrors.length} error(s)): ${disconnectErrors.join("; ")}`
+    );
+  }
 }
 
 export interface DatabaseHealthCheckOptions {

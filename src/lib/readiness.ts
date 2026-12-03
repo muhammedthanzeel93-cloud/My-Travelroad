@@ -10,6 +10,7 @@ import {
   assertNotDefaultSingleton,
   assertValidPrismaClient,
 } from "./runtime-clients";
+import { raceWithTimeout } from "./timeout";
 
 export const DEFAULT_READINESS_PROBE_TIMEOUT_MS = 3000;
 export const MIN_READINESS_PROBE_TIMEOUT_MS = 100;
@@ -72,31 +73,11 @@ export async function runWithBoundedTimeout<T>(
   operation: () => Promise<T>
 ): Promise<T> {
   const boundedMs = parseReadinessTimeoutMs(timeoutMs, probeLabel);
-
-  let operationPromise: Promise<T>;
-  try {
-    operationPromise = Promise.resolve(operation());
-  } catch (syncError) {
-    operationPromise = Promise.reject(syncError);
-  }
-  // Attach no-op catch handler before racing so late rejections after timeout expiry never go unhandled.
-  operationPromise.catch(() => {});
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(new ReadinessProbeTimeoutError(probeLabel, boundedMs));
-    }, boundedMs);
-    timer.unref?.();
-  });
-
-  try {
-    return await Promise.race([operationPromise, timeoutPromise]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
-  }
+  return raceWithTimeout(
+    operation,
+    boundedMs,
+    () => new ReadinessProbeTimeoutError(probeLabel, boundedMs)
+  );
 }
 
 /**

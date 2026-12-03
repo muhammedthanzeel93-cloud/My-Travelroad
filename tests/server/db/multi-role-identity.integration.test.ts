@@ -752,9 +752,11 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
     }
 
     // Valid multi-role startup verifies live non-superuser identities and serves public/auth/admin routes strictly
+    const bootedRedisSetup = await createIsolatedTestRedisClient();
+    const bootedSessionStore = new RedisSessionStore(bootedRedisSetup.redis);
     const booted = await bootstrap({
       env: validBootEnv,
-      sessionStore,
+      sessionStore: bootedSessionStore,
       port: 0,
       exitOnFailure: false,
       registerSignalHandlers: false,
@@ -805,13 +807,22 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       expect(postgisStatus.available).toBe(true);
       expect(typeof postgisStatus.version).toBe("string");
     } finally {
-      await booted.close();
+      const closeRes = await booted.close();
+      expect(closeRes.ok).toBe(true);
+      expect(closeRes.exitCode).toBe(0);
+      expect(closeRes.httpClosed).toBe(true);
+      expect(closeRes.databaseClosed).toBe(true);
+      expect(closeRes.redisClosed).toBe(true);
+      await bootedRedisSetup.redis.quit().catch(() => bootedRedisSetup.redis.disconnect());
     }
 
-    // Live bootstrapped server with required Redis DB 15 checks all 3 PG pools + Redis on both health endpoints
+    // Live bootstrapped server with isolated Redis DB 15 checks all 3 PG pools + Redis on both health endpoints
+    // and proves booted.close() cleanly closes PG + injected Redis client with repeated close() idempotency
+    const isolatedRedisSetup = await createIsolatedTestRedisClient();
+    const isolatedSessionStore = new RedisSessionStore(isolatedRedisSetup.redis);
     const redisBooted = await bootstrap({
       env: validBootEnv,
-      sessionStore,
+      sessionStore: isolatedSessionStore,
       includeRedisReadinessProbe: true,
       port: 0,
       exitOnFailure: false,
@@ -827,7 +838,21 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
         });
       }
     } finally {
-      await redisBooted.close();
+      const [close1, close2] = await Promise.all([
+        redisBooted.close(),
+        redisBooted.close(),
+      ]);
+      expect(close1).toEqual(close2);
+      expect(close1).toMatchObject({
+        ok: true,
+        exitCode: 0,
+        httpClosed: true,
+        httpForced: false,
+        databaseClosed: true,
+        redisClosed: true,
+        errors: [],
+      });
+      await isolatedRedisSetup.redis.quit().catch(() => isolatedRedisSetup.redis.disconnect());
     }
 
     // Degraded live PostgreSQL auth or admin pool must return 503 even when app_user_login is healthy

@@ -22,6 +22,7 @@ export interface ApiRouterOptions {
   readinessTimeoutMs?: number;
   dbReadinessTimeoutMs?: number;
   redisReadinessTimeoutMs?: number;
+  isShuttingDown?: () => boolean;
 }
 
 export function createApiRouter(options: ApiRouterOptions): Router {
@@ -46,6 +47,7 @@ export function createApiRouter(options: ApiRouterOptions): Router {
       readinessTimeoutMs: options.readinessTimeoutMs,
       dbTimeoutMs: options.dbReadinessTimeoutMs,
       redisTimeoutMs: options.redisReadinessTimeoutMs,
+      isShuttingDown: options.isShuttingDown,
     })
   );
 

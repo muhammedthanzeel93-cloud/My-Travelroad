@@ -6,6 +6,13 @@
 
 import Redis, { Redis as RedisInstance, RedisOptions } from "ioredis";
 import { env } from "../../config/env";
+import { raceWithTimeout } from "../../lib/timeout";
+
+export const DEFAULT_REDIS_DISCONNECT_TIMEOUT_MS = 2000;
+
+export interface RedisDisconnectOptions {
+  timeoutMs?: number;
+}
 
 let singletonRedisClient: RedisInstance | null = null;
 
@@ -95,16 +102,76 @@ export function getRedisClient(): RedisInstance {
 }
 
 /**
- * Gracefully disconnects the shared singleton Redis client.
+ * Returns the active singleton Redis client reference, if initialized.
  */
-export async function disconnectRedis(): Promise<void> {
-  if (singletonRedisClient) {
+export function getActiveSingletonRedisClient(): RedisInstance | null {
+  return singletonRedisClient;
+}
+
+/**
+ * Closes a specific Redis client gracefully via bounded quit(), falling back
+ * to disconnect() if quit() times out or rejects, while rethrowing any failure.
+ */
+export async function disconnectRedisClient(
+  client: RedisInstance | null | undefined,
+  options: RedisDisconnectOptions = {}
+): Promise<void> {
+  if (!client || client.status === "end") {
+    return;
+  }
+
+  const timeoutMs = options.timeoutMs ?? DEFAULT_REDIS_DISCONNECT_TIMEOUT_MS;
+
+  if (client.status === "wait" && typeof client.disconnect === "function") {
+    client.disconnect();
+    return;
+  }
+
+  let gracefulError: unknown = null;
+  if (typeof client.quit === "function") {
     try {
-      await singletonRedisClient.quit();
-    } catch {
-      singletonRedisClient.disconnect();
-    } finally {
-      singletonRedisClient = null;
+      await raceWithTimeout(
+        () => Promise.resolve(client.quit()),
+        timeoutMs,
+        () => new Error(`Redis graceful quit timed out after ${timeoutMs}ms`)
+      );
+      return;
+    } catch (err) {
+      gracefulError = err;
     }
   }
+
+  let fallbackError: unknown = null;
+  if (typeof client.disconnect === "function") {
+    try {
+      client.disconnect();
+    } catch (err) {
+      fallbackError = err;
+    }
+  }
+
+  if (gracefulError !== null) {
+    throw gracefulError instanceof Error
+      ? gracefulError
+      : new Error(String(gracefulError));
+  }
+  if (fallbackError !== null) {
+    throw fallbackError instanceof Error
+      ? fallbackError
+      : new Error(String(fallbackError));
+  }
+}
+
+/**
+ * Gracefully disconnects the shared singleton Redis client.
+ */
+export async function disconnectRedis(
+  options: RedisDisconnectOptions = {}
+): Promise<void> {
+  const target = singletonRedisClient;
+  singletonRedisClient = null;
+  if (!target) {
+    return;
+  }
+  await disconnectRedisClient(target, options);
 }
