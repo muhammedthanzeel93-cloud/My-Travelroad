@@ -704,10 +704,20 @@ export async function runBootstrapMigrationSequence(
       `\\set QUIET on
 \\pset tuples_only on
 \\pset format unaligned
-SELECT '__PRE_COUNT__:' || CASE
-  WHEN to_regclass('public._prisma_migrations') IS NULL THEN 0
-  ELSE (SELECT COUNT(*) FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL)
+DO $$
+DECLARE
+  v_count INT := 0;
+BEGIN
+  IF to_regclass('public._prisma_migrations') IS NOT NULL THEN
+    EXECUTE 'SELECT COUNT(*) FROM public._prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL'
+    INTO v_count;
+  END IF;
+  IF v_count <> 0 THEN
+    RAISE EXCEPTION 'Bootstrap sequence requires a clean database with 0 applied migrations; found %', v_count;
+  END IF;
 END;
+$$;
+SELECT '__PRE_COUNT__:0';
 `,
       env,
       options.psqlBin,
@@ -1087,7 +1097,7 @@ $$;
         runtimeDeployRes,
         secrets,
         "Runtime app_user_login Prisma migrate deploy",
-        [/permission denied/i, /42501/, /P3018/, /P1010/]
+        [/permission denied/i, /denied access/i, /42501/, /P3018/, /P1010/]
       );
     }
 
