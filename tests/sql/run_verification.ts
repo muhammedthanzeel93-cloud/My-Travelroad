@@ -100,7 +100,7 @@ const ROLE_ENV_REQUIREMENTS = [
   { key: "migrationOwner", envVar: "TEST_MIGRATION_DATABASE_URL", expectedUser: "migration_owner" },
 ] as const;
 
-const ALLOWED_OS_ENV_KEYS_UPPER = new Set<string>([
+export const ALLOWED_OS_ENV_KEYS_UPPER = new Set<string>([
   "PATH",
   "HOME",
   "TMPDIR",
@@ -130,7 +130,7 @@ const ALLOWED_OS_ENV_KEYS_UPPER = new Set<string>([
   "PROCESSOR_ARCHITECTURE",
 ]);
 
-const ALLOWED_LIBPQ_CLIENT_ENV_KEYS = new Set<string>([
+export const ALLOWED_LIBPQ_CLIENT_ENV_KEYS = new Set<string>([
   "PGPASSFILE",
   "PGSSLROOTCERT",
   "PGSSLCERT",
@@ -146,6 +146,28 @@ const ALLOWED_LIBPQ_CLIENT_ENV_KEYS = new Set<string>([
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
 ]);
+
+export function copyAllowlistedEnv(
+  baseEnv: SqlEnv,
+  allowedExtraKeys?: ReadonlySet<string>
+): NodeJS.ProcessEnv {
+  const childEnv: SqlEnv = {};
+
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined || value === "") {
+      continue;
+    }
+
+    if (
+      ALLOWED_OS_ENV_KEYS_UPPER.has(key.toUpperCase()) ||
+      (allowedExtraKeys && allowedExtraKeys.has(key))
+    ) {
+      childEnv[key] = value;
+    }
+  }
+
+  return childEnv as NodeJS.ProcessEnv;
+}
 
 export function parseCliMode(argv: string[]): SqlVerificationMode {
   let mode: SqlVerificationMode = "all";
@@ -185,7 +207,7 @@ export function parseCliMode(argv: string[]): SqlVerificationMode {
   return mode;
 }
 
-function parseAndValidateTestTarget(
+export function parseAndValidateTestTarget(
   envVarName: string,
   rawUrl: string | undefined,
   env: SqlEnv,
@@ -318,20 +340,7 @@ export function buildSafeChildEnv(
   target: PsqlTarget,
   baseEnv: SqlEnv = process.env
 ): NodeJS.ProcessEnv {
-  const childEnv: SqlEnv = {};
-
-  for (const [key, value] of Object.entries(baseEnv)) {
-    if (value === undefined || value === "") {
-      continue;
-    }
-
-    if (
-      ALLOWED_OS_ENV_KEYS_UPPER.has(key.toUpperCase()) ||
-      ALLOWED_LIBPQ_CLIENT_ENV_KEYS.has(key)
-    ) {
-      childEnv[key] = value;
-    }
-  }
+  const childEnv = copyAllowlistedEnv(baseEnv, ALLOWED_LIBPQ_CLIENT_ENV_KEYS);
 
   if (target.password) {
     childEnv.PGPASSWORD = target.password;
@@ -340,7 +349,7 @@ export function buildSafeChildEnv(
     childEnv.PGSSLMODE = target.sslMode;
   }
 
-  return childEnv as NodeJS.ProcessEnv;
+  return childEnv;
 }
 
 export function buildSafePsqlInvocation(

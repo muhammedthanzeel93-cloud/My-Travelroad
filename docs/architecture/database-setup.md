@@ -241,14 +241,22 @@ GRANT USAGE, CREATE ON SCHEMA public TO migration_owner;
 
 ## 7. Migration & Seeding Execution
 
+### Staged Migration Privilege Model (`bootstrap` vs `migration_owner`)
+`prisma/schema.prisma` sets `url = env("DATABASE_URL")` and `directUrl = env("DIRECT_URL")`. On Prisma `5.22.0`, `prisma migrate deploy` and `prisma migrate status` connect strictly via `DIRECT_URL` (`directUrl` takes precedence over `url` in Prisma's `getConfig` / `schema-engine`, though `DATABASE_URL` must remain syntactically defined).
+
+1. **Bootstrap & Ownership Establishment (Phases `000001`–`000006` on a fresh empty database):**
+   - Executed once via bootstrap `postgres` (or DBA pre-provisioning + ownership handoff) because Phase `000001` enables PostgreSQL extensions (`uuid-ossp`, `postgis`), Phase `000003`/`000005` provision the 9 cluster roles (`NOLOGIN` capability groups, runtime `*_login` identities, and `migration_owner` itself), and Phase `000006` hardens `migration_owner` (`NOINHERIT`), grants `USAGE, CREATE ON SCHEMA public`, and transfers ownership of `_prisma_migrations`, all `15` tables, `2` views, and `4` trigger functions to `migration_owner`.
+2. **Ongoing Application Migrations (`000007+`, non-superuser `migration_owner`):**
+   - Once Phase `000006` completes and passwords are provisioned out-of-band, all forward Prisma migrations run exclusively over unpooled `DIRECT_URL` as `migration_owner` (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`) without bootstrap privileges or touching `DATABASE_URL` (`app_user_login`).
+
 ```bash
 # 1. Generate Prisma Client
 npm run db:generate
 
-# 2. Deploy version-controlled migrations
+# 2. Deploy version-controlled migrations (uses DIRECT_URL -> migration_owner post-Phase 6)
 npm run db:migrate
 
-# 3. Seed Root System Account & Baseline Taxonomy
+# 3. Seed Root System Account & Baseline Taxonomy (execute under migration_owner credentials)
 npm run db:seed
 ```
 
@@ -291,11 +299,17 @@ TEST_AUDIT_DATABASE_URL="postgresql://audit_maintenance_login:<password>@127.0.0
 TEST_MIGRATION_DATABASE_URL="postgresql://migration_owner:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
 npm run test:sql:roles
 
-# 4. Separate Vitest PostgreSQL/PostGIS & Redis integration suites
+# 4. Forward Prisma Migrate verification strictly as non-superuser migration_owner
+ALLOW_DESTRUCTIVE_DB_TESTS=true \
+TEST_DATABASE_URL="postgresql://postgres:<password>@127.0.0.1:5432/mytravelroad_test?sslmode=disable" \
+TEST_MIGRATION_DATABASE_URL="postgresql://migration_owner:<password>@127.0.0.1:5432/mytravelroad_test?schema=public&sslmode=disable" \
+npm run test:sql:migrations
+
+# 5. Separate Vitest PostgreSQL/PostGIS & Redis integration suites
 npm run test:integration:pg
 npm run test:integration:redis
 
-# 5. Direct single-session psql run (fail-closed if session cannot switch all 5 LOGIN identities)
+# 6. Direct single-session psql run (fail-closed if session cannot switch all 5 LOGIN identities)
 psql -X -v ON_ERROR_STOP=1 -U postgres -d mytravelroad_test -f tests/sql/verification_tests.sql
 ```
 
