@@ -73,9 +73,16 @@ describe("Production Runtime Database Client Wiring & Fail-Closed Enforcement (T
       const authClient = makeMockPrismaClient("auth");
       const adminClient = makeMockPrismaClient("admin");
 
-      // Public destination & health routers strictly require prismaClient
+      // Public destination & health routers strictly require explicit role clients
       expect(() => createDestinationRouter({} as any)).toThrow(/prismaClient/);
       expect(() => createHealthRouter({} as any)).toThrow(/prismaClient/);
+      expect(() => createHealthRouter(appClient as any)).toThrow(/prismaClient/);
+      expect(() =>
+        createHealthRouter({ prismaClient: appClient, authPrismaClient: authClient } as any)
+      ).toThrow(/adminPrismaClient/);
+      expect(() =>
+        createHealthRouter({ prismaClient: appClient, adminPrismaClient: adminClient } as any)
+      ).toThrow(/authPrismaClient/);
 
       // Auth router rejects omitted authPrismaClient and rejects primary prismaClient substitution
       expect(() => createAuthRouter({} as any)).toThrow(/authPrismaClient/);
@@ -197,6 +204,14 @@ describe("Production Runtime Database Client Wiring & Fail-Closed Enforcement (T
       expect(() => createAuthenticateMiddleware(defaultPublicSingleton)).toThrow(
         /Default public Prisma singleton/
       );
+
+      expect(() =>
+        createHealthRouter({
+          prismaClient: defaultPublicSingleton,
+          authPrismaClient: distinctAuth,
+          adminPrismaClient: distinctAdmin,
+        })
+      ).toThrow(/Default public Prisma singleton/);
     });
 
     it("does not leak database identities or role names in /health or /health/ready responses", async () => {
@@ -235,6 +250,17 @@ describe("Production Runtime Database Client Wiring & Fail-Closed Enforcement (T
       expect(errJson).not.toContain("SecretPass_789");
       expect(errJson).not.toContain("app_user_login");
       expect(errJson).not.toContain("db.example.com");
+
+      const failingAuthApp = createApp({
+        prismaClient: appClient,
+        authPrismaClient: {
+          $queryRaw: vi.fn().mockRejectedValue(new Error("auth_service_login AuthSecret_321 failed")),
+        } as unknown as PrismaClient,
+        adminPrismaClient: adminClient,
+      });
+      const authFailRes = await request(failingAuthApp).get("/api/v1/health/ready").expect(503);
+      expect(JSON.stringify(authFailRes.body)).not.toContain("AuthSecret_321");
+      expect(JSON.stringify(authFailRes.body)).not.toContain("auth_service_login");
     });
   });
 

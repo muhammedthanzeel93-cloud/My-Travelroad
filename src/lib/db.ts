@@ -8,8 +8,17 @@ import {
 } from "../config/postgres-url";
 import {
   DatabaseConfigurationError,
+  assertNotDefaultSingleton,
+  assertValidPrismaClient,
   registerDefaultPublicPrismaSingleton,
+  registerModulePrismaSingleton,
 } from "./runtime-clients";
+import {
+  DEFAULT_READINESS_PROBE_TIMEOUT_MS,
+  parseReadinessTimeoutMs,
+  probePostgresReadiness,
+  runWithBoundedTimeout,
+} from "./readiness";
 
 export { DatabaseConfigurationError };
 
@@ -78,12 +87,14 @@ export const authPrisma: PrismaClient | undefined = resolveDistinctRolePrismaCli
   process.env.DATABASE_URL,
   "authPrisma"
 );
+registerModulePrismaSingleton(authPrisma);
 
 export const adminPrisma: PrismaClient | undefined = resolveDistinctRolePrismaClient(
   process.env.DATABASE_ADMIN_URL,
   process.env.DATABASE_URL,
   "adminPrisma"
 );
+registerModulePrismaSingleton(adminPrisma);
 
 export const db = prisma;
 
@@ -384,31 +395,103 @@ export async function disconnectDatabase(): Promise<void> {
   await Promise.allSettled(targets.map((client) => client.$disconnect()));
 }
 
-/**
- * Executes a lightweight readiness probe (SELECT 1) against PostgreSQL.
- * Returns true if connected, false otherwise.
- */
-export async function checkDatabaseHealth(
-  clients: PrismaClient[] = getUniqueActiveClients()
-): Promise<boolean> {
-  try {
-    await Promise.all(clients.map((client) => client.$queryRaw`SELECT 1`));
-    return true;
-  } catch {
-    return false;
+export interface DatabaseHealthCheckOptions {
+  timeoutMs?: number;
+}
+
+function resolveExplicitHealthClients(
+  clients:
+    | PrismaClient[]
+    | Pick<ConnectedRuntimeClients, "appPrisma" | "authPrisma" | "adminPrisma">
+): PrismaClient[] {
+  let rawClients: unknown[];
+  if (Array.isArray(clients)) {
+    if (clients.length === 0) {
+      throw new DatabaseConfigurationError(
+        "CONFIGURATION ERROR: checkDatabaseHealth requires a non-empty array of explicit PrismaClient instances."
+      );
+    }
+    rawClients = clients;
+  } else if (
+    clients &&
+    typeof clients === "object" &&
+    ("appPrisma" in clients || "authPrisma" in clients || "adminPrisma" in clients)
+  ) {
+    rawClients = [clients.appPrisma, clients.authPrisma, clients.adminPrisma];
+  } else {
+    throw new DatabaseConfigurationError(
+      "CONFIGURATION ERROR: checkDatabaseHealth requires explicit PrismaClient[] or ConnectedRuntimeClients."
+    );
   }
+
+  const validated = rawClients.map((client, index) => {
+    const label = `clients[${index}]`;
+    const checked = assertValidPrismaClient(
+      client,
+      label,
+      "database health check"
+    );
+    assertNotDefaultSingleton(checked, label, "database health check");
+    return checked;
+  });
+
+  if (new Set(validated).size !== validated.length) {
+    throw new DatabaseConfigurationError(
+      "CONFIGURATION ERROR: checkDatabaseHealth requires distinct PrismaClient instances."
+    );
+  }
+
+  return validated;
 }
 
 /**
- * Probes PostGIS extension availability on the active PostgreSQL connection.
+ * Executes a bounded lightweight readiness probe (SELECT 1) against explicit runtime Prisma clients.
+ * Returns true strictly if every supplied client succeeds within the configured timeout.
+ */
+export async function checkDatabaseHealth(
+  clients:
+    | PrismaClient[]
+    | Pick<ConnectedRuntimeClients, "appPrisma" | "authPrisma" | "adminPrisma">,
+  options: DatabaseHealthCheckOptions = {}
+): Promise<boolean> {
+  const timeoutMs = parseReadinessTimeoutMs(
+    options.timeoutMs ?? DEFAULT_READINESS_PROBE_TIMEOUT_MS,
+    "timeoutMs"
+  );
+  const targets = resolveExplicitHealthClients(clients);
+  const results = await Promise.all(
+    targets.map((client, index) =>
+      probePostgresReadiness(client, `db_pool_${index}`, timeoutMs)
+    )
+  );
+  return results.every((outcome) => outcome.ok);
+}
+
+/**
+ * Probes PostGIS extension availability on an explicit non-singleton PostgreSQL client
+ * with bounded execution time.
  */
 export async function checkPostgisHealth(
-  client: PrismaClient = prisma
+  client: PrismaClient,
+  options: DatabaseHealthCheckOptions = {}
 ): Promise<{ available: boolean; version?: string }> {
+  const timeoutMs = parseReadinessTimeoutMs(
+    options.timeoutMs ?? DEFAULT_READINESS_PROBE_TIMEOUT_MS,
+    "timeoutMs"
+  );
+  const validatedClient = assertValidPrismaClient(
+    client,
+    "client",
+    "PostGIS health check"
+  );
+  assertNotDefaultSingleton(validatedClient, "client", "PostGIS health check");
+
   try {
-    const rows = await client.$queryRaw<Array<{ version: string }>>`
-      SELECT PostGIS_Version() AS version
-    `;
+    const rows = await runWithBoundedTimeout("postgis", timeoutMs, () =>
+      validatedClient.$queryRaw<Array<{ version: string }>>`
+        SELECT PostGIS_Version() AS version
+      `
+    );
     return {
       available: Boolean(rows[0]?.version),
       version: rows[0]?.version,

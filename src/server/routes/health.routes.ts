@@ -5,41 +5,86 @@
 
 import { Router, Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
-import { assertValidPrismaClient } from "../../lib/runtime-clients";
+import { env } from "../../config/env";
 import { sanitizeErrorForLog } from "../../config/logger";
+import {
+  parseReadinessTimeoutMs,
+  probePostgresReadiness,
+  probeRedisReadiness,
+  type ReadinessPingableStore,
+} from "../../lib/readiness";
+import {
+  DatabaseConfigurationError,
+  assertAllNonDefaultSingletons,
+  assertExplicitRuntimeClients,
+} from "../../lib/runtime-clients";
 import { RedisSessionStore } from "../redis/session.store";
 import { ApiSuccessResponse, ApiErrorResponse } from "../types/response.types";
 import { ErrorCode } from "../errors/error-codes";
 
 export interface HealthRouterOptions {
   prismaClient: PrismaClient;
-  sessionStore?: RedisSessionStore;
+  authPrismaClient: PrismaClient;
+  adminPrismaClient: PrismaClient;
+  sessionStore?: ReadinessPingableStore;
   includeRedisProbe?: boolean;
+  readinessTimeoutMs?: number;
+  dbTimeoutMs?: number;
+  redisTimeoutMs?: number;
 }
 
-function isPrismaClientLike(value: unknown): value is PrismaClient {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    typeof (value as { $queryRaw?: unknown }).$queryRaw === "function"
-  );
+function sendReadinessUnavailable(
+  res: Response,
+  requestId: string,
+  timestamp: string,
+  message: string
+): void {
+  const errorResponse: ApiErrorResponse = {
+    success: false,
+    error: {
+      code: ErrorCode.SERVICE_UNAVAILABLE,
+      message,
+      requestId,
+      timestamp,
+    },
+  };
+  res.status(503).json(errorResponse);
 }
 
-export function createHealthRouter(
-  prismaOrOptions: PrismaClient | HealthRouterOptions
-): Router {
-  const resolvedOptions: Partial<HealthRouterOptions> = isPrismaClientLike(prismaOrOptions)
-    ? { prismaClient: prismaOrOptions }
-    : (prismaOrOptions ?? {});
-  const prismaClient = assertValidPrismaClient(
-    resolvedOptions.prismaClient,
-    "prismaClient",
-    "health readiness router (app_user_login)"
+export function createHealthRouter(options: HealthRouterOptions): Router {
+  const { prismaClient, authPrismaClient, adminPrismaClient } =
+    assertExplicitRuntimeClients({
+      prismaClient: options?.prismaClient,
+      authPrismaClient: options?.authPrismaClient,
+      adminPrismaClient: options?.adminPrismaClient,
+    });
+  assertAllNonDefaultSingletons(
+    { prismaClient, authPrismaClient, adminPrismaClient },
+    "health readiness router"
   );
-  const checkRedis = Boolean(resolvedOptions.includeRedisProbe);
-  const sessionStore = checkRedis
-    ? (resolvedOptions.sessionStore ?? new RedisSessionStore())
+
+  const baseTimeoutMs =
+    options?.readinessTimeoutMs !== undefined
+      ? parseReadinessTimeoutMs(options.readinessTimeoutMs, "readinessTimeoutMs")
+      : parseReadinessTimeoutMs(env.READINESS_PROBE_TIMEOUT_MS, "READINESS_PROBE_TIMEOUT_MS");
+  const dbTimeoutMs =
+    options?.dbTimeoutMs !== undefined
+      ? parseReadinessTimeoutMs(options.dbTimeoutMs, "dbTimeoutMs")
+      : baseTimeoutMs;
+  const redisTimeoutMs =
+    options?.redisTimeoutMs !== undefined
+      ? parseReadinessTimeoutMs(options.redisTimeoutMs, "redisTimeoutMs")
+      : baseTimeoutMs;
+
+  const checkRedis = Boolean(options?.includeRedisProbe);
+  const sessionStore: ReadinessPingableStore | undefined = checkRedis
+    ? (options?.sessionStore ?? new RedisSessionStore())
     : undefined;
+  if (checkRedis && (!sessionStore || typeof sessionStore.ping !== "function")) {
+    throw new DatabaseConfigurationError(
+      "CONFIGURATION ERROR: Health readiness router requires a valid sessionStore exposing ping() when includeRedisProbe is enabled."
+    );
+  }
 
   const router = Router();
 
@@ -66,58 +111,76 @@ export function createHealthRouter(
 
   /**
    * GET /health/ready
-   * Readiness probe verifying active database (and optionally Redis) connectivity.
-   * Suppresses connection strings, error messages, and internal traces on failure.
+   * Readiness probe verifying active connectivity across all three runtime PostgreSQL pools
+   * (app, auth, admin) and optionally Redis within bounded execution timeouts.
+   * Suppresses connection strings, role names, internal timeout diagnostics, and traces on failure.
    */
   router.get("/ready", async (req: Request, res: Response) => {
     const requestId = req.id || "unknown";
     const timestamp = new Date().toISOString();
 
-    try {
-      await prismaClient.$queryRaw`SELECT 1`;
-    } catch (err) {
+    const dbTargets = [
+      { label: "app_db", client: prismaClient },
+      { label: "auth_db", client: authPrismaClient },
+      { label: "admin_db", client: adminPrismaClient },
+    ] as const;
+
+    const [dbOutcomes, redisOutcome] = await Promise.all([
+      Promise.all(
+        dbTargets.map((target) =>
+          probePostgresReadiness(target.client, target.label, dbTimeoutMs)
+        )
+      ),
+      checkRedis && sessionStore
+        ? probeRedisReadiness(sessionStore, redisTimeoutMs)
+        : Promise.resolve(null),
+    ]);
+
+    const failedDb = dbOutcomes.find((outcome) => !outcome.ok);
+    if (failedDb) {
       if (req.log) {
         req.log.error(
-          { err: sanitizeErrorForLog(err), requestId },
+          {
+            err: sanitizeErrorForLog(failedDb.error),
+            failedPools: dbOutcomes.filter((o) => !o.ok).map((o) => o.label),
+            timedOut: dbOutcomes.some((o) => o.timedOut),
+            requestId,
+          },
           "Database readiness probe failed"
         );
       }
 
-      const errorResponse: ApiErrorResponse = {
-        success: false,
-        error: {
-          code: ErrorCode.SERVICE_UNAVAILABLE,
-          message: "Database readiness check failed",
-          requestId,
-          timestamp,
-        },
-      };
+      sendReadinessUnavailable(
+        res,
+        requestId,
+        timestamp,
+        "Database readiness check failed"
+      );
+      return;
+    }
 
-      res.status(503).json(errorResponse);
+    if (redisOutcome && !redisOutcome.ok) {
+      if (req.log) {
+        req.log.error(
+          {
+            err: sanitizeErrorForLog(redisOutcome.error),
+            timedOut: redisOutcome.timedOut,
+            requestId,
+          },
+          "Redis readiness probe failed"
+        );
+      }
+
+      sendReadinessUnavailable(
+        res,
+        requestId,
+        timestamp,
+        "Redis readiness check failed"
+      );
       return;
     }
 
     if (checkRedis && sessionStore) {
-      const redisReady = await sessionStore.ping();
-      if (!redisReady) {
-        if (req.log) {
-          req.log.error({ requestId }, "Redis readiness probe failed");
-        }
-
-        const errorResponse: ApiErrorResponse = {
-          success: false,
-          error: {
-            code: ErrorCode.SERVICE_UNAVAILABLE,
-            message: "Redis readiness check failed",
-            requestId,
-            timestamp,
-          },
-        };
-
-        res.status(503).json(errorResponse);
-        return;
-      }
-
       const response: ApiSuccessResponse<{
         status: string;
         database: string;

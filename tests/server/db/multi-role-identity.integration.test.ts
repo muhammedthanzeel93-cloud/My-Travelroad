@@ -17,7 +17,11 @@ import request from "supertest";
 import type Redis from "ioredis";
 import { PrismaClient } from "@prisma/client";
 import { env } from "../../../src/config/env";
-import { prisma as defaultPublicSingleton } from "../../../src/lib/db";
+import {
+  checkDatabaseHealth,
+  checkPostgisHealth,
+  prisma as defaultPublicSingleton,
+} from "../../../src/lib/db";
 import { DatabaseConfigurationError } from "../../../src/lib/runtime-clients";
 import { bootstrap } from "../../../src/server/index";
 import { createApp } from "../../../src/server/app";
@@ -309,11 +313,21 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
     expect(bootMeta[0]?.current_user).not.toBe("admin_service_login");
   });
 
-  it("2. proves public readiness and destination discovery routes execute strictly through app_user_login and mask restricted locations", async () => {
+  it("2. proves multi-pool readiness probes all 3 runtime roles and public destination discovery executes strictly through app_user_login", async () => {
     tracked.clear();
 
     const readyRes = await request(app).get("/health/ready").expect(200);
     expect(readyRes.body.data.database).toBe("connected");
+    const v1ReadyRes = await request(app).get("/api/v1/health/ready").expect(200);
+    expect(v1ReadyRes.body.data.database).toBe("connected");
+
+    expect(tracked.getCalls("app").length).toBeGreaterThan(0);
+    expect(tracked.getCalls("auth").length).toBeGreaterThan(0);
+    expect(tracked.getCalls("admin").length).toBeGreaterThan(0);
+    expect(tracked.getCalls("bootstrap")).toHaveLength(0);
+
+    // Clear readiness probe counts before asserting public destination routes dispatch strictly via app_user_login
+    tracked.clear();
 
     const listRes = await request(app).get("/api/v1/destinations").expect(200);
     expect(Array.isArray(listRes.body.data)).toBe(true);
@@ -478,6 +492,19 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
 
     expect(() => createDestinationRouter({} as any)).toThrow(/prismaClient/);
     expect(() => createHealthRouter({} as any)).toThrow(/prismaClient/);
+    expect(() =>
+      createHealthRouter({
+        prismaClient: tracked.app,
+        authPrismaClient: tracked.auth,
+      } as any)
+    ).toThrow(/adminPrismaClient/);
+    expect(() =>
+      createHealthRouter({
+        prismaClient: defaultPublicSingleton,
+        authPrismaClient: tracked.auth,
+        adminPrismaClient: tracked.admin,
+      })
+    ).toThrow(/Default public Prisma singleton/);
 
     // Reject client reuse across privilege boundaries
     expect(() =>
@@ -771,8 +798,79 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
         .set("Authorization", `Bearer ${curator.token}`)
         .expect(200);
       expect(adminRes.body.data.location.coordinates).toEqual([76.25, 11.29]);
+
+      // Live explicit multi-role DB health helper check succeeds
+      expect(await checkDatabaseHealth(booted.runtimeClients)).toBe(true);
+      const postgisStatus = await checkPostgisHealth(booted.runtimeClients.appPrisma);
+      expect(postgisStatus.available).toBe(true);
+      expect(typeof postgisStatus.version).toBe("string");
     } finally {
       await booted.close();
+    }
+
+    // Live bootstrapped server with required Redis DB 15 checks all 3 PG pools + Redis on both health endpoints
+    const redisBooted = await bootstrap({
+      env: validBootEnv,
+      sessionStore,
+      includeRedisReadinessProbe: true,
+      port: 0,
+      exitOnFailure: false,
+      registerSignalHandlers: false,
+    });
+    try {
+      for (const path of ["/health/ready", "/api/v1/health/ready"]) {
+        const res = await request(redisBooted.server).get(path).expect(200);
+        expect(res.body.data).toMatchObject({
+          status: "ready",
+          database: "connected",
+          redis: "connected",
+        });
+      }
+    } finally {
+      await redisBooted.close();
+    }
+
+    // Degraded live PostgreSQL auth or admin pool must return 503 even when app_user_login is healthy
+    const unreachableAuthClient = new PrismaClient({
+      datasources: {
+        db: { url: "postgresql://auth_service_login:unused@127.0.0.1:59998/no_fallback_test" },
+      },
+      log: ["error"],
+    });
+    const unreachableAdminClient = new PrismaClient({
+      datasources: {
+        db: { url: "postgresql://admin_service_login:unused@127.0.0.1:59997/no_fallback_test" },
+      },
+      log: ["error"],
+    });
+    try {
+      const degradedAuthApp = createIsolatedTestApp(clients, {
+        authPrismaClient: unreachableAuthClient,
+        readinessTimeoutMs: 250,
+      });
+      const degradedAdminApp = createIsolatedTestApp(clients, {
+        adminPrismaClient: unreachableAdminClient,
+        readinessTimeoutMs: 250,
+      });
+
+      for (const degradedTargetApp of [degradedAuthApp, degradedAdminApp]) {
+        for (const path of ["/health/ready", "/api/v1/health/ready"]) {
+          const degradedRes = await request(degradedTargetApp).get(path).expect(503);
+          expect(degradedRes.body.error.code).toBe("SERVICE_UNAVAILABLE");
+          expect(degradedRes.body.error.message).toBe("Database readiness check failed");
+          expect(JSON.stringify(degradedRes.body)).not.toContain("auth_service_login");
+          expect(JSON.stringify(degradedRes.body)).not.toContain("admin_service_login");
+        }
+      }
+
+      // Healthy live app continues returning 200 OK cleanly
+      await request(app).get("/health/ready").expect(200);
+      await request(app).get("/api/v1/health/ready").expect(200);
+    } finally {
+      await Promise.allSettled([
+        unreachableAuthClient.$disconnect(),
+        unreachableAdminClient.$disconnect(),
+      ]);
     }
   });
 });

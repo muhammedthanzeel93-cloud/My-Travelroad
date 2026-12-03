@@ -7,9 +7,14 @@ import type { PrismaClient } from "@prisma/client";
 import {
   assertProductionRolePoolsConfigured,
   assertRuntimeRolePoolsConfigured,
+  checkDatabaseHealth,
+  checkPostgisHealth,
   connectDatabase,
   disconnectDatabase,
+  prisma as defaultPublicSingleton,
 } from "../../src/lib/db";
+import { DatabaseConfigurationError } from "../../src/lib/runtime-clients";
+import { isRedisReadinessRequired } from "../../src/server/index";
 
 describe("Production Database Role Pool Isolation Guard", () => {
   it("rejects single-URL fallback and superusers even in development and test modes while allowing loopback hosts when all 3 distinct roles are set", () => {
@@ -252,5 +257,95 @@ describe("Production Database Role Pool Isolation Guard", () => {
         DATABASE_NAME: "prod",
       })
     ).not.toThrow();
+  });
+
+  describe("Explicit Bounded Database & PostGIS Health Helpers (TASK 02-B2-E1)", () => {
+    const makeStub = (impl: () => Promise<unknown> = () => Promise.resolve([{ "?column?": 1 }])) =>
+      ({ $queryRaw: vi.fn().mockImplementation(impl) }) as unknown as PrismaClient;
+
+    it("rejects missing, empty, duplicate, module-singleton, or invalid timeout inputs in checkDatabaseHealth and checkPostgisHealth", async () => {
+      const c1 = makeStub();
+      const c2 = makeStub();
+
+      await expect(checkDatabaseHealth(undefined as any)).rejects.toThrow(
+        DatabaseConfigurationError
+      );
+      await expect(checkDatabaseHealth([])).rejects.toThrow(DatabaseConfigurationError);
+      await expect(checkDatabaseHealth([c1, c1])).rejects.toThrow(/distinct PrismaClient/);
+      await expect(checkDatabaseHealth([defaultPublicSingleton, c2])).rejects.toThrow(
+        /Default public Prisma singleton/
+      );
+      await expect(checkDatabaseHealth([c1], { timeoutMs: 50 })).rejects.toThrow(
+        DatabaseConfigurationError
+      );
+
+      await expect(checkPostgisHealth(undefined as any)).rejects.toThrow(
+        DatabaseConfigurationError
+      );
+      await expect(checkPostgisHealth(defaultPublicSingleton)).rejects.toThrow(
+        /Default public Prisma singleton/
+      );
+      await expect(checkPostgisHealth(c1, { timeoutMs: 0 })).rejects.toThrow(
+        DatabaseConfigurationError
+      );
+    });
+
+    it("verifies checkDatabaseHealth probes all explicit pools cleanly and fails closed on SQL error or never-resolving timeout", async () => {
+      const app = makeStub();
+      const auth = makeStub();
+      const admin = makeStub();
+
+      expect(await checkDatabaseHealth([app, auth, admin])).toBe(true);
+      expect(await checkDatabaseHealth({ appPrisma: app, authPrisma: auth, adminPrisma: admin })).toBe(true);
+
+      const failingAuth = makeStub(() => Promise.reject(new Error("connection lost")));
+      expect(await checkDatabaseHealth([app, failingAuth, admin])).toBe(false);
+
+      const unhandledSpy = vi.fn();
+      process.on("unhandledRejection", unhandledSpy);
+      try {
+        const hungAdmin = makeStub(() => new Promise(() => {}));
+        expect(await checkDatabaseHealth([app, auth, hungAdmin], { timeoutMs: 100 })).toBe(false);
+
+        const lateRejectPostgis = makeStub(
+          () =>
+            new Promise((_res, reject) => {
+              setTimeout(() => reject(new Error("late postgis fail")), 140);
+            })
+        );
+        expect(await checkPostgisHealth(lateRejectPostgis, { timeoutMs: 100 })).toEqual({
+          available: false,
+        });
+        await new Promise((r) => setTimeout(r, 80));
+        expect(unhandledSpy).not.toHaveBeenCalled();
+      } finally {
+        process.off("unhandledRejection", unhandledSpy);
+      }
+
+      const validPostgis = makeStub(() => Promise.resolve([{ version: "3.4 USE_GEOS=1" }]));
+      expect(await checkPostgisHealth(validPostgis)).toEqual({
+        available: true,
+        version: "3.4 USE_GEOS=1",
+      });
+    });
+
+    it("determines Redis readiness requiredness accurately from runtime configuration", () => {
+      const baseEnv = {
+        NODE_ENV: "development" as const,
+        REDIS_URL: undefined,
+        REDIS_SENTINEL_HOSTS: undefined,
+        REDIS_PASSWORD: undefined,
+        REDIS_TLS_ENABLED: false,
+        REDIS_HOST: "127.0.0.1",
+      };
+
+      expect(isRedisReadinessRequired(baseEnv)).toBe(false);
+      expect(isRedisReadinessRequired({ ...baseEnv, NODE_ENV: "production" })).toBe(true);
+      expect(isRedisReadinessRequired({ ...baseEnv, REDIS_URL: "redis://127.0.0.1:6379" })).toBe(true);
+      expect(isRedisReadinessRequired({ ...baseEnv, REDIS_SENTINEL_HOSTS: "10.0.0.1:26379" })).toBe(true);
+      expect(isRedisReadinessRequired({ ...baseEnv, REDIS_PASSWORD: "secret" })).toBe(true);
+      expect(isRedisReadinessRequired({ ...baseEnv, REDIS_TLS_ENABLED: true })).toBe(true);
+      expect(isRedisReadinessRequired({ ...baseEnv, REDIS_HOST: "redis.internal" })).toBe(true);
+    });
   });
 });

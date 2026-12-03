@@ -14,6 +14,17 @@ export class DatabaseConfigurationError extends Error {
 }
 
 let registeredDefaultPublicPrismaSingleton: object | undefined;
+const registeredModulePrismaSingletons = new Set<object>();
+
+/**
+ * Registers a module-level Prisma singleton created at module import time in src/lib/db.ts
+ * without introducing circular imports into routers or middleware.
+ */
+export function registerModulePrismaSingleton(client: object | undefined): void {
+  if (client) {
+    registeredModulePrismaSingletons.add(client);
+  }
+}
 
 /**
  * Registers the default public Prisma singleton created at module import time in src/lib/db.ts
@@ -21,6 +32,7 @@ let registeredDefaultPublicPrismaSingleton: object | undefined;
  */
 export function registerDefaultPublicPrismaSingleton(client: object): void {
   registeredDefaultPublicPrismaSingleton = client;
+  registeredModulePrismaSingletons.add(client);
 }
 
 /**
@@ -41,8 +53,8 @@ export function assertValidPrismaClient(
 }
 
 /**
- * Prevents the module-level default public `prisma` singleton from being silently
- * or manually substituted into privileged authentication or administration boundaries.
+ * Prevents module-level Prisma singletons from being silently or manually substituted
+ * into privileged authentication, administration, or explicit runtime readiness boundaries.
  */
 export function assertNotDefaultSingleton(
   client: PrismaClient,
@@ -57,6 +69,12 @@ export function assertNotDefaultSingleton(
       `CONFIGURATION ERROR: Default public Prisma singleton cannot be used for '${optionName}' (${roleContext}). Supply an explicit role-specific client.`
     );
   }
+
+  if (registeredModulePrismaSingletons.has(client)) {
+    throw new DatabaseConfigurationError(
+      `CONFIGURATION ERROR: Module-level Prisma singleton cannot be used for '${optionName}' (${roleContext}). Supply an explicit runtime client.`
+    );
+  }
 }
 
 export interface ExplicitRuntimeClientOptions {
@@ -69,6 +87,25 @@ export interface ValidatedRuntimeClients {
   prismaClient: PrismaClient;
   authPrismaClient: PrismaClient;
   adminPrismaClient: PrismaClient;
+}
+
+/**
+ * Prevents module-level singletons across all three explicit runtime slots (including app/public),
+ * ensuring health readiness and lifecycle helpers strictly verify dedicated connected clients.
+ */
+export function assertAllNonDefaultSingletons(
+  clients: ValidatedRuntimeClients,
+  roleContext: string
+): void {
+  const entries: Array<[keyof ValidatedRuntimeClients, PrismaClient]> = [
+    ["prismaClient", clients.prismaClient],
+    ["authPrismaClient", clients.authPrismaClient],
+    ["adminPrismaClient", clients.adminPrismaClient],
+  ];
+
+  for (const [optionName, client] of entries) {
+    assertNotDefaultSingleton(client, optionName, roleContext);
+  }
 }
 
 /**

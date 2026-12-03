@@ -6,7 +6,7 @@
 import type { Server } from "node:http";
 import type { Express } from "express";
 import { createApp } from "./app";
-import { env, validateEnv } from "../config/env";
+import { env, isLocalHostname, validateEnv, type Env } from "../config/env";
 import { logger, sanitizeErrorForLog } from "../config/logger";
 import {
   connectDatabase,
@@ -24,6 +24,7 @@ export interface BootstrapOptions {
     options?: ConnectDatabaseOptions
   ) => Promise<ConnectedRuntimeClients>;
   connectOptions?: ConnectDatabaseOptions;
+  includeRedisReadinessProbe?: boolean;
   exitOnFailure?: boolean;
   registerSignalHandlers?: boolean;
   port?: number;
@@ -34,6 +35,30 @@ export interface BootstrappedServer {
   server: Server;
   runtimeClients: ConnectedRuntimeClients;
   close: () => Promise<void>;
+}
+
+/**
+ * Determines whether Redis is configured as a required runtime dependency for readiness probes.
+ */
+export function isRedisReadinessRequired(
+  activeEnv: Pick<
+    Env,
+    | "REDIS_URL"
+    | "REDIS_SENTINEL_HOSTS"
+    | "REDIS_PASSWORD"
+    | "REDIS_TLS_ENABLED"
+    | "REDIS_HOST"
+    | "NODE_ENV"
+  >
+): boolean {
+  return Boolean(
+    activeEnv.REDIS_URL ||
+      activeEnv.REDIS_SENTINEL_HOSTS ||
+      (activeEnv.REDIS_PASSWORD && activeEnv.REDIS_PASSWORD.trim().length > 0) ||
+      activeEnv.REDIS_TLS_ENABLED ||
+      (activeEnv.REDIS_HOST && !isLocalHostname(activeEnv.REDIS_HOST)) ||
+      activeEnv.NODE_ENV === "production"
+  );
 }
 
 async function bootstrap(
@@ -63,9 +88,8 @@ async function bootstrap(
 
   // 2. Instantiate Express application strictly with verified role-separated DB pools and Redis session store
   const sessionStore = options.sessionStore ?? new RedisSessionStore();
-  const hasExplicitRedisConfig = Boolean(
-    activeEnv.REDIS_URL || activeEnv.REDIS_SENTINEL_HOSTS || activeEnv.NODE_ENV === "production"
-  );
+  const hasRequiredRedis =
+    options.includeRedisReadinessProbe ?? isRedisReadinessRequired(activeEnv);
 
   let app: Express;
   try {
@@ -74,7 +98,8 @@ async function bootstrap(
       authPrismaClient: runtimeClients.authPrisma,
       adminPrismaClient: runtimeClients.adminPrisma,
       sessionStore,
-      includeRedisReadinessProbe: hasExplicitRedisConfig,
+      includeRedisReadinessProbe: hasRequiredRedis,
+      readinessTimeoutMs: activeEnv.READINESS_PROBE_TIMEOUT_MS,
       corsOrigins: activeEnv.CORS_ALLOWED_ORIGINS,
     });
   } catch (err) {

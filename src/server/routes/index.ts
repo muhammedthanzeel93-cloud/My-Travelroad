@@ -19,6 +19,9 @@ export interface ApiRouterOptions {
   rateLimiter?: RequestHandler;
   sessionStore?: RedisSessionStore;
   includeRedisReadinessProbe?: boolean;
+  readinessTimeoutMs?: number;
+  dbReadinessTimeoutMs?: number;
+  redisReadinessTimeoutMs?: number;
 }
 
 export function createApiRouter(options: ApiRouterOptions): Router {
@@ -36,8 +39,13 @@ export function createApiRouter(options: ApiRouterOptions): Router {
     "/health",
     createHealthRouter({
       prismaClient,
+      authPrismaClient,
+      adminPrismaClient,
       sessionStore: options.sessionStore,
       includeRedisProbe: options.includeRedisReadinessProbe,
+      readinessTimeoutMs: options.readinessTimeoutMs,
+      dbTimeoutMs: options.dbReadinessTimeoutMs,
+      redisTimeoutMs: options.redisReadinessTimeoutMs,
     })
   );
 

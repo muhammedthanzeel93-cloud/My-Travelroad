@@ -23,6 +23,30 @@ describe("Environment Configuration & Validation", () => {
     expect(parsed.JWT_SECRET).toBe(validSecret);
     expect(parsed.JWT_ISSUER).toBe("https://mytravelroad.com");
     expect(parsed.JWT_AUDIENCE).toBe("https://mytravelroad.com");
+    expect(parsed.READINESS_PROBE_TIMEOUT_MS).toBe(3000);
+  });
+
+  it("validates optional READINESS_PROBE_TIMEOUT_MS within bounded integer limits", () => {
+    const base = {
+      DATABASE_URL: "postgresql://localhost:5432/db",
+      JWT_SECRET: validSecret,
+    };
+
+    expect(validateEnv({ ...base, READINESS_PROBE_TIMEOUT_MS: "" }).READINESS_PROBE_TIMEOUT_MS).toBe(
+      3000
+    );
+    expect(
+      validateEnv({ ...base, READINESS_PROBE_TIMEOUT_MS: "100" }).READINESS_PROBE_TIMEOUT_MS
+    ).toBe(100);
+    expect(
+      validateEnv({ ...base, READINESS_PROBE_TIMEOUT_MS: "30000" }).READINESS_PROBE_TIMEOUT_MS
+    ).toBe(30000);
+
+    for (const invalidTimeout of ["0", "-50", "99", "30001", "150.5", "100ms", "abc"]) {
+      expect(() =>
+        validateEnv({ ...base, READINESS_PROBE_TIMEOUT_MS: invalidTimeout })
+      ).toThrowError(/READINESS_PROBE_TIMEOUT_MS must be an integer between 100 and 30000/);
+    }
   });
 
   it("coerces PORT string to integer", () => {

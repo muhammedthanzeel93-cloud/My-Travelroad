@@ -6,6 +6,11 @@
 import net from "node:net";
 import { z } from "zod";
 import {
+  DEFAULT_READINESS_PROBE_TIMEOUT_MS,
+  MAX_READINESS_PROBE_TIMEOUT_MS,
+  MIN_READINESS_PROBE_TIMEOUT_MS,
+} from "../lib/readiness";
+import {
   DB_POOLER_TENANT_ID_REGEX,
   DB_USERNAME_PREFIX_REGEX,
   isLocalHostname,
@@ -13,6 +18,8 @@ import {
   parseUrlSafely,
   validateProductionPostgresEnvironment,
 } from "./postgres-url";
+
+const READINESS_TIMEOUT_RANGE_MESSAGE = `READINESS_PROBE_TIMEOUT_MS must be an integer between ${MIN_READINESS_PROBE_TIMEOUT_MS} and ${MAX_READINESS_PROBE_TIMEOUT_MS} milliseconds.`;
 
 const TRUST_PROXY_PREDEFINED_RANGES = new Set([
   "loopback",
@@ -299,6 +306,50 @@ export const envSchema = z
       .default(false),
     REDIS_SENTINEL_HOSTS: z.string().optional(),
     REDIS_SENTINEL_MASTER: z.string().optional(),
+    READINESS_PROBE_TIMEOUT_MS: z
+      .unknown()
+      .optional()
+      .transform((val, ctx): number => {
+        if (val === undefined) {
+          return DEFAULT_READINESS_PROBE_TIMEOUT_MS;
+        }
+        let parsed: number;
+        if (typeof val === "string") {
+          const trimmed = val.trim();
+          if (trimmed === "") {
+            return DEFAULT_READINESS_PROBE_TIMEOUT_MS;
+          }
+          if (!/^\d+$/.test(trimmed)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              message: READINESS_TIMEOUT_RANGE_MESSAGE,
+            });
+            return DEFAULT_READINESS_PROBE_TIMEOUT_MS;
+          }
+          parsed = Number.parseInt(trimmed, 10);
+        } else if (typeof val === "number") {
+          parsed = val;
+        } else {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: READINESS_TIMEOUT_RANGE_MESSAGE,
+          });
+          return DEFAULT_READINESS_PROBE_TIMEOUT_MS;
+        }
+
+        if (
+          !Number.isSafeInteger(parsed) ||
+          parsed < MIN_READINESS_PROBE_TIMEOUT_MS ||
+          parsed > MAX_READINESS_PROBE_TIMEOUT_MS
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: READINESS_TIMEOUT_RANGE_MESSAGE,
+          });
+          return DEFAULT_READINESS_PROBE_TIMEOUT_MS;
+        }
+        return parsed;
+      }),
     TRUST_PROXY: z
       .string()
       .optional()

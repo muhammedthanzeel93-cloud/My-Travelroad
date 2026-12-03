@@ -30,6 +30,9 @@ export interface AppOptions {
   rateLimiter?: RequestHandler;
   sessionStore?: RedisSessionStore;
   includeRedisReadinessProbe?: boolean;
+  readinessTimeoutMs?: number;
+  dbReadinessTimeoutMs?: number;
+  redisReadinessTimeoutMs?: number;
   trustProxy?: boolean | number | string;
 }
 
@@ -84,8 +87,13 @@ export function createApp(options: AppOptions): Express {
     "/health",
     createHealthRouter({
       prismaClient,
+      authPrismaClient,
+      adminPrismaClient,
       sessionStore: options.sessionStore,
       includeRedisProbe: options.includeRedisReadinessProbe,
+      readinessTimeoutMs: options.readinessTimeoutMs,
+      dbTimeoutMs: options.dbReadinessTimeoutMs,
+      redisTimeoutMs: options.redisReadinessTimeoutMs,
     })
   );
 
@@ -99,6 +107,9 @@ export function createApp(options: AppOptions): Express {
       rateLimiter: options.rateLimiter,
       sessionStore: options.sessionStore,
       includeRedisReadinessProbe: options.includeRedisReadinessProbe,
+      readinessTimeoutMs: options.readinessTimeoutMs,
+      dbReadinessTimeoutMs: options.dbReadinessTimeoutMs,
+      redisReadinessTimeoutMs: options.redisReadinessTimeoutMs,
     })
   );
 
