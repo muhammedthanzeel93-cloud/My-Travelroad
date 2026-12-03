@@ -2,11 +2,19 @@
  * Tests for Centralized Error Handling & Taxonomy (src/server/middleware/error-handler.ts)
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import request from "supertest";
 import express from "express";
+import type { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import { createApp } from "../../src/server/app";
+
+const makeErrorTestApp = () =>
+  createApp({
+    prismaClient: { $queryRaw: vi.fn() } as unknown as PrismaClient,
+    authPrismaClient: { $queryRaw: vi.fn() } as unknown as PrismaClient,
+    adminPrismaClient: { $queryRaw: vi.fn() } as unknown as PrismaClient,
+  });
 import {
   BadRequestError,
   UnauthorizedError,
@@ -21,7 +29,7 @@ import { requestIdMiddleware } from "../../src/server/middleware/request-id";
 
 describe("Centralized Error Handling", () => {
   it("returns 404 RESOURCE_NOT_FOUND envelope for unmatched routes", async () => {
-    const app = createApp();
+    const app = makeErrorTestApp();
 
     const response = await request(app).get("/api/v1/non-existent-endpoint");
 
@@ -132,7 +140,7 @@ describe("Centralized Error Handling", () => {
   });
 
   it("returns 400 BAD_REQUEST for malformed JSON request bodies", async () => {
-    const app = createApp();
+    const app = makeErrorTestApp();
 
     const response = await request(app)
       .post("/health")

@@ -5,14 +5,14 @@
 
 import { Router, Request, Response } from "express";
 import { PrismaClient } from "@prisma/client";
-import { prisma as defaultPrisma } from "../../lib/db";
+import { assertValidPrismaClient } from "../../lib/runtime-clients";
 import { sanitizeErrorForLog } from "../../config/logger";
 import { RedisSessionStore } from "../redis/session.store";
 import { ApiSuccessResponse, ApiErrorResponse } from "../types/response.types";
 import { ErrorCode } from "../errors/error-codes";
 
 export interface HealthRouterOptions {
-  prismaClient?: PrismaClient;
+  prismaClient: PrismaClient;
   sessionStore?: RedisSessionStore;
   includeRedisProbe?: boolean;
 }
@@ -26,12 +26,16 @@ function isPrismaClientLike(value: unknown): value is PrismaClient {
 }
 
 export function createHealthRouter(
-  prismaOrOptions?: PrismaClient | HealthRouterOptions
+  prismaOrOptions: PrismaClient | HealthRouterOptions
 ): Router {
-  const resolvedOptions: HealthRouterOptions = isPrismaClientLike(prismaOrOptions)
+  const resolvedOptions: Partial<HealthRouterOptions> = isPrismaClientLike(prismaOrOptions)
     ? { prismaClient: prismaOrOptions }
     : (prismaOrOptions ?? {});
-  const prismaClient = resolvedOptions.prismaClient ?? defaultPrisma;
+  const prismaClient = assertValidPrismaClient(
+    resolvedOptions.prismaClient,
+    "prismaClient",
+    "health readiness router (app_user_login)"
+  );
   const checkRedis = Boolean(resolvedOptions.includeRedisProbe);
   const sessionStore = checkRedis
     ? (resolvedOptions.sessionStore ?? new RedisSessionStore())

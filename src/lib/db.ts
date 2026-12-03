@@ -1,5 +1,17 @@
 import { PrismaClient, Prisma } from "@prisma/client";
-import { validateProductionPostgresEnvironment } from "../config/postgres-url";
+import { sanitizeUrlSecrets } from "../config/logger";
+import {
+  resolveExpectedRuntimeRoles,
+  validateProductionPostgresEnvironment,
+  validateRuntimeStartupPostgresEnvironment,
+  type ExpectedRuntimeRolesResolution,
+} from "../config/postgres-url";
+import {
+  DatabaseConfigurationError,
+  registerDefaultPublicPrismaSingleton,
+} from "./runtime-clients";
+
+export { DatabaseConfigurationError };
 
 /**
  * Explicit Prisma Client log levels.
@@ -27,15 +39,19 @@ export function createPrismaClient(datasourceUrl?: string): PrismaClient {
   });
 }
 
-function resolveRolePrismaClient(
+/**
+ * Resolves a role-specific PrismaClient ONLY when a dedicated URL distinct from DATABASE_URL
+ * is explicitly configured. Never silently aliases back to the default `prisma` client.
+ */
+export function resolveDistinctRolePrismaClient(
   roleUrlRaw: string | undefined,
-  globalKey: "authPrisma" | "adminPrisma",
-  fallbackClient: PrismaClient
-): PrismaClient {
+  baseUrlRaw: string | undefined,
+  globalKey: "authPrisma" | "adminPrisma"
+): PrismaClient | undefined {
   const trimmedRoleUrl = roleUrlRaw?.trim();
-  const baseUrl = process.env.DATABASE_URL?.trim();
+  const baseUrl = baseUrlRaw?.trim();
   if (!trimmedRoleUrl || trimmedRoleUrl === baseUrl) {
-    return fallbackClient;
+    return undefined;
   }
 
   const existing = globalThis[globalKey];
@@ -51,85 +67,332 @@ function resolveRolePrismaClient(
 }
 
 export const prisma = globalThis.prisma ?? createPrismaClient();
+registerDefaultPublicPrismaSingleton(prisma);
 
 if (process.env.NODE_ENV !== "production") {
   globalThis.prisma = prisma;
 }
 
-export const authPrisma = resolveRolePrismaClient(
+export const authPrisma: PrismaClient | undefined = resolveDistinctRolePrismaClient(
   process.env.DATABASE_AUTH_URL,
-  "authPrisma",
-  prisma
+  process.env.DATABASE_URL,
+  "authPrisma"
 );
 
-export const adminPrisma = resolveRolePrismaClient(
+export const adminPrisma: PrismaClient | undefined = resolveDistinctRolePrismaClient(
   process.env.DATABASE_ADMIN_URL,
-  "adminPrisma",
-  prisma
+  process.env.DATABASE_URL,
+  "adminPrisma"
 );
 
 export const db = prisma;
 
+let activeRuntimeClients: ConnectedRuntimeClients | null = null;
+
 function getUniqueActiveClients(): PrismaClient[] {
-  return Array.from(new Set([prisma, authPrisma, adminPrisma]));
+  const targets: Array<PrismaClient | undefined> = activeRuntimeClients
+    ? [
+        activeRuntimeClients.appPrisma,
+        activeRuntimeClients.authPrisma,
+        activeRuntimeClients.adminPrisma,
+        prisma,
+      ]
+    : [prisma, authPrisma, adminPrisma];
+  return Array.from(new Set(targets.filter((c): c is PrismaClient => Boolean(c))));
 }
 
 /**
  * Database Lifecycle Management Helpers
  */
 
+export interface PostgresServerRoleIdentity {
+  currentUser: string;
+  sessionUser: string;
+  rolsuper: boolean;
+}
+
+export type RuntimeRolePoolKey = "app" | "auth" | "admin";
+
+export type RuntimeIdentityExecutor = (
+  client: PrismaClient,
+  roleKey: RuntimeRolePoolKey
+) => Promise<PostgresServerRoleIdentity>;
+
+export interface ConnectedRuntimeClients {
+  appPrisma: PrismaClient;
+  authPrisma: PrismaClient;
+  adminPrisma: PrismaClient;
+  identities: {
+    app: PostgresServerRoleIdentity;
+    auth: PostgresServerRoleIdentity;
+    admin: PostgresServerRoleIdentity;
+  };
+}
+
+export interface ConnectDatabaseOptions {
+  identityExecutor?: RuntimeIdentityExecutor;
+  clientFactory?: (datasourceUrl: string) => PrismaClient;
+}
+
+/**
+ * Validates runtime role URL separation across all server environments before startup.
+ * Requires distinct non-superuser canonical LOGIN roles (app_user_login, auth_service_login,
+ * admin_service_login). When NODE_ENV === "production", also enforces remote hosts,
+ * mandatory TLS, and unpooled DIRECT_URL = migration_owner.
+ */
+export function assertRuntimeRolePoolsConfigured(
+  sourceEnv: Record<string, string | undefined> = process.env
+): ExpectedRuntimeRolesResolution {
+  const isProduction = sourceEnv.NODE_ENV === "production";
+  const issues = validateRuntimeStartupPostgresEnvironment(
+    {
+      databaseUrl: sourceEnv.DATABASE_URL,
+      authUrl: sourceEnv.DATABASE_AUTH_URL,
+      adminUrl: sourceEnv.DATABASE_ADMIN_URL,
+      directUrl: sourceEnv.DIRECT_URL,
+      expectedDatabaseName: sourceEnv.DATABASE_NAME,
+      usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
+      poolerTenantId: sourceEnv.DB_POOLER_TENANT_ID,
+    },
+    { requireStrictProductionSecurity: isProduction }
+  );
+
+  if (issues.length > 0) {
+    const label = isProduction
+      ? "PRODUCTION DATABASE CONFIGURATION ERROR"
+      : "RUNTIME DATABASE CONFIGURATION ERROR";
+    throw new DatabaseConfigurationError(
+      `${label}: ${issues.map((i) => i.message).join(" ")}`
+    );
+  }
+
+  return resolveExpectedRuntimeRoles({
+    usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
+  });
+}
+
 /**
  * Enforces fail-closed role pool separation when running in production.
- * Retains single-URL fallback in development and test environments.
+ * Rejects single-URL fallbacks, superusers, migration_owner at runtime, and URL/role reuse.
  */
 export function assertProductionRolePoolsConfigured(
   sourceEnv: Record<string, string | undefined> = process.env
 ): void {
-  if (sourceEnv.NODE_ENV !== "production") {
-    return;
-  }
-
-  const issues = validateProductionPostgresEnvironment({
-    databaseUrl: sourceEnv.DATABASE_URL,
-    authUrl: sourceEnv.DATABASE_AUTH_URL,
-    adminUrl: sourceEnv.DATABASE_ADMIN_URL,
-    directUrl: sourceEnv.DIRECT_URL,
-    expectedDatabaseName: sourceEnv.DATABASE_NAME,
-    usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
-    poolerTenantId: sourceEnv.DB_POOLER_TENANT_ID,
-  });
+  const isProduction = sourceEnv.NODE_ENV === "production";
+  const issues = isProduction
+    ? validateProductionPostgresEnvironment({
+        databaseUrl: sourceEnv.DATABASE_URL,
+        authUrl: sourceEnv.DATABASE_AUTH_URL,
+        adminUrl: sourceEnv.DATABASE_ADMIN_URL,
+        directUrl: sourceEnv.DIRECT_URL,
+        expectedDatabaseName: sourceEnv.DATABASE_NAME,
+        usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
+        poolerTenantId: sourceEnv.DB_POOLER_TENANT_ID,
+      })
+    : validateRuntimeStartupPostgresEnvironment(
+        {
+          databaseUrl: sourceEnv.DATABASE_URL,
+          authUrl: sourceEnv.DATABASE_AUTH_URL,
+          adminUrl: sourceEnv.DATABASE_ADMIN_URL,
+          directUrl: sourceEnv.DIRECT_URL,
+          expectedDatabaseName: sourceEnv.DATABASE_NAME,
+          usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
+          poolerTenantId: sourceEnv.DB_POOLER_TENANT_ID,
+        },
+        { requireStrictProductionSecurity: false }
+      );
 
   if (issues.length > 0) {
-    throw new Error(
-      `PRODUCTION DATABASE CONFIGURATION ERROR: ${issues.map((i) => i.message).join(" ")}`
+    const prefix = isProduction
+      ? "PRODUCTION DATABASE CONFIGURATION ERROR"
+      : "RUNTIME DATABASE CONFIGURATION ERROR";
+    throw new DatabaseConfigurationError(
+      `${prefix}: ${issues.map((i) => i.message).join(" ")}`
     );
   }
 }
 
 /**
- * Explicitly connects all active role-separated Prisma Clients to the database.
+ * Queries live PostgreSQL server catalog (`pg_roles`, `current_user`, `session_user`)
+ * directly through a connected runtime client.
  */
-export async function connectDatabase(): Promise<void> {
-  assertProductionRolePoolsConfigured(process.env);
-  await Promise.all(getUniqueActiveClients().map((client) => client.$connect()));
+export async function queryPostgresRoleIdentity(
+  client: PrismaClient
+): Promise<PostgresServerRoleIdentity> {
+  const rows = await client.$queryRaw<
+    Array<{
+      current_user: string;
+      session_user: string;
+      rolsuper: boolean;
+    }>
+  >`
+    SELECT
+      current_user::text AS current_user,
+      session_user::text AS session_user,
+      rolsuper
+    FROM pg_roles
+    WHERE rolname = current_user
+  `;
+
+  if (!rows || rows.length !== 1) {
+    throw new DatabaseConfigurationError(
+      "DATABASE IDENTITY VERIFICATION FAILED: PostgreSQL server returned no role metadata for current_user."
+    );
+  }
+
+  return {
+    currentUser: rows[0].current_user,
+    sessionUser: rows[0].session_user,
+    rolsuper: rows[0].rolsuper,
+  };
+}
+
+/**
+ * Verifies a connected PrismaClient's actual server-side PostgreSQL identity,
+ * ensuring it is non-superuser, non-migration_owner, and matches the expected runtime LOGIN role.
+ */
+export async function verifyConnectedRuntimeRoleIdentity(
+  client: PrismaClient,
+  roleKey: RuntimeRolePoolKey,
+  expectedRole: string,
+  prefix: string,
+  executor: RuntimeIdentityExecutor = queryPostgresRoleIdentity
+): Promise<PostgresServerRoleIdentity> {
+  const identity = await executor(client, roleKey);
+
+  if (identity.rolsuper) {
+    throw new DatabaseConfigurationError(
+      `DATABASE IDENTITY VERIFICATION FAILED: Runtime pool '${roleKey}' resolved to a PostgreSQL superuser role.`
+    );
+  }
+
+  if (
+    identity.currentUser === "migration_owner" ||
+    identity.currentUser === `${prefix}migration_owner`
+  ) {
+    throw new DatabaseConfigurationError(
+      `DATABASE IDENTITY VERIFICATION FAILED: Runtime pool '${roleKey}' must not execute as 'migration_owner'.`
+    );
+  }
+
+  if (identity.currentUser !== identity.sessionUser) {
+    throw new DatabaseConfigurationError(
+      `DATABASE IDENTITY VERIFICATION FAILED: Runtime pool '${roleKey}' effective role does not match session identity.`
+    );
+  }
+
+  if (identity.currentUser !== expectedRole) {
+    throw new DatabaseConfigurationError(
+      `DATABASE IDENTITY VERIFICATION FAILED: Runtime pool '${roleKey}' expected PostgreSQL identity '${expectedRole}', received '${identity.currentUser}'.`
+    );
+  }
+
+  return identity;
+}
+
+/**
+ * Resolves all three separated runtime Prisma clients, validates their static URL mappings,
+ * connects each pool, verifies live non-superuser distinct PostgreSQL identities server-side,
+ * and cleans up fail-closed if any check fails.
+ */
+export async function connectDatabase(
+  sourceEnv: Record<string, string | undefined> = process.env,
+  options: ConnectDatabaseOptions = {}
+): Promise<ConnectedRuntimeClients> {
+  const { prefix, roles } = assertRuntimeRolePoolsConfigured(sourceEnv);
+  const makeClient = options.clientFactory ?? createPrismaClient;
+  const executor = options.identityExecutor ?? queryPostgresRoleIdentity;
+
+  const appPrisma = makeClient(sourceEnv.DATABASE_URL!.trim());
+  const authClient = makeClient(sourceEnv.DATABASE_AUTH_URL!.trim());
+  const adminClient = makeClient(sourceEnv.DATABASE_ADMIN_URL!.trim());
+
+  if (
+    Object.is(appPrisma, authClient) ||
+    Object.is(appPrisma, adminClient) ||
+    Object.is(authClient, adminClient)
+  ) {
+    await Promise.allSettled([
+      appPrisma.$disconnect(),
+      authClient.$disconnect(),
+      adminClient.$disconnect(),
+    ]);
+    throw new DatabaseConfigurationError(
+      "RUNTIME DATABASE CONFIGURATION ERROR: Runtime Prisma clients must be distinct instances."
+    );
+  }
+
+  try {
+    await Promise.all([
+      appPrisma.$connect(),
+      authClient.$connect(),
+      adminClient.$connect(),
+    ]);
+
+    const [appIdentity, authIdentity, adminIdentity] = await Promise.all([
+      verifyConnectedRuntimeRoleIdentity(appPrisma, "app", roles.app, prefix, executor),
+      verifyConnectedRuntimeRoleIdentity(authClient, "auth", roles.auth, prefix, executor),
+      verifyConnectedRuntimeRoleIdentity(adminClient, "admin", roles.admin, prefix, executor),
+    ]);
+
+    const distinctServerIdentities = new Set([
+      appIdentity.currentUser,
+      authIdentity.currentUser,
+      adminIdentity.currentUser,
+    ]);
+    if (distinctServerIdentities.size !== 3) {
+      throw new DatabaseConfigurationError(
+        "DATABASE IDENTITY VERIFICATION FAILED: Runtime pools resolved to duplicate PostgreSQL server identities."
+      );
+    }
+
+    const connected: ConnectedRuntimeClients = {
+      appPrisma,
+      authPrisma: authClient,
+      adminPrisma: adminClient,
+      identities: {
+        app: appIdentity,
+        auth: authIdentity,
+        admin: adminIdentity,
+      },
+    };
+    activeRuntimeClients = connected;
+    return connected;
+  } catch (err) {
+    activeRuntimeClients = null;
+    await Promise.allSettled([
+      appPrisma.$disconnect(),
+      authClient.$disconnect(),
+      adminClient.$disconnect(),
+    ]);
+    if (err instanceof DatabaseConfigurationError) {
+      throw new DatabaseConfigurationError(sanitizeUrlSecrets(err.message));
+    }
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    throw new DatabaseConfigurationError(
+      `DATABASE STARTUP VERIFICATION FAILED: ${sanitizeUrlSecrets(rawMsg)}`
+    );
+  }
 }
 
 /**
  * Gracefully disconnects all active role-separated Prisma Clients and closes pools.
  */
 export async function disconnectDatabase(): Promise<void> {
-  await Promise.all(
-    getUniqueActiveClients().map((client) => client.$disconnect())
-  );
+  const targets = getUniqueActiveClients();
+  activeRuntimeClients = null;
+  await Promise.allSettled(targets.map((client) => client.$disconnect()));
 }
 
 /**
  * Executes a lightweight readiness probe (SELECT 1) against PostgreSQL.
  * Returns true if connected, false otherwise.
  */
-export async function checkDatabaseHealth(): Promise<boolean> {
+export async function checkDatabaseHealth(
+  clients: PrismaClient[] = getUniqueActiveClients()
+): Promise<boolean> {
   try {
-    await prisma.$queryRaw`SELECT 1`;
+    await Promise.all(clients.map((client) => client.$queryRaw`SELECT 1`));
     return true;
   } catch {
     return false;

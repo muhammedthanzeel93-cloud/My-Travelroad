@@ -2,24 +2,104 @@
  * Unit Tests for Production Role Pool Isolation Guard in src/lib/db.ts
  */
 
-import { describe, it, expect } from "vitest";
-import { assertProductionRolePoolsConfigured } from "../../src/lib/db";
+import { describe, it, expect, vi } from "vitest";
+import type { PrismaClient } from "@prisma/client";
+import {
+  assertProductionRolePoolsConfigured,
+  assertRuntimeRolePoolsConfigured,
+  connectDatabase,
+  disconnectDatabase,
+} from "../../src/lib/db";
 
 describe("Production Database Role Pool Isolation Guard", () => {
-  it("allows single-URL fallback in development and test modes", () => {
+  it("rejects single-URL fallback and superusers even in development and test modes while allowing loopback hosts when all 3 distinct roles are set", () => {
+    // Reject single-URL postgres fallback in development and test
     expect(() =>
       assertProductionRolePoolsConfigured({
         NODE_ENV: "development",
         DATABASE_URL: "postgresql://postgres:pass@localhost:5432/mytravelroad",
       })
-    ).not.toThrow();
+    ).toThrowError(/RUNTIME DATABASE CONFIGURATION ERROR/);
 
     expect(() =>
-      assertProductionRolePoolsConfigured({
+      assertRuntimeRolePoolsConfigured({
         NODE_ENV: "test",
-        DATABASE_URL: "postgresql://postgres:pass@localhost:5432/mytravelroad_test",
+        DATABASE_URL: "postgresql://app_user_login:pass@127.0.0.1:5432/mytravelroad_test",
+      })
+    ).toThrowError(/DATABASE_AUTH_URL is required/);
+
+    // Permits non-production loopback URLs only when all 3 canonical runtime roles are separated
+    expect(() =>
+      assertRuntimeRolePoolsConfigured({
+        NODE_ENV: "development",
+        DATABASE_URL: "postgresql://app_user_login:pass@localhost:5432/mytravelroad",
+        DATABASE_AUTH_URL: "postgresql://auth_service_login:pass@localhost:5432/mytravelroad",
+        DATABASE_ADMIN_URL: "postgresql://admin_service_login:pass@localhost:5432/mytravelroad",
       })
     ).not.toThrow();
+
+    // Even in non-production, superuser or migration_owner on runtime URLs is rejected
+    expect(() =>
+      assertRuntimeRolePoolsConfigured({
+        NODE_ENV: "test",
+        DATABASE_URL: "postgresql://postgres:pass@127.0.0.1:5432/mytravelroad_test",
+        DATABASE_AUTH_URL: "postgresql://auth_service_login:pass@127.0.0.1:5432/mytravelroad_test",
+        DATABASE_ADMIN_URL: "postgresql://admin_service_login:pass@127.0.0.1:5432/mytravelroad_test",
+      })
+    ).toThrowError(/superuser role/);
+
+    expect(() =>
+      assertRuntimeRolePoolsConfigured({
+        NODE_ENV: "development",
+        DATABASE_URL: "postgresql://app_user_login:pass@127.0.0.1:5432/mytravelroad_test",
+        DATABASE_AUTH_URL: "postgresql://migration_owner:pass@127.0.0.1:5432/mytravelroad_test",
+        DATABASE_ADMIN_URL: "postgresql://admin_service_login:pass@127.0.0.1:5432/mytravelroad_test",
+      })
+    ).toThrowError(/must not use migration_owner/);
+  });
+
+  it("verifies connectDatabase checks live non-superuser identities across all 3 connected pools", async () => {
+    const clients = await connectDatabase(
+      {
+        NODE_ENV: "production",
+        DATABASE_URL:
+          "postgresql://app_user_login:secret@db.example.com:6543/prod?sslmode=verify-full",
+        DATABASE_AUTH_URL:
+          "postgresql://auth_service_login:secret@db.example.com:6543/prod?sslmode=verify-full",
+        DATABASE_ADMIN_URL:
+          "postgresql://admin_service_login:secret@db.example.com:6543/prod?sslmode=verify-full",
+        DIRECT_URL:
+          "postgresql://migration_owner:secret@db.example.com:5432/prod?sslmode=verify-full",
+        DATABASE_NAME: "prod",
+      },
+      {
+        clientFactory: () =>
+          ({
+            $connect: vi.fn().mockResolvedValue(undefined),
+            $disconnect: vi.fn().mockResolvedValue(undefined),
+          }) as unknown as PrismaClient,
+        identityExecutor: async (_client, roleKey) => ({
+          currentUser:
+            roleKey === "app"
+              ? "app_user_login"
+              : roleKey === "auth"
+              ? "auth_service_login"
+              : "admin_service_login",
+          sessionUser:
+            roleKey === "app"
+              ? "app_user_login"
+              : roleKey === "auth"
+              ? "auth_service_login"
+              : "admin_service_login",
+          rolsuper: false,
+        }),
+      }
+    );
+
+    expect(clients.identities.app.rolsuper).toBe(false);
+    expect(clients.identities.auth.currentUser).toBe("auth_service_login");
+    expect(clients.identities.admin.currentUser).toBe("admin_service_login");
+    await disconnectDatabase();
   });
 
   it("throws in production when DATABASE_AUTH_URL, DATABASE_ADMIN_URL, or DIRECT_URL is missing", () => {

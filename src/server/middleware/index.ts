@@ -10,7 +10,6 @@ export {
 } from "./request-logger";
 export { notFoundHandler, errorHandler } from "./error-handler";
 export {
-  authenticate,
   createAuthenticateMiddleware,
 } from "./authenticate";
 export {

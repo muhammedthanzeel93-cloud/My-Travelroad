@@ -10,7 +10,10 @@
 
 import crypto from "node:crypto";
 import { PrismaClient } from "@prisma/client";
-import { prisma as defaultPrisma } from "../../lib/db";
+import {
+  assertNotDefaultSingleton,
+  assertValidPrismaClient,
+} from "../../lib/runtime-clients";
 import { verifyPassword } from "../auth/password";
 import { signAccessToken, ACCESS_TOKEN_EXPIRATION_SECONDS } from "../auth/jwt";
 import { generateRefreshToken } from "../auth/refresh-token";
@@ -238,19 +241,30 @@ async function recordSuccessfulLogin(
  * Authenticates user credentials and issues a short-lived JWT access token.
  *
  * @param input Validated login request input (normalized email and candidate password)
- * @param prismaClient Prisma client instance (defaults to shared singleton, injectable for testing)
+ * @param prismaClient Explicit auth_service_login PrismaClient instance
  * @returns Authenticated user projection and signed Bearer token
  */
 export async function authenticateLogin(
   input: LoginRequestInput,
-  prismaClient: PrismaClient = defaultPrisma,
+  prismaClient: PrismaClient,
   sessionStore?: RedisSessionStore,
   metadata?: { ipAddress?: string; userAgent?: string }
 ): Promise<LoginResult> {
+  const authClient = assertValidPrismaClient(
+    prismaClient,
+    "prismaClient",
+    "authenticateLogin (auth_service_login)"
+  );
+  assertNotDefaultSingleton(
+    authClient,
+    "prismaClient",
+    "authenticateLogin (auth_service_login)"
+  );
+
   const normalizedEmail = input.email.toLowerCase();
 
   // 1. Retrieve account and associated security credentials
-  const account = await prismaClient.account.findUnique({
+  const account = await authClient.account.findUnique({
     where: { email: normalizedEmail },
     include: {
       securityCredentials: true,
@@ -312,7 +326,7 @@ export async function authenticateLogin(
 
   if (!isPasswordValid) {
     // Increment failed attempt counter atomically with PostgreSQL row-level locking
-    await recordFailedLogin(prismaClient, account.id);
+    await recordFailedLogin(authClient, account.id);
 
     throw new UnauthorizedError(
       "Invalid email or password",
@@ -339,7 +353,7 @@ export async function authenticateLogin(
   // Their token will carry `emailVerified: false`, allowing read-only or verification access.
 
   // 6. Successful Authentication: Concurrency-safe reset of failed attempts & update lastLoginAt
-  await recordSuccessfulLogin(prismaClient, account.id);
+  await recordSuccessfulLogin(authClient, account.id);
 
   // 7. Session persistence in Redis (when sessionStore is configured)
   let rawRefreshToken: string | undefined;

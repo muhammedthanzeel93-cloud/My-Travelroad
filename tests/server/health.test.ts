@@ -4,12 +4,21 @@
 
 import { describe, it, expect, vi } from "vitest";
 import request from "supertest";
-import { createApp } from "../../src/server/app";
+import { createApp, type AppOptions } from "../../src/server/app";
 import { PrismaClient } from "@prisma/client";
+
+const makeStubClient = () => ({ $queryRaw: vi.fn() }) as unknown as PrismaClient;
+const createTestHealthApp = (overrides: Partial<AppOptions> = {}) =>
+  createApp({
+    prismaClient: overrides.prismaClient ?? makeStubClient(),
+    authPrismaClient: overrides.authPrismaClient ?? makeStubClient(),
+    adminPrismaClient: overrides.adminPrismaClient ?? makeStubClient(),
+    ...overrides,
+  });
 
 describe("Health & Readiness Probes", () => {
   it("GET /health returns 200 OK with liveness metrics", async () => {
-    const app = createApp();
+    const app = createTestHealthApp();
 
     const response = await request(app).get("/health");
 
@@ -26,7 +35,7 @@ describe("Health & Readiness Probes", () => {
   });
 
   it("GET /api/v1/health also returns 200 OK via versioned router", async () => {
-    const app = createApp();
+    const app = createTestHealthApp();
 
     const response = await request(app).get("/api/v1/health");
 
@@ -40,7 +49,7 @@ describe("Health & Readiness Probes", () => {
       $queryRaw: vi.fn().mockResolvedValue([{ "?column?": 1 }]),
     } as unknown as PrismaClient;
 
-    const app = createApp({ prismaClient: mockPrisma });
+    const app = createTestHealthApp({ prismaClient: mockPrisma });
 
     const response = await request(app).get("/health/ready");
 
@@ -64,7 +73,7 @@ describe("Health & Readiness Probes", () => {
       $queryRaw: vi.fn().mockRejectedValue(sensitiveError),
     } as unknown as PrismaClient;
 
-    const app = createApp({ prismaClient: mockPrisma });
+    const app = createTestHealthApp({ prismaClient: mockPrisma });
 
     const response = await request(app).get("/health/ready");
 
@@ -94,7 +103,7 @@ describe("Health & Readiness Probes", () => {
     } as unknown as PrismaClient;
 
     const okStore = { ping: vi.fn().mockResolvedValue(true) } as any;
-    const readyApp = createApp({
+    const readyApp = createTestHealthApp({
       prismaClient: mockPrisma,
       sessionStore: okStore,
       includeRedisReadinessProbe: true,
@@ -109,7 +118,7 @@ describe("Health & Readiness Probes", () => {
     });
 
     const failingStore = { ping: vi.fn().mockResolvedValue(false) } as any;
-    const failingApp = createApp({
+    const failingApp = createTestHealthApp({
       prismaClient: mockPrisma,
       sessionStore: failingStore,
       includeRedisReadinessProbe: true,

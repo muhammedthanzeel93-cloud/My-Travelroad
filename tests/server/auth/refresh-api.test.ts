@@ -4,6 +4,7 @@
  */
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
+import type { PrismaClient } from "@prisma/client";
 import request from "supertest";
 import RedisMock from "ioredis-mock";
 import { setupRedisMock } from "../helpers/redis-mock.helper";
@@ -76,7 +77,9 @@ describe("Authentication Session Endpoints (Login, Refresh, Logout)", () => {
     };
 
     app = createApp({
-      prismaClient: mockPrisma,
+      prismaClient: { $queryRaw: vi.fn() } as unknown as PrismaClient,
+      authPrismaClient: mockPrisma,
+      adminPrismaClient: { $queryRaw: vi.fn() } as unknown as PrismaClient,
       sessionStore,
       corsOrigins: ["http://localhost:3000"],
     });

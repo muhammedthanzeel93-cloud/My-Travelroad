@@ -476,7 +476,9 @@ describe("Initial Session Creation — Fail-Closed & Partial Write Rollback", ()
     };
 
     const app = createApp({
-      prismaClient: mockPrisma as any,
+      prismaClient: { $queryRaw: vi.fn() } as any,
+      authPrismaClient: mockPrisma as any,
+      adminPrismaClient: { $queryRaw: vi.fn() } as any,
       sessionStore: failingStore,
       rateLimiter: ((_req: any, _res: any, next: any) => next()) as any,
     });

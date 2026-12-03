@@ -6,7 +6,10 @@
 
 import { Request, Response, NextFunction } from "express";
 import { PrismaClient } from "@prisma/client";
-import { prisma } from "../../lib/db";
+import {
+  assertNotDefaultSingleton,
+  assertValidPrismaClient,
+} from "../../lib/runtime-clients";
 import { sanitizeErrorForLog } from "../../config/logger";
 import {
   verifyAccessToken,
@@ -27,12 +30,24 @@ import { ErrorCode } from "../errors/error-codes";
 
 /**
  * Authentication Middleware Factory
- * Supports dependency injection for unit testing with mock Prisma clients.
+ * Requires an explicit auth_service_login PrismaClient (or test mock).
+ * Rejects omitted clients and default-singleton substitution at construction time.
  */
 export function createAuthenticateMiddleware(
-  dbClient: PrismaClient = prisma,
+  dbClient: PrismaClient,
   verifyOptions?: VerifyTokenOptions
 ) {
+  const validatedDbClient = assertValidPrismaClient(
+    dbClient,
+    "dbClient",
+    "authentication middleware (auth_service_login)"
+  );
+  assertNotDefaultSingleton(
+    validatedDbClient,
+    "dbClient",
+    "authentication middleware (auth_service_login)"
+  );
+
   return async function authenticate(
     req: Request,
     _res: Response,
@@ -83,7 +98,7 @@ export function createAuthenticateMiddleware(
       const claims = await verifyAccessToken(token, verifyOptions);
 
       // Retrieve authoritative account state from PostgreSQL
-      const account = await dbClient.account.findUnique({
+      const account = await validatedDbClient.account.findUnique({
         where: { id: claims.sub },
         select: {
           id: true,
@@ -199,8 +214,3 @@ export function createAuthenticateMiddleware(
     }
   };
 }
-
-/**
- * Default singleton authentication middleware bound to primary Prisma client.
- */
-export const authenticate = createAuthenticateMiddleware(prisma);

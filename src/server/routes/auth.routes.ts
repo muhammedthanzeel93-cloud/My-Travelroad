@@ -6,7 +6,11 @@
 
 import { Router, Request, Response, NextFunction, RequestHandler } from "express";
 import { PrismaClient } from "@prisma/client";
-import { prisma as defaultPrisma } from "../../lib/db";
+import {
+  DatabaseConfigurationError,
+  assertNotDefaultSingleton,
+  assertValidPrismaClient,
+} from "../../lib/runtime-clients";
 import { registerRequestSchema } from "../auth/register.schema";
 import { loginRequestSchema } from "../auth/login.schema";
 import { registerTouristAccount, RegistrationResult } from "../services/registration.service";
@@ -32,8 +36,7 @@ import { env } from "../../config/env";
 import { ApiSuccessResponse } from "../types/response.types";
 
 export interface AuthRouterOptions {
-  prismaClient?: PrismaClient;
-  authPrismaClient?: PrismaClient;
+  authPrismaClient: PrismaClient;
   rateLimiter?: RequestHandler;
   loginRateLimiter?: RequestHandler;
   sessionStore?: RedisSessionStore;
@@ -47,9 +50,30 @@ export interface AuthRouterOptions {
  * - POST /refresh: Token rotation and session renewal (5 req/min per IP, CSRF protected)
  * - POST /logout: Single-device session revocation and cookie clearing
  */
-export function createAuthRouter(options: AuthRouterOptions = {}): Router {
+export function createAuthRouter(options: AuthRouterOptions): Router {
+  if (
+    !options?.authPrismaClient &&
+    options &&
+    typeof options === "object" &&
+    "prismaClient" in options
+  ) {
+    throw new DatabaseConfigurationError(
+      "CONFIGURATION ERROR: Authentication router requires explicit 'authPrismaClient' and cannot substitute 'prismaClient'."
+    );
+  }
+
+  const dbClient = assertValidPrismaClient(
+    options?.authPrismaClient,
+    "authPrismaClient",
+    "authentication router (auth_service_login)"
+  );
+  assertNotDefaultSingleton(
+    dbClient,
+    "authPrismaClient",
+    "authentication router (auth_service_login)"
+  );
+
   const router = Router();
-  const dbClient = options.authPrismaClient ?? options.prismaClient ?? defaultPrisma;
   const sessionStore = options.sessionStore ?? new RedisSessionStore();
   const sessionService = new SessionService(sessionStore);
 

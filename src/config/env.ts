@@ -419,7 +419,7 @@ function getActiveEnv(): Env {
   const sourceEnv = { ...process.env };
   if (isTest && !sourceEnv.DATABASE_URL) {
     sourceEnv.DATABASE_URL =
-      "postgresql://postgres:postgres@localhost:5432/mytravelroad_test?schema=public";
+      "postgresql://no_fallback:unused@127.0.0.1:59999/no_fallback_test";
   }
   if (isTest && !sourceEnv.JWT_SECRET) {
     sourceEnv.JWT_SECRET =

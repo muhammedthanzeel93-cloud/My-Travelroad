@@ -5,13 +5,31 @@
 import { describe, it, expect, vi } from "vitest";
 import request from "supertest";
 import { PrismaClient } from "@prisma/client";
-import { createApp } from "../../src/server/app";
+import { createApp, type AppOptions } from "../../src/server/app";
 import { signAccessToken } from "../../src/server/auth/jwt";
 import { getClientIp } from "../../src/server/middleware/rate-limiter";
+import { DatabaseConfigurationError } from "../../src/lib/runtime-clients";
+
+function createDummyMockPrisma(): PrismaClient {
+  return {
+    $queryRaw: vi.fn().mockResolvedValue([]),
+  } as unknown as PrismaClient;
+}
+
+function createIsolatedMockApp(
+  overrides: Partial<AppOptions> = {}
+) {
+  return createApp({
+    prismaClient: overrides.prismaClient ?? createDummyMockPrisma(),
+    authPrismaClient: overrides.authPrismaClient ?? createDummyMockPrisma(),
+    adminPrismaClient: overrides.adminPrismaClient ?? createDummyMockPrisma(),
+    ...overrides,
+  });
+}
 
 describe("Express Application Factory", () => {
   it("initializes Express application with Helmet security headers", async () => {
-    const app = createApp();
+    const app = createIsolatedMockApp();
 
     const response = await request(app).get("/health");
 
@@ -24,7 +42,7 @@ describe("Express Application Factory", () => {
   });
 
   it("permits allowed CORS origins and sets access-control headers", async () => {
-    const app = createApp({
+    const app = createIsolatedMockApp({
       corsOrigins: ["http://localhost:3000", "https://mytravelroad.com"],
     });
 
@@ -38,7 +56,7 @@ describe("Express Application Factory", () => {
   });
 
   it("blocks unauthorized CORS origins with generic 403 FORBIDDEN_ACCESS without reflecting attacker input", async () => {
-    const app = createApp({
+    const app = createIsolatedMockApp({
       corsOrigins: ["http://localhost:3000"],
     });
 
@@ -66,7 +84,7 @@ describe("Express Application Factory", () => {
   });
 
   it("enforces 100kb payload size limit on JSON bodies", async () => {
-    const app = createApp();
+    const app = createIsolatedMockApp();
 
     // Create a payload larger than 100kb (~120kb)
     const largeData = {
@@ -83,18 +101,18 @@ describe("Express Application Factory", () => {
   });
 
   it("sets strict API CSP headers and defaults trust proxy to false unless explicitly enabled", async () => {
-    const defaultApp = createApp();
+    const defaultApp = createIsolatedMockApp();
     expect(defaultApp.get("trust proxy")).toBe(false);
 
     const healthResponse = await request(defaultApp).get("/health");
     expect(healthResponse.headers["content-security-policy"]).toContain("default-src 'none'");
     expect(healthResponse.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
 
-    const proxiedApp = createApp({ trustProxy: 1 });
+    const proxiedApp = createIsolatedMockApp({ trustProxy: 1 });
     expect(proxiedApp.get("trust proxy")).toBe(1);
   });
 
-  it("routes /api/v1/admin/destinations requests through adminPrismaClient when provided", async () => {
+  it("routes /api/v1/admin/destinations authentication through authPrismaClient and queries through adminPrismaClient", async () => {
     const accountId = "550e8400-e29b-41d4-a716-446655440010";
     const token = await signAccessToken({
       sub: accountId,
@@ -106,7 +124,8 @@ describe("Express Application Factory", () => {
       gen: 1,
     });
 
-    const publicFindUnique = vi.fn().mockResolvedValue({
+    const publicFindUnique = vi.fn();
+    const authFindUnique = vi.fn().mockResolvedValue({
       id: accountId,
       email: "traveler@example.com",
       emailVerified: true,
@@ -117,18 +136,11 @@ describe("Express Application Factory", () => {
       securityCredentials: { passwordChangedAt: null },
       touristProfile: null,
     });
-    const adminFindUnique = vi.fn().mockResolvedValue({
-      id: accountId,
-      email: "traveler@example.com",
-      emailVerified: true,
-      status: "active",
-      type: "individual",
-      role: "traveler",
-      securityCredentials: { passwordChangedAt: null },
-    });
+    const adminFindUnique = vi.fn();
 
     const app = createApp({
       prismaClient: { account: { findUnique: publicFindUnique } } as unknown as PrismaClient,
+      authPrismaClient: { account: { findUnique: authFindUnique } } as unknown as PrismaClient,
       adminPrismaClient: { account: { findUnique: adminFindUnique } } as unknown as PrismaClient,
     });
 
@@ -137,7 +149,8 @@ describe("Express Application Factory", () => {
       .set("Authorization", `Bearer ${token}`);
 
     expect(adminResponse.status).toBe(403);
-    expect(adminFindUnique).toHaveBeenCalledTimes(1);
+    expect(authFindUnique).toHaveBeenCalledTimes(1);
+    expect(adminFindUnique).not.toHaveBeenCalled();
     expect(publicFindUnique).not.toHaveBeenCalled();
 
     const authMeResponse = await request(app)
@@ -145,42 +158,35 @@ describe("Express Application Factory", () => {
       .set("Authorization", `Bearer ${token}`);
 
     expect(authMeResponse.status).toBe(200);
-    expect(publicFindUnique).toHaveBeenCalledTimes(2);
-    expect(adminFindUnique).toHaveBeenCalledTimes(1);
+    expect(authFindUnique).toHaveBeenCalledTimes(3);
+    expect(adminFindUnique).not.toHaveBeenCalled();
+    expect(publicFindUnique).not.toHaveBeenCalled();
   });
 
-  it("falls back to prismaClient on admin routes when adminPrismaClient is omitted", async () => {
-    const accountId = "550e8400-e29b-41d4-a716-446655440011";
-    const token = await signAccessToken({
-      sub: accountId,
-      email: "fallback@example.com",
-      role: "traveler",
-      emailVerified: true,
-      type: "individual",
-      status: "active",
-      gen: 1,
-    });
+  it("fails closed when role-specific clients are omitted or reused across boundaries", () => {
+    const publicClient = createDummyMockPrisma();
+    const authClient = createDummyMockPrisma();
 
-    const sharedFindUnique = vi.fn().mockResolvedValue({
-      id: accountId,
-      email: "fallback@example.com",
-      emailVerified: true,
-      status: "active",
-      type: "individual",
-      role: "traveler",
-      securityCredentials: { passwordChangedAt: null },
-    });
+    expect(() =>
+      createApp({
+        prismaClient: publicClient,
+        authPrismaClient: authClient,
+      } as any)
+    ).toThrow(DatabaseConfigurationError);
 
-    const app = createApp({
-      prismaClient: { account: { findUnique: sharedFindUnique } } as unknown as PrismaClient,
-    });
+    expect(() =>
+      createApp({
+        prismaClient: publicClient,
+      } as any)
+    ).toThrow(DatabaseConfigurationError);
 
-    const response = await request(app)
-      .get("/api/v1/admin/destinations")
-      .set("Authorization", `Bearer ${token}`);
-
-    expect(response.status).toBe(403);
-    expect(sharedFindUnique).toHaveBeenCalledTimes(1);
+    expect(() =>
+      createApp({
+        prismaClient: publicClient,
+        authPrismaClient: publicClient,
+        adminPrismaClient: authClient,
+      })
+    ).toThrow(/distinct PrismaClient instances/);
   });
 
   it("ignores X-Forwarded-For when trust proxy is false and honors it when trustProxy is enabled", async () => {
@@ -190,7 +196,7 @@ describe("Express Application Factory", () => {
       next();
     };
 
-    const untrustedApp = createApp({ rateLimiter: spyRateLimiter });
+    const untrustedApp = createIsolatedMockApp({ rateLimiter: spyRateLimiter });
     const untrustedRes = await request(untrustedApp)
       .post("/api/v1/auth/register")
       .set("X-Forwarded-For", "203.0.113.50")
@@ -199,7 +205,7 @@ describe("Express Application Factory", () => {
     expect(untrustedRes.status).toBe(422);
     expect(capturedIps[0]).not.toBe("203.0.113.50");
 
-    const trustedApp = createApp({ trustProxy: 1, rateLimiter: spyRateLimiter });
+    const trustedApp = createIsolatedMockApp({ trustProxy: 1, rateLimiter: spyRateLimiter });
     const trustedRes = await request(trustedApp)
       .post("/api/v1/auth/register")
       .set("X-Forwarded-For", "203.0.113.50")

@@ -6,7 +6,7 @@
 
 import { Router, Request, Response, NextFunction } from "express";
 import { PrismaClient } from "@prisma/client";
-import { prisma as defaultPrisma } from "../../lib/db";
+import { assertValidPrismaClient } from "../../lib/runtime-clients";
 import { DestinationService } from "./destination.service";
 import {
   listDestinationsQuerySchema,
@@ -14,12 +14,16 @@ import {
 } from "./destination.schema";
 
 export interface DestinationRouterOptions {
-  prismaClient?: PrismaClient;
+  prismaClient: PrismaClient;
 }
 
-export function createDestinationRouter(options: DestinationRouterOptions = {}): Router {
+export function createDestinationRouter(options: DestinationRouterOptions): Router {
   const router = Router();
-  const dbClient = options.prismaClient ?? defaultPrisma;
+  const dbClient = assertValidPrismaClient(
+    options?.prismaClient,
+    "prismaClient",
+    "public destination router (app_user_login)"
+  );
   const service = new DestinationService(dbClient);
 
   /**

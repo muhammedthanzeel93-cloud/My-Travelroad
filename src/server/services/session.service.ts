@@ -9,6 +9,10 @@
 
 import crypto from "node:crypto";
 import { PrismaClient } from "@prisma/client";
+import {
+  assertNotDefaultSingleton,
+  assertValidPrismaClient,
+} from "../../lib/runtime-clients";
 import { RedisSessionStore } from "../redis/session.store";
 import {
   parseRefreshToken,
@@ -50,6 +54,17 @@ export class SessionService {
     metadata: SessionClientMetadata,
     prismaClient: PrismaClient
   ): Promise<RefreshSessionResult> {
+    const authClient = assertValidPrismaClient(
+      prismaClient,
+      "prismaClient",
+      "SessionService.rotateRefreshSession (auth_service_login)"
+    );
+    assertNotDefaultSingleton(
+      authClient,
+      "prismaClient",
+      "SessionService.rotateRefreshSession (auth_service_login)"
+    );
+
     // 1. Strict cookie presence check
     if (!rawCookie || typeof rawCookie !== "string" || rawCookie.trim().length === 0) {
       throw new UnauthorizedError(

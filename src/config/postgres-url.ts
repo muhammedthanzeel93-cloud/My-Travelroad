@@ -254,20 +254,37 @@ interface ParsedRoleUrlEntry {
   isRuntime: boolean;
 }
 
-/**
- * Validates production PostgreSQL URLs for existence, exact canonical identity mapping,
- * optional explicit provider prefix/tenant overrides, shared target database, TLS, and unpooled migrations.
- * Never exposes passwords, hosts, or raw URLs in returned error messages.
- */
-export function validateProductionPostgresEnvironment(
-  inputs: ProductionPostgresInputs
-): ProductionPostgresIssue[] {
-  const issues: ProductionPostgresIssue[] = [];
-  const expectedDb = inputs.expectedDatabaseName?.trim() || undefined;
-  const rawPrefix = inputs.usernamePrefix?.trim() || undefined;
-  const rawTenantId = inputs.poolerTenantId?.trim() || undefined;
+export interface RuntimeStartupPostgresOptions {
+  /**
+   * Enforces full hosted-production security constraints (non-loopback hosts,
+   * mandatory TLS on all hosts, and unpooled DIRECT_URL = migration_owner).
+   * When false, all three separated runtime role identities remain mandatory,
+   * while loopback development/CI hosts and omitted DIRECT_URL are permitted.
+   */
+  requireStrictProductionSecurity?: boolean;
+}
 
+export interface ExpectedRuntimeRolesResolution {
+  prefix: string;
+  roles: {
+    app: string;
+    auth: string;
+    admin: string;
+  };
+  issues: ProductionPostgresIssue[];
+}
+
+/**
+ * Resolves the expected server-side PostgreSQL LOGIN roles (`current_user` / `session_user`)
+ * after applying any explicit DB_USERNAME_PREFIX modifier.
+ */
+export function resolveExpectedRuntimeRoles(inputs: {
+  usernamePrefix?: string;
+}): ExpectedRuntimeRolesResolution {
+  const issues: ProductionPostgresIssue[] = [];
+  const rawPrefix = inputs.usernamePrefix?.trim() || undefined;
   let validPrefix = "";
+
   if (rawPrefix !== undefined) {
     if (!DB_USERNAME_PREFIX_REGEX.test(rawPrefix)) {
       issues.push({
@@ -279,6 +296,37 @@ export function validateProductionPostgresEnvironment(
       validPrefix = rawPrefix;
     }
   }
+
+  return {
+    prefix: validPrefix,
+    roles: {
+      app: `${validPrefix}${CANONICAL_CONNECTION_IDENTITIES.DATABASE_URL}`,
+      auth: `${validPrefix}${CANONICAL_CONNECTION_IDENTITIES.DATABASE_AUTH_URL}`,
+      admin: `${validPrefix}${CANONICAL_CONNECTION_IDENTITIES.DATABASE_ADMIN_URL}`,
+    },
+    issues,
+  };
+}
+
+/**
+ * Validates runtime application PostgreSQL URLs (and DIRECT_URL when strict production mode is enabled)
+ * for existence, exact canonical identity mapping, distinct role identities, shared target database,
+ * TLS, and unpooled migrations without exposing credentials or hosts.
+ */
+export function validateRuntimeStartupPostgresEnvironment(
+  inputs: ProductionPostgresInputs,
+  options: RuntimeStartupPostgresOptions = {}
+): ProductionPostgresIssue[] {
+  const requireStrictProd = options.requireStrictProductionSecurity ?? true;
+  const issues: ProductionPostgresIssue[] = [];
+  const expectedDb = inputs.expectedDatabaseName?.trim() || undefined;
+  const rawPrefix = inputs.usernamePrefix?.trim() || undefined;
+  const rawTenantId = inputs.poolerTenantId?.trim() || undefined;
+
+  const { prefix: validPrefix, issues: prefixIssues } = resolveExpectedRuntimeRoles({
+    usernamePrefix: rawPrefix,
+  });
+  issues.push(...prefixIssues);
 
   let validTenantId: string | undefined;
   if (rawTenantId !== undefined) {
@@ -302,7 +350,9 @@ export function validateProductionPostgresEnvironment(
     { field: "DATABASE_URL", label: "public application", raw: inputs.databaseUrl?.trim(), isRuntime: true },
     { field: "DATABASE_AUTH_URL", label: "authentication", raw: inputs.authUrl?.trim(), isRuntime: true },
     { field: "DATABASE_ADMIN_URL", label: "administrative", raw: inputs.adminUrl?.trim(), isRuntime: true },
-    { field: "DIRECT_URL", label: "migration", raw: inputs.directUrl?.trim(), isRuntime: false },
+    ...(requireStrictProd
+      ? [{ field: "DIRECT_URL" as const, label: "migration", raw: inputs.directUrl?.trim(), isRuntime: false }]
+      : []),
   ];
 
   const entries: ParsedRoleUrlEntry[] = definitions.map((def) => {
@@ -320,7 +370,7 @@ export function validateProductionPostgresEnvironment(
       const msg =
         entry.field === "DIRECT_URL"
           ? "DIRECT_URL is required in production for unpooled database migrations."
-          : `${entry.field} is required in production for ${entry.label} role isolation.`;
+          : `${entry.field} is required for ${entry.label} role isolation.`;
       issues.push({ field: entry.field, message: msg });
       continue;
     }
@@ -333,7 +383,8 @@ export function validateProductionPostgresEnvironment(
       continue;
     }
 
-    if (isLocalHostname(entry.parsed.hostname)) {
+    const isLocalHost = isLocalHostname(entry.parsed.hostname);
+    if (requireStrictProd && isLocalHost) {
       issues.push({
         field: entry.field,
         message: `${entry.field} in production cannot target local loopback hostnames.`,
@@ -342,17 +393,17 @@ export function validateProductionPostgresEnvironment(
     }
 
     const sslMode = entry.parsed.searchParams.get("sslmode")?.toLowerCase();
-    if (!sslMode || !STRICT_PG_SSL_MODES.has(sslMode)) {
+    if (!isLocalHost && (!sslMode || !STRICT_PG_SSL_MODES.has(sslMode))) {
       issues.push({
         field: entry.field,
-        message: `${entry.field} targeting a non-local PostgreSQL host in production must enforce TLS (sslmode=require, verify-ca, or verify-full).`,
+        message: `${entry.field} targeting a non-local PostgreSQL host must enforce TLS (sslmode=require, verify-ca, or verify-full).`,
       });
     }
 
     if (!entry.username) {
       issues.push({
         field: entry.field,
-        message: `${entry.field} must specify an explicit database login identity in production.`,
+        message: `${entry.field} must specify an explicit database login identity.`,
       });
     } else if (
       (!rawPrefix || validPrefix) &&
@@ -378,12 +429,12 @@ export function validateProductionPostgresEnvironment(
     if (!entry.databaseName) {
       issues.push({
         field: entry.field,
-        message: `${entry.field} must specify an explicit target PostgreSQL database name in production.`,
+        message: `${entry.field} must specify an explicit target PostgreSQL database name.`,
       });
     } else if (expectedDb && entry.databaseName !== expectedDb) {
       issues.push({
         field: entry.field,
-        message: `${entry.field} does not target the expected production PostgreSQL database specified by DATABASE_NAME.`,
+        message: `${entry.field} does not target the expected PostgreSQL database specified by DATABASE_NAME.`,
       });
     }
 
@@ -396,7 +447,10 @@ export function validateProductionPostgresEnvironment(
     }
   }
 
-  const [publicEntry, authEntry, adminEntry, directEntry] = entries;
+  const publicEntry = entries.find((e) => e.field === "DATABASE_URL")!;
+  const authEntry = entries.find((e) => e.field === "DATABASE_AUTH_URL")!;
+  const adminEntry = entries.find((e) => e.field === "DATABASE_ADMIN_URL")!;
+  const directEntry = entries.find((e) => e.field === "DIRECT_URL");
 
   const runtimePairs: Array<[ParsedRoleUrlEntry, ParsedRoleUrlEntry]> = [
     [authEntry, publicEntry],
@@ -408,7 +462,7 @@ export function validateProductionPostgresEnvironment(
     if (entryA.raw === entryB.raw) {
       issues.push({
         field: entryA.field,
-        message: `${entryA.field} must be distinct from ${entryB.field} in production.`,
+        message: `${entryA.field} must be distinct from ${entryB.field}.`,
       });
     } else if (
       entryA.username &&
@@ -417,23 +471,24 @@ export function validateProductionPostgresEnvironment(
     ) {
       issues.push({
         field: entryA.field,
-        message: `${entryA.field} and ${entryB.field} must authenticate as distinct database roles in production.`,
+        message: `${entryA.field} and ${entryB.field} must authenticate as distinct database roles.`,
       });
     }
   }
 
   for (const runtimeEntry of [publicEntry, authEntry, adminEntry]) {
-    if (!directEntry.raw || !runtimeEntry.raw) continue;
-    if (
-      directEntry.raw === runtimeEntry.raw ||
-      (directEntry.username &&
-        runtimeEntry.username &&
-        directEntry.username.toLowerCase() === runtimeEntry.username.toLowerCase())
-    ) {
-      issues.push({
-        field: "DIRECT_URL",
-        message: `DIRECT_URL must use a separate migration identity and distinct database roles from ${runtimeEntry.field} in production.`,
-      });
+    if (directEntry?.raw && runtimeEntry.raw) {
+      if (
+        directEntry.raw === runtimeEntry.raw ||
+        (directEntry.username &&
+          runtimeEntry.username &&
+          directEntry.username.toLowerCase() === runtimeEntry.username.toLowerCase())
+      ) {
+        issues.push({
+          field: "DIRECT_URL",
+          message: `DIRECT_URL must use a separate migration identity and distinct database roles from ${runtimeEntry.field} in production.`,
+        });
+      }
     }
 
     if (
@@ -444,12 +499,13 @@ export function validateProductionPostgresEnvironment(
     ) {
       issues.push({
         field: runtimeEntry.field,
-        message: `${runtimeEntry.field} must target the same PostgreSQL database as DATABASE_URL in production.`,
+        message: `${runtimeEntry.field} must target the same PostgreSQL database as DATABASE_URL.`,
       });
     }
   }
 
   if (
+    directEntry &&
     publicEntry.databaseName &&
     directEntry.databaseName &&
     directEntry.databaseName !== publicEntry.databaseName
@@ -462,4 +518,17 @@ export function validateProductionPostgresEnvironment(
   }
 
   return issues;
+}
+
+/**
+ * Validates production PostgreSQL URLs for existence, exact canonical identity mapping,
+ * optional explicit provider prefix/tenant overrides, shared target database, TLS, and unpooled migrations.
+ * Never exposes passwords, hosts, or raw URLs in returned error messages.
+ */
+export function validateProductionPostgresEnvironment(
+  inputs: ProductionPostgresInputs
+): ProductionPostgresIssue[] {
+  return validateRuntimeStartupPostgresEnvironment(inputs, {
+    requireStrictProductionSecurity: true,
+  });
 }

@@ -5,6 +5,7 @@
 
 import { Router, RequestHandler } from "express";
 import { PrismaClient } from "@prisma/client";
+import { assertExplicitRuntimeClients } from "../../lib/runtime-clients";
 import { createHealthRouter } from "./health.routes";
 import { createAuthRouter } from "./auth.routes";
 import { RedisSessionStore } from "../redis/session.store";
@@ -12,22 +13,29 @@ import { createDestinationRouter } from "../destinations/destination.routes";
 import { createAdminDestinationRouter } from "../destinations/admin-destination.routes";
 
 export interface ApiRouterOptions {
-  prismaClient?: PrismaClient;
-  authPrismaClient?: PrismaClient;
-  adminPrismaClient?: PrismaClient;
+  prismaClient: PrismaClient;
+  authPrismaClient: PrismaClient;
+  adminPrismaClient: PrismaClient;
   rateLimiter?: RequestHandler;
   sessionStore?: RedisSessionStore;
   includeRedisReadinessProbe?: boolean;
 }
 
-export function createApiRouter(options: ApiRouterOptions = {}): Router {
+export function createApiRouter(options: ApiRouterOptions): Router {
+  const { prismaClient, authPrismaClient, adminPrismaClient } =
+    assertExplicitRuntimeClients({
+      prismaClient: options?.prismaClient,
+      authPrismaClient: options?.authPrismaClient,
+      adminPrismaClient: options?.adminPrismaClient,
+    });
+
   const router = Router();
 
   // Foundational health & readiness endpoints
   router.use(
     "/health",
     createHealthRouter({
-      prismaClient: options.prismaClient,
+      prismaClient,
       sessionStore: options.sessionStore,
       includeRedisProbe: options.includeRedisReadinessProbe,
     })
@@ -37,7 +45,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
   router.use(
     "/auth",
     createAuthRouter({
-      prismaClient: options.authPrismaClient ?? options.prismaClient,
+      authPrismaClient,
       rateLimiter: options.rateLimiter,
       sessionStore: options.sessionStore,
     })
@@ -47,7 +55,7 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
   router.use(
     "/destinations",
     createDestinationRouter({
-      prismaClient: options.prismaClient,
+      prismaClient,
     })
   );
 
@@ -55,8 +63,8 @@ export function createApiRouter(options: ApiRouterOptions = {}): Router {
   router.use(
     "/admin/destinations",
     createAdminDestinationRouter({
-      prismaClient: options.adminPrismaClient ?? options.prismaClient,
-      authPrismaClient: options.authPrismaClient,
+      adminPrismaClient,
+      authPrismaClient,
     })
   );
 

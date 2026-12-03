@@ -16,7 +16,15 @@ import express from "express";
 import request from "supertest";
 import type Redis from "ioredis";
 import { PrismaClient } from "@prisma/client";
+import { env } from "../../../src/config/env";
+import { prisma as defaultPublicSingleton } from "../../../src/lib/db";
+import { DatabaseConfigurationError } from "../../../src/lib/runtime-clients";
+import { bootstrap } from "../../../src/server/index";
 import { createApp } from "../../../src/server/app";
+import { createApiRouter } from "../../../src/server/routes";
+import { createAuthRouter } from "../../../src/server/routes/auth.routes";
+import { createHealthRouter } from "../../../src/server/routes/health.routes";
+import { createDestinationRouter } from "../../../src/server/destinations/destination.routes";
 import { createAdminDestinationRouter } from "../../../src/server/destinations/admin-destination.routes";
 import { DestinationService } from "../../../src/server/destinations/destination.service";
 import { createAuthenticateMiddleware } from "../../../src/server/middleware/authenticate";
@@ -437,7 +445,7 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
     expect(tracked.getCalls("bootstrap")).toHaveLength(0);
   });
 
-  it("5. proves missing role clients cannot silently fall back to bootstrap superuser or unreachable DATABASE_URL", async () => {
+  it("5. proves missing role clients, client reuse, and default-singleton substitution fail closed synchronously at wiring time", async () => {
     // Harness guard refuses injecting bootstrap client
     expect(() =>
       assertNoBootstrapClientInAppOptions(clients, {
@@ -447,31 +455,44 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       })
     ).toThrow(/Bootstrap fixture client.*must NEVER be injected/i);
 
-    // Even when createApp() is instantiated with only prismaClient=tracked.app (omitting auth & admin),
-    // PG executes as app_user_login and fails rather than escalating via bootstrap or DATABASE_URL sentinel.
-    const unisolatedApp = createApp({
-      prismaClient: tracked.app,
-      sessionStore,
-    });
+    // Production app/router factories reject missing role clients instead of falling back onto app_user_login
+    expect(() =>
+      createApp({
+        prismaClient: tracked.app,
+        sessionStore,
+      } as any)
+    ).toThrow(DatabaseConfigurationError);
 
-    tracked.clear();
-    const regFail = await request(unisolatedApp)
-      .post("/api/v1/auth/register")
-      .send({
-        email: `b2b-nofallback-${Date.now()}@example.com`,
-        password: "StrongPassword123!",
-        displayName: "Should Fail",
-        handle: `b2b_nf_${Date.now()}`,
-      });
-    expect(regFail.status).toBe(500);
-    expect(tracked.getCalls("bootstrap")).toHaveLength(0);
+    expect(() =>
+      createApiRouter({
+        prismaClient: tracked.app,
+        authPrismaClient: tracked.auth,
+      } as any)
+    ).toThrow(/adminPrismaClient/);
 
-    tracked.clear();
-    const adminFail = await request(unisolatedApp)
-      .get(`/api/v1/admin/destinations/${restrictedDestId}`)
-      .set("Authorization", `Bearer ${curator.token}`);
-    expect(adminFail.status).toBe(503);
-    expect(tracked.getCalls("bootstrap")).toHaveLength(0);
+    expect(() =>
+      createAuthRouter({
+        prismaClient: tracked.app,
+      } as any)
+    ).toThrow(/cannot substitute 'prismaClient'/);
+
+    expect(() => createDestinationRouter({} as any)).toThrow(/prismaClient/);
+    expect(() => createHealthRouter({} as any)).toThrow(/prismaClient/);
+
+    // Reject client reuse across privilege boundaries
+    expect(() =>
+      createApp({
+        prismaClient: clients.app,
+        authPrismaClient: clients.app,
+        adminPrismaClient: clients.admin,
+        sessionStore,
+      })
+    ).toThrow(/distinct PrismaClient instances/);
+
+    // Reject manual default public singleton substitution into auth/admin boundaries
+    expect(() => createAuthenticateMiddleware(defaultPublicSingleton)).toThrow(
+      /Default public Prisma singleton/
+    );
   });
 
   it("6. proves app_user_login cannot perform admin destination writes or read raw destination_locations", async () => {
@@ -480,7 +501,7 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
     miswiredAdminApp.use(
       "/api/v1/admin/destinations",
       createAdminDestinationRouter({
-        prismaClient: clients.app,
+        adminPrismaClient: clients.app,
         authPrismaClient: clients.auth,
       })
     );
@@ -573,7 +594,29 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
     );
   });
 
-  it("8. proves admin_service_login cannot access authentication-only security credentials or mutate audit tables", async () => {
+  it("8. proves createAdminDestinationRouter fails closed without explicit authPrismaClient and admin_service_login hits PG 42501 on auth/audit tampering", async () => {
+    // Closed F-02 at router wiring time: admin router cannot omit authPrismaClient or substitute prismaClient
+    expect(() =>
+      createAdminDestinationRouter({
+        adminPrismaClient: clients.admin,
+      } as any)
+    ).toThrow(/authPrismaClient/);
+
+    expect(() =>
+      createAdminDestinationRouter({
+        prismaClient: clients.admin,
+        authPrismaClient: clients.auth,
+      } as any)
+    ).toThrow(/cannot substitute 'prismaClient'/);
+
+    expect(() =>
+      createAdminDestinationRouter({
+        adminPrismaClient: clients.admin,
+        authPrismaClient: clients.admin,
+      })
+    ).toThrow(/distinct 'adminPrismaClient' and 'authPrismaClient'/);
+
+    // Direct PostgreSQL least-privilege defense-in-depth remains enforced if admin client attempts credential or audit mutations
     await expectPostgresPermissionDenied(
       clients.admin.accountSecurityCredential.findFirst(),
       "admin_service_login SELECT account_security_credentials"
@@ -586,22 +629,6 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       ),
       "admin_service_login authenticateLogin"
     );
-
-    // Also proves genuine F-02 boundary behavior when createAdminDestinationRouter omits authPrismaClient
-    const missingAuthApp = express();
-    missingAuthApp.use(express.json());
-    missingAuthApp.use(
-      "/api/v1/admin/destinations",
-      createAdminDestinationRouter({
-        prismaClient: clients.admin,
-      })
-    );
-    missingAuthApp.use(errorHandler);
-
-    const adminAuthFailRes = await request(missingAuthApp)
-      .get(`/api/v1/admin/destinations/${restrictedDestId}`)
-      .set("Authorization", `Bearer ${curator.token}`);
-    expect(adminAuthFailRes.status).toBe(503);
 
     await expectPostgresPermissionDenied(
       clients.admin.$executeRaw`UPDATE public.audit_logs SET action = 'TAMPERED' WHERE false`,
@@ -633,6 +660,119 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
         client.$executeRawUnsafe(`CREATE ROLE _b2b_unauth_role_${label}`),
         `${label} CREATE ROLE`
       );
+    }
+  });
+
+  it("10. proves bootstrap() validates live PG identities before accepting HTTP requests and rejects incomplete/superuser/migration_owner startup configs", async () => {
+    const validBootEnv = {
+      NODE_ENV: "test",
+      PORT: "4000",
+      JWT_SECRET: env.JWT_SECRET,
+      CORS_ALLOWED_ORIGINS: "http://localhost:3000",
+      DATABASE_URL: clients.config.app.url,
+      DATABASE_AUTH_URL: clients.config.auth.url,
+      DATABASE_ADMIN_URL: clients.config.admin.url,
+    };
+
+    // Missing auth URL rejects before opening HTTP port
+    const { DATABASE_AUTH_URL: _omitAuth, ...missingAuthEnv } = validBootEnv;
+    await expect(
+      bootstrap({
+        env: missingAuthEnv,
+        sessionStore,
+        port: 0,
+        exitOnFailure: false,
+        registerSignalHandlers: false,
+      })
+    ).rejects.toThrow(/DATABASE_AUTH_URL is required/);
+
+    // Bootstrap superuser URL on runtime pool rejects cleanly without exposing secrets
+    const bootstrapPassword = new URL(clients.config.bootstrap.url).password;
+    let bootSuperErr = "";
+    try {
+      await bootstrap({
+        env: {
+          ...validBootEnv,
+          DATABASE_AUTH_URL: clients.config.bootstrap.url,
+        },
+        sessionStore,
+        port: 0,
+        exitOnFailure: false,
+        registerSignalHandlers: false,
+      });
+    } catch (e) {
+      bootSuperErr = (e as Error).message;
+    }
+    expect(bootSuperErr).toMatch(/superuser role/);
+    if (bootstrapPassword) {
+      expect(bootSuperErr).not.toContain(decodeURIComponent(bootstrapPassword));
+    }
+
+    // migration_owner URL on runtime pool rejects cleanly when configured in CI
+    if (process.env.TEST_MIGRATION_DATABASE_URL) {
+      await expect(
+        bootstrap({
+          env: {
+            ...validBootEnv,
+            DATABASE_ADMIN_URL: process.env.TEST_MIGRATION_DATABASE_URL,
+          },
+          sessionStore,
+          port: 0,
+          exitOnFailure: false,
+          registerSignalHandlers: false,
+        })
+      ).rejects.toThrow(/must not use migration_owner/);
+    }
+
+    // Valid multi-role startup verifies live non-superuser identities and serves public/auth/admin routes strictly
+    const booted = await bootstrap({
+      env: validBootEnv,
+      sessionStore,
+      port: 0,
+      exitOnFailure: false,
+      registerSignalHandlers: false,
+    });
+
+    try {
+      expect(booted.runtimeClients.identities).toEqual({
+        app: { currentUser: "app_user_login", sessionUser: "app_user_login", rolsuper: false },
+        auth: {
+          currentUser: "auth_service_login",
+          sessionUser: "auth_service_login",
+          rolsuper: false,
+        },
+        admin: {
+          currentUser: "admin_service_login",
+          sessionUser: "admin_service_login",
+          rolsuper: false,
+        },
+      });
+
+      const readyRes = await request(booted.server).get("/health/ready").expect(200);
+      const readyJson = JSON.stringify(readyRes.body);
+      expect(readyRes.body.data.status).toBe("ready");
+      expect(readyJson).not.toContain("app_user_login");
+      expect(readyJson).not.toContain("auth_service_login");
+      expect(readyJson).not.toContain("admin_service_login");
+
+      const pubRes = await request(booted.server)
+        .get(`/api/v1/destinations/${restrictedSlug}/location`)
+        .expect(200);
+      expect(pubRes.body.data.isRestricted).toBe(true);
+      expect(pubRes.body.data.publicCoordinates).toEqual([76.2, 11.25]);
+
+      await request(booted.server)
+        .get("/api/v1/auth/me")
+        .set("Authorization", `Bearer ${curator.token}`)
+        .expect(200);
+
+      const adminRes = await request(booted.server)
+        .get(`/api/v1/admin/destinations/${restrictedDestId}`)
+        .set("Authorization", `Bearer ${curator.token}`)
+        .expect(200);
+      expect(adminRes.body.data.location.coordinates).toEqual([76.25, 11.29]);
+    } finally {
+      await booted.close();
     }
   });
 });

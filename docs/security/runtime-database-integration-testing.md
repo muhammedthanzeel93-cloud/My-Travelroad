@@ -104,12 +104,12 @@ npm run test:integration:redis
 
 ---
 
-## 6. Documented Known Failures & Remaining Remediation Gaps
+## 6. Fail-Closed Runtime Wiring Status & Remaining Remediation Backlog
 
-In strict compliance with TASK 02-B2-B boundaries (zero production `src/` or migration changes):
-- **Known Least-Privilege Failure (`F-02`, Verified Live):** Instantiating [`createAdminDestinationRouter`](../../src/server/destinations/admin-destination.routes.ts#L31) without an explicit `authPrismaClient` coalesces `authDbClient` onto `adminPrismaClient` (`admin_service_login`). Because `admin_service_role` has no `SELECT` privilege on `account_security_credentials`, authenticated admin requests fail with PostgreSQL `42501` -> HTTP `503 SERVICE_UNAVAILABLE`. `multi-role-identity.integration.test.ts` (Test 8) explicitly asserts this boundary behavior without masking it.
-- **Unisolated Default Fallbacks (`F-01`):** Calling `createApp({ prismaClient: clients.app })` without `authPrismaClient`/`adminPrismaClient` falls back to `app_user_login` (`500`/`503` on auth/admin routes), rather than failing closed at router construction time (`assert`ed in Test 5).
+- **Closed in TASK 02-B2-C (`F-01`, `F-02`, `F-05` Startup, `F-09` Crash Logs):**
+  - [`createApp`](../../src/server/app.ts), [`createApiRouter`](../../src/server/routes/index.ts), [`createAuthRouter`](../../src/server/routes/auth.routes.ts), [`createDestinationRouter`](../../src/server/destinations/destination.routes.ts), [`createAdminDestinationRouter`](../../src/server/destinations/admin-destination.routes.ts), [`createHealthRouter`](../../src/server/routes/health.routes.ts), [`createAuthenticateMiddleware`](../../src/server/middleware/authenticate.ts), and services now fail closed synchronously via [`src/lib/runtime-clients.ts`](../../src/lib/runtime-clients.ts) whenever role clients are missing, substituted from `prisma` default singleton, or reused across boundaries. The unsafe `authenticate` singleton export has been removed.
+  - [`connectDatabase`](../../src/lib/db.ts) & [`bootstrap`](../../src/server/index.ts) enforce all three distinct runtime roles (`DATABASE_URL`, `DATABASE_AUTH_URL`, `DATABASE_ADMIN_URL`) and verify non-superuser PostgreSQL `pg_roles` identities server-side before binding HTTP listeners, with sanitized crash logging in [`src/config/logger.ts`](../../src/config/logger.ts).
+  - [`multi-role-identity.integration.test.ts`](../../tests/server/db/multi-role-identity.integration.test.ts) (Tests 5, 8, and 10) and [`production-client-wiring.unit.test.ts`](../../tests/server/db/production-client-wiring.unit.test.ts) regress these guarantees offline and against live PostgreSQL 16 + Redis 7.
 - **Remaining Remediation Backlog (`TASK 02-B2-A`):**
-  - `F-01` / `F-02`: Remove silent `prisma` / `dbClient` fallbacks across routers and `authenticate` middleware singleton (`src/lib/db.ts`, `src/server/routes/index.ts`, `admin-destination.routes.ts`, `authenticate.ts:206`).
   - `F-04`: Wire `audit_maintenance_login` (`DATABASE_AUDIT_URL` -> `auditPrisma`) and scheduled telemetry anonymization/retention cleanup.
-  - `F-05`–`F-12`: Non-production guard hardening, published-only `app_user` DB views (`destinations` / verifications), `prisma/seed.ts` `DIRECT_URL` alignment, multi-pool `/health/ready` checks, crash log sanitization, and splitting `DestinationService` into public vs. admin classes.
+  - `F-06`, `F-07`, `F-10`–`F-12`: Published-only `app_user` DB views (`destinations` / verifications), `prisma/seed.ts` `DIRECT_URL` alignment, multi-pool `/health/ready` / `connection_limit` validation, splitting `DestinationService` into public vs. admin classes, and transactional category validation.

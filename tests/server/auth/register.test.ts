@@ -13,6 +13,8 @@ import { createAuthRouter } from "../../../src/server/routes/auth.routes";
 import express, { Express } from "express";
 import { errorHandler } from "../../../src/server/middleware/error-handler";
 
+const createStubPrisma = () => ({ $queryRaw: vi.fn() }) as unknown as PrismaClient;
+
 const VALID_REGISTRATION_PAYLOAD = {
   email: "amina.rahman@example.com",
   password: "Password123!",
@@ -26,6 +28,13 @@ describe("POST /api/v1/auth/register", () => {
   let createdCredentialData: any = null;
   let createdProfileData: any = null;
   const passthroughLimiter = (_req: any, _res: any, next: any) => next();
+  const createRegisterTestApp = (authPrismaClient: PrismaClient) =>
+    createApp({
+      prismaClient: createStubPrisma(),
+      authPrismaClient,
+      adminPrismaClient: createStubPrisma(),
+      rateLimiter: passthroughLimiter,
+    });
 
   beforeEach(() => {
     registrationRateLimiter.reset();
@@ -111,7 +120,7 @@ describe("POST /api/v1/auth/register", () => {
   describe("Validation Requirements", () => {
     it("successfully validates and creates an account with valid payload", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const res = await request(app)
         .post("/api/v1/auth/register")
@@ -139,7 +148,7 @@ describe("POST /api/v1/auth/register", () => {
 
     it("normalizes email to lowercase", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const res = await request(app)
         .post("/api/v1/auth/register")
@@ -155,7 +164,7 @@ describe("POST /api/v1/auth/register", () => {
 
     it("rejects invalid email formats", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const invalidEmails = ["notanemail", "missing@domain", "@missinguser.com", "spaces in@email.com"];
       for (const email of invalidEmails) {
@@ -171,7 +180,7 @@ describe("POST /api/v1/auth/register", () => {
 
     it("rejects email exceeding 255 characters", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const longEmail = "a".repeat(250) + "@example.com";
       const res = await request(app)
@@ -184,7 +193,7 @@ describe("POST /api/v1/auth/register", () => {
 
     it("preserves exact password without trimming whitespace", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const passwordWithSpaces = " Password123! ";
       const res = await request(app)
@@ -200,7 +209,7 @@ describe("POST /api/v1/auth/register", () => {
 
     it("rejects password with fewer than 8 Unicode code points", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const res = await request(app)
         .post("/api/v1/auth/register")
@@ -212,7 +221,7 @@ describe("POST /api/v1/auth/register", () => {
 
     it("rejects password with more than 72 Unicode code points", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const pass73 = "Password123!" + "a".repeat(61);
       const res = await request(app)
@@ -225,7 +234,7 @@ describe("POST /api/v1/auth/register", () => {
 
     it("accepts password at exact 8 and 72 Unicode code point boundaries with supplementary characters (emojis)", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       // 8 code points: 7 ASCII + 1 emoji (2 UTF-16 code units) = 8 Unicode code points
       const pass8 = "Passw1!🌴";
@@ -244,7 +253,7 @@ describe("POST /api/v1/auth/register", () => {
 
     it("rejects passwords lacking required complexity (uppercase, lowercase, digit)", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       // Missing uppercase
       const resNoUpper = await request(app)
@@ -267,7 +276,7 @@ describe("POST /api/v1/auth/register", () => {
 
     it("trims surrounding whitespace from display name and rejects invalid lengths", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       // Trimmed correctly
       const res = await request(app)
@@ -297,7 +306,7 @@ describe("POST /api/v1/auth/register", () => {
 
     it("strictly validates handle regex ^[a-z0-9_]+$ without silent conversion", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       // Valid handles
       const validHandles = ["amina_explorer", "user123", "a_b_c_42", "wanderer_99"];
@@ -326,7 +335,7 @@ describe("POST /api/v1/auth/register", () => {
 
     it("validates preferred language allowlist ('en', 'ml') and defaults to 'en'", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       // 'ml' accepted
       const resMl = await request(app)
@@ -352,7 +361,7 @@ describe("POST /api/v1/auth/register", () => {
 
     it("strictly rejects unknown/injected properties (preventing client privilege elevation)", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const injectedPayloads = [
         { ...VALID_REGISTRATION_PAYLOAD, role: "super_admin" },
@@ -379,7 +388,7 @@ describe("POST /api/v1/auth/register", () => {
   describe("Persistence & Atomic Transaction Guarantees", () => {
     it("creates account, credentials, and profile with authoritative Stage A defaults", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const res = await request(app)
         .post("/api/v1/auth/register")
@@ -412,7 +421,7 @@ describe("POST /api/v1/auth/register", () => {
           throw new Error("Simulated database failure during credential insert");
         },
       });
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const res = await request(app)
         .post("/api/v1/auth/register")
@@ -429,7 +438,7 @@ describe("POST /api/v1/auth/register", () => {
           throw new Error("Simulated database failure during profile insert");
         },
       });
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const res = await request(app)
         .post("/api/v1/auth/register")
@@ -453,7 +462,7 @@ describe("POST /api/v1/auth/register", () => {
       );
 
       const mockPrisma = createMockPrisma({ transactionThrows: p2002Error });
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const res = await request(app)
         .post("/api/v1/auth/register")
@@ -479,7 +488,7 @@ describe("POST /api/v1/auth/register", () => {
       );
 
       const mockPrisma = createMockPrisma({ transactionThrows: p2002Error });
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const res = await request(app)
         .post("/api/v1/auth/register")
@@ -496,7 +505,7 @@ describe("POST /api/v1/auth/register", () => {
   describe("Security, Credential Non-Leakage & Rate Limiting", () => {
     it("never returns credentials, password hashes, or internal database fields in the response", async () => {
       const mockPrisma = createMockPrisma();
-      const app = createApp({ prismaClient: mockPrisma, rateLimiter: passthroughLimiter });
+      const app = createRegisterTestApp(mockPrisma);
 
       const res = await request(app)
         .post("/api/v1/auth/register")
@@ -526,7 +535,7 @@ describe("POST /api/v1/auth/register", () => {
       app.use(
         "/api/v1/auth",
         createAuthRouter({
-          prismaClient: mockPrisma,
+          authPrismaClient: mockPrisma,
           rateLimiter: testLimiter.middleware,
         })
       );
@@ -575,7 +584,7 @@ describe("POST /api/v1/auth/register", () => {
       app.use(
         "/api/v1/auth",
         createAuthRouter({
-          prismaClient: mockPrisma,
+          authPrismaClient: mockPrisma,
           rateLimiter: testLimiter.middleware,
         })
       );

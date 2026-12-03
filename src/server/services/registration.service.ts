@@ -5,7 +5,10 @@
  */
 
 import { PrismaClient, Prisma } from "@prisma/client";
-import { prisma as defaultPrisma } from "../../lib/db";
+import {
+  assertNotDefaultSingleton,
+  assertValidPrismaClient,
+} from "../../lib/runtime-clients";
 import { hashPassword } from "../auth/password";
 import { RegisterRequestInput } from "../auth/register.schema";
 import { ConflictError, InternalServerError } from "../errors/app-error";
@@ -43,14 +46,25 @@ export interface RegistrationResult {
  */
 export async function registerTouristAccount(
   input: RegisterRequestInput,
-  prismaClient: PrismaClient = defaultPrisma
+  prismaClient: PrismaClient
 ): Promise<RegistrationResult> {
+  const authClient = assertValidPrismaClient(
+    prismaClient,
+    "prismaClient",
+    "registerTouristAccount (auth_service_login)"
+  );
+  assertNotDefaultSingleton(
+    authClient,
+    "prismaClient",
+    "registerTouristAccount (auth_service_login)"
+  );
+
   // 1. Hash password using Argon2id with cryptographically random salt
   const passwordHash = await hashPassword(input.password);
 
   try {
     // 2. Atomic 3-table transaction: Account + Security Credentials + Tourist Profile
-    const result = await prismaClient.$transaction(async (tx) => {
+    const result = await authClient.$transaction(async (tx) => {
       // 2a. Provision Account
       const account = await tx.account.create({
         data: {

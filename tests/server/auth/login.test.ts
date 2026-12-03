@@ -7,7 +7,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import request from "supertest";
 import { PrismaClient } from "@prisma/client";
-import { createApp } from "../../../src/server/app";
+import { createApp, type AppOptions } from "../../../src/server/app";
 import * as passwordModule from "../../../src/server/auth/password";
 import { hashPassword, verifyPassword } from "../../../src/server/auth/password";
 import { verifyAccessToken } from "../../../src/server/auth/jwt";
@@ -17,6 +17,20 @@ import { createAuthRouter } from "../../../src/server/routes/auth.routes";
 import express, { Express } from "express";
 import { errorHandler } from "../../../src/server/middleware/error-handler";
 import * as loginService from "../../../src/server/services/login.service";
+
+const createStubPrisma = () => ({ $queryRaw: vi.fn() }) as unknown as PrismaClient;
+
+function createLoginTestApp(
+  authPrismaClient: PrismaClient = createStubPrisma(),
+  overrides: Partial<Omit<AppOptions, "authPrismaClient">> = {}
+) {
+  return createApp({
+    prismaClient: overrides.prismaClient ?? createStubPrisma(),
+    authPrismaClient,
+    adminPrismaClient: overrides.adminPrismaClient ?? createStubPrisma(),
+    ...overrides,
+  });
+}
 
 const VALID_LOGIN_PAYLOAD = {
   email: "amina.rahman@example.com",
@@ -118,7 +132,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -155,7 +169,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -169,7 +183,7 @@ describe("POST /api/v1/auth/login", () => {
     });
 
     it("rejects invalid email formats with 422 VALIDATION_FAILED", async () => {
-      const app = createApp();
+      const app = createLoginTestApp();
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -184,7 +198,7 @@ describe("POST /api/v1/auth/login", () => {
     });
 
     it("rejects missing email with 422 VALIDATION_FAILED", async () => {
-      const app = createApp();
+      const app = createLoginTestApp();
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -198,7 +212,7 @@ describe("POST /api/v1/auth/login", () => {
     });
 
     it("rejects missing password with 422 VALIDATION_FAILED", async () => {
-      const app = createApp();
+      const app = createLoginTestApp();
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -212,7 +226,7 @@ describe("POST /api/v1/auth/login", () => {
     });
 
     it("rejects empty password with 422 VALIDATION_FAILED", async () => {
-      const app = createApp();
+      const app = createLoginTestApp();
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -227,7 +241,7 @@ describe("POST /api/v1/auth/login", () => {
     });
 
     it("rejects passwords exceeding 72 Unicode code points with 422 VALIDATION_FAILED", async () => {
-      const app = createApp();
+      const app = createLoginTestApp();
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -259,7 +273,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       // 1. Password with exact whitespace succeeds
       const resSuccess = await request(app)
@@ -284,7 +298,7 @@ describe("POST /api/v1/auth/login", () => {
     });
 
     it("rejects unknown or injected request properties with 422 VALIDATION_FAILED", async () => {
-      const app = createApp();
+      const app = createLoginTestApp();
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -306,7 +320,7 @@ describe("POST /api/v1/auth/login", () => {
   describe("Authentication & Timing Defense", () => {
     it("returns 401 INVALID_CREDENTIALS when account does not exist and runs dummy verification", async () => {
       const { prisma } = createMockPrisma({ account: null });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -333,7 +347,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -360,7 +374,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -387,7 +401,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma, updateSecurityCredentialSpy } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -424,7 +438,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma, updateSecurityCredentialSpy } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const verifyPasswordSpy = vi.spyOn(passwordModule, "verifyPassword");
 
@@ -473,7 +487,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma, updateSecurityCredentialSpy } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const verifyPasswordSpy = vi.spyOn(passwordModule, "verifyPassword");
 
@@ -529,7 +543,7 @@ describe("POST /api/v1/auth/login", () => {
         account: mockAccount,
         queryRawFn,
       });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -645,7 +659,7 @@ describe("POST /api/v1/auth/login", () => {
           };
 
           const { prisma, updateSecurityCredentialSpy } = createMockPrisma({ account: mockAccount });
-          const app = createApp({ prismaClient: prisma });
+          const app = createLoginTestApp(prisma);
 
           const verifyPasswordSpy = vi.spyOn(passwordModule, "verifyPassword");
 
@@ -704,7 +718,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -737,7 +751,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -766,7 +780,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -794,7 +808,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -829,7 +843,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma, updateSecurityCredentialSpy } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -865,7 +879,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma, updateSecurityCredentialSpy } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const beforeCall = Date.now();
       const res = await request(app)
@@ -905,7 +919,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma, updateSecurityCredentialSpy } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -938,7 +952,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma, updateSecurityCredentialSpy, updateAccountSpy } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -983,7 +997,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma, updateSecurityCredentialSpy } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -1025,7 +1039,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       // 1. Perform login
       const loginRes = await request(app)
@@ -1086,7 +1100,7 @@ describe("POST /api/v1/auth/login", () => {
       };
 
       const { prisma } = createMockPrisma({ account: mockAccount });
-      const app = createApp({ prismaClient: prisma });
+      const app = createLoginTestApp(prisma);
 
       const res = await request(app)
         .post("/api/v1/auth/login")
@@ -1103,7 +1117,7 @@ describe("POST /api/v1/auth/login", () => {
     });
 
     it("enforces rate limit of 5 requests per minute per IP and returns 429 RATE_LIMIT_EXCEEDED with Retry-After", async () => {
-      const app = createApp();
+      const app = createLoginTestApp();
 
       // First 5 requests pass rate limit (will fail validation with 422, but not rate limited)
       for (let i = 0; i < 5; i++) {
@@ -1127,7 +1141,7 @@ describe("POST /api/v1/auth/login", () => {
     });
 
     it("does not trust spoofed X-Forwarded-For headers when trust proxy is false", async () => {
-      const app = createApp(); // trust proxy is disabled by default
+      const app = createLoginTestApp(); // trust proxy is disabled by default
 
       // Send 5 requests with spoofed X-Forwarded-For
       for (let i = 0; i < 5; i++) {

@@ -6,7 +6,11 @@
 
 import { Router, Request, Response, NextFunction } from "express";
 import { PrismaClient } from "@prisma/client";
-import { prisma as defaultPrisma } from "../../lib/db";
+import {
+  DatabaseConfigurationError,
+  assertNotDefaultSingleton,
+  assertValidPrismaClient,
+} from "../../lib/runtime-clients";
 import { DestinationService } from "./destination.service";
 import { createAuthenticateMiddleware } from "../middleware/authenticate";
 import { requireRole } from "../middleware/authorize";
@@ -19,16 +23,53 @@ import {
 import { RequestAuditContext } from "./destination.types";
 
 export interface AdminDestinationRouterOptions {
-  prismaClient?: PrismaClient;
-  authPrismaClient?: PrismaClient;
+  adminPrismaClient: PrismaClient;
+  authPrismaClient: PrismaClient;
 }
 
 export function createAdminDestinationRouter(
-  options: AdminDestinationRouterOptions = {}
+  options: AdminDestinationRouterOptions
 ): Router {
+  if (
+    !options?.adminPrismaClient &&
+    options &&
+    typeof options === "object" &&
+    "prismaClient" in options
+  ) {
+    throw new DatabaseConfigurationError(
+      "CONFIGURATION ERROR: Administrative destination router requires explicit 'adminPrismaClient' and cannot substitute 'prismaClient'."
+    );
+  }
+
+  const dbClient = assertValidPrismaClient(
+    options?.adminPrismaClient,
+    "adminPrismaClient",
+    "administrative destination router (admin_service_login)"
+  );
+  const authDbClient = assertValidPrismaClient(
+    options?.authPrismaClient,
+    "authPrismaClient",
+    "administrative authentication boundary (auth_service_login)"
+  );
+
+  assertNotDefaultSingleton(
+    dbClient,
+    "adminPrismaClient",
+    "administrative destination router (admin_service_login)"
+  );
+  assertNotDefaultSingleton(
+    authDbClient,
+    "authPrismaClient",
+    "administrative authentication boundary (auth_service_login)"
+  );
+
+  if (Object.is(dbClient, authDbClient)) {
+    throw new DatabaseConfigurationError(
+      "CONFIGURATION ERROR: Administrative destination router requires distinct 'adminPrismaClient' and 'authPrismaClient' instances."
+    );
+  }
+
   const router = Router();
-  const dbClient = options.prismaClient ?? defaultPrisma;
-  const authDbClient = options.authPrismaClient ?? dbClient;
   const service = new DestinationService(dbClient);
   const authenticate = createAuthenticateMiddleware(authDbClient);
 

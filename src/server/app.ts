@@ -9,6 +9,7 @@ import cookieParser from "cookie-parser";
 import { PrismaClient } from "@prisma/client";
 import { Logger } from "pino";
 import { env } from "../config/env";
+import { assertExplicitRuntimeClients } from "../lib/runtime-clients";
 import { requestIdMiddleware } from "./middleware/request-id";
 import { createCorsMiddleware } from "./middleware/cors";
 import {
@@ -21,9 +22,9 @@ import { createApiRouter } from "./routes";
 import { RedisSessionStore } from "./redis/session.store";
 
 export interface AppOptions {
-  prismaClient?: PrismaClient;
-  authPrismaClient?: PrismaClient;
-  adminPrismaClient?: PrismaClient;
+  prismaClient: PrismaClient;
+  authPrismaClient: PrismaClient;
+  adminPrismaClient: PrismaClient;
   corsOrigins?: string[];
   logger?: Logger;
   rateLimiter?: RequestHandler;
@@ -32,7 +33,14 @@ export interface AppOptions {
   trustProxy?: boolean | number | string;
 }
 
-export function createApp(options: AppOptions = {}): Express {
+export function createApp(options: AppOptions): Express {
+  const { prismaClient, authPrismaClient, adminPrismaClient } =
+    assertExplicitRuntimeClients({
+      prismaClient: options?.prismaClient,
+      authPrismaClient: options?.authPrismaClient,
+      adminPrismaClient: options?.adminPrismaClient,
+    });
+
   const app = express();
 
   // Configure explicit reverse-proxy trust (defaults false in test/local to block header spoofing)
@@ -75,7 +83,7 @@ export function createApp(options: AppOptions = {}): Express {
   app.use(
     "/health",
     createHealthRouter({
-      prismaClient: options.prismaClient,
+      prismaClient,
       sessionStore: options.sessionStore,
       includeRedisProbe: options.includeRedisReadinessProbe,
     })
@@ -85,9 +93,9 @@ export function createApp(options: AppOptions = {}): Express {
   app.use(
     "/api/v1",
     createApiRouter({
-      prismaClient: options.prismaClient,
-      authPrismaClient: options.authPrismaClient,
-      adminPrismaClient: options.adminPrismaClient,
+      prismaClient,
+      authPrismaClient,
+      adminPrismaClient,
       rateLimiter: options.rateLimiter,
       sessionStore: options.sessionStore,
       includeRedisReadinessProbe: options.includeRedisReadinessProbe,

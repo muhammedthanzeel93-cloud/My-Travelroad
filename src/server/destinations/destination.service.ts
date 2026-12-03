@@ -6,10 +6,10 @@
 
 import { PrismaClient, Prisma } from "@prisma/client";
 import {
-  prisma as defaultPrisma,
   createBoundingBoxWhereClause,
   validateBoundingBox,
 } from "../../lib/db";
+import { assertValidPrismaClient } from "../../lib/runtime-clients";
 import { logger } from "../../config/logger";
 import { AuthenticatedPrincipal } from "../auth/auth.types";
 import {
@@ -31,7 +31,15 @@ import {
 import { ErrorCode } from "../errors/error-codes";
 
 export class DestinationService {
-  constructor(private readonly prisma: PrismaClient = defaultPrisma) {}
+  private readonly prisma: PrismaClient;
+
+  constructor(prisma: PrismaClient) {
+    this.prisma = assertValidPrismaClient(
+      prisma,
+      "prismaClient",
+      "DestinationService"
+    );
+  }
 
   /**
    * Helper to write an immutable AuditLog and AuditLogTelemetry record within a transaction.
