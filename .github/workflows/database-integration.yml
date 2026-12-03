@@ -81,6 +81,7 @@ jobs:
           pg_isready --version
 
       - name: Wait for services, rotate bootstrap password, and generate masked CI credentials
+        id: creds_setup
         env:
           INIT_BOOTSTRAP_PW: ci_boot_${{ github.run_id }}_${{ github.run_attempt }}
         run: |
@@ -231,6 +232,18 @@ jobs:
             process.exit(1);
           });
           EOF
+
+      - name: Run offline schema, TypeScript, lint, PostGIS helper, and SQL runner unit checks
+        env:
+          DATABASE_URL: postgresql://prisma_cli:unused@127.0.0.1:59999/prisma_schema_only
+          DIRECT_URL: postgresql://prisma_cli:unused@127.0.0.1:59999/prisma_schema_only
+        run: |
+          set -euo pipefail
+          npx prisma validate
+          npx tsc --noEmit --incremental false
+          npm run lint
+          npm run test:db
+          npx vitest run tests/server/sql-verification-runner.unit.test.ts
 
       - name: Verify PostgreSQL 16, PostGIS availability, and isolated database
         run: |
@@ -437,7 +450,7 @@ jobs:
               RAISE EXCEPTION 'migration_owner missing USAGE or CREATE on schema public.';
             END IF;
 
-            IF has_schema_privilege('PUBLIC', 'public', 'CREATE') THEN
+            IF has_schema_privilege('public', 'public', 'CREATE') THEN
               RAISE EXCEPTION 'PUBLIC still holds CREATE on schema public.';
             END IF;
           END;
@@ -460,18 +473,6 @@ jobs:
           process.exit(res.status ?? 1);
           EOF
 
-      - name: Run offline schema, TypeScript, lint, PostGIS helper, and SQL runner unit checks
-        env:
-          DATABASE_URL: postgresql://prisma_cli:unused@127.0.0.1:59999/prisma_schema_only
-          DIRECT_URL: postgresql://prisma_cli:unused@127.0.0.1:59999/prisma_schema_only
-        run: |
-          set -euo pipefail
-          npx prisma validate
-          npx tsc --noEmit --incremental false
-          npm run lint
-          npm run test:db
-          npx vitest run tests/server/sql-verification-runner.unit.test.ts
-
       - name: Run SQL catalog, 5 real LOGIN role sessions, and migration_owner DDL verification
         id: sql_suite
         if: steps.schema_verify.outcome == 'success'
@@ -490,7 +491,7 @@ jobs:
 
       - name: Run Redis integration suite (strict isolated DB 15, zero DB 0 / FLUSHALL)
         id: redis_suite
-        if: steps.schema_verify.outcome == 'success' && !cancelled()
+        if: steps.creds_setup.outcome == 'success' && !cancelled()
         env:
           USE_REAL_REDIS: "true"
           TEST_REDIS_DB: "15"
