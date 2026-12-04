@@ -461,47 +461,165 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
     });
   });
 
-  describe("4. PgBouncer vs. session-pooler detection, DB_PGBOUNCER_MODE separation, DIRECT_URL & tenant suffixes", () => {
-    it("distinguishes detected pooler endpoints from confirmed transaction poolers and accepts valid session poolers on port 5432", () => {
-      // Session pooler on *.pooler.*:5432 is detected as a pooler endpoint WITHOUT being forced into pgbouncer=true
-      const sessionPoolerUrl = `postgresql://app_user_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10&statement_cache_size=100`;
+  describe("4. Endpoint heuristics, Prisma compatibility flag, operator-declared mode, DIRECT_URL & tenant suffixes", () => {
+    it("separates URL heuristics, Prisma pgbouncer=true flag, and operator DB_PGBOUNCER_MODE without claiming remote verification", () => {
+      // 4a. Generic pooler hostname on port 5432 (undeclared mode): URL pooler heuristic only, no pgbouncer=true forced
+      const genericPooler5432Url = `postgresql://app_user_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10&statement_cache_size=100`;
       const neonPort5432Url = `postgresql://app_user_login:${TEST_SECRET}@ep-wild-pine-pooler.us-east-1.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`;
 
-      const sessionIndicators = inspectPooledEndpointIndicators(new URL(sessionPoolerUrl));
-      expect(sessionIndicators.isDetectedPoolerEndpoint).toBe(true);
-      expect(sessionIndicators.isConfirmedTransactionPooler).toBe(false);
+      const pooler5432Indicators = inspectPooledEndpointIndicators(new URL(genericPooler5432Url));
+      expect(pooler5432Indicators).toEqual({
+        hasPoolerHostnameHeuristic: true,
+        hasTransactionPoolerPortHeuristic: false,
+        hasPrismaPgBouncerCompatibilityFlag: false,
+        prismaPgBouncerFlagValue: undefined,
+        isDetectedPoolerEndpoint: true,
+        declaredPgBouncerServerMode: undefined,
+        isTransactionPoolingDeclared: false,
+        isStatementPoolingDeclared: false,
+        isSessionPoolingDeclared: false,
+        isRemoteServerModeVerified: false,
+        requiresPrismaPgBouncerCompatibility: false,
+        isPooled: true,
+      });
+      expect("isConfirmedTransactionPooler" in pooler5432Indicators).toBe(false);
 
-      const txIndicators = inspectPooledEndpointIndicators(
-        new URL(
-          `postgresql://app_user_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true`
-        )
+      // 4b. Pooler hostname on port 6543 with ?pgbouncer=true and undeclared DB_PGBOUNCER_MODE:
+      // Port 6543 heuristic + Prisma compatibility flag are recorded accurately WITHOUT claiming transaction mode is declared or verified
+      const pooler6543Url = `postgresql://app_user_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`;
+      const pooler6543Indicators = inspectPooledEndpointIndicators(new URL(pooler6543Url));
+      expect(pooler6543Indicators).toEqual({
+        hasPoolerHostnameHeuristic: true,
+        hasTransactionPoolerPortHeuristic: true,
+        hasPrismaPgBouncerCompatibilityFlag: true,
+        prismaPgBouncerFlagValue: "true",
+        isDetectedPoolerEndpoint: true,
+        declaredPgBouncerServerMode: undefined,
+        isTransactionPoolingDeclared: false,
+        isStatementPoolingDeclared: false,
+        isSessionPoolingDeclared: false,
+        isRemoteServerModeVerified: false,
+        requiresPrismaPgBouncerCompatibility: true,
+        isPooled: true,
+      });
+      expect("isConfirmedTransactionPooler" in pooler6543Indicators).toBe(false);
+
+      // 4c. Custom hostname & custom port with ?pgbouncer=true and undeclared DB_PGBOUNCER_MODE
+      const customEndpointWithFlagUrl = `postgresql://app_user_login:${TEST_SECRET}@custom-db.internal.example.com:6432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`;
+      const customFlagIndicators = inspectPooledEndpointIndicators(new URL(customEndpointWithFlagUrl));
+      expect(customFlagIndicators).toEqual({
+        hasPoolerHostnameHeuristic: false,
+        hasTransactionPoolerPortHeuristic: false,
+        hasPrismaPgBouncerCompatibilityFlag: true,
+        prismaPgBouncerFlagValue: "true",
+        isDetectedPoolerEndpoint: true,
+        declaredPgBouncerServerMode: undefined,
+        isTransactionPoolingDeclared: false,
+        isStatementPoolingDeclared: false,
+        isSessionPoolingDeclared: false,
+        isRemoteServerModeVerified: false,
+        requiresPrismaPgBouncerCompatibility: false,
+        isPooled: true,
+      });
+
+      // 4d. Operator-declared modes (transaction, session, statement) always stay distinct from remote verification
+      const txDeclaredIndicators = inspectPooledEndpointIndicators(
+        new URL(customEndpointWithFlagUrl),
+        "transaction"
       );
-      expect(txIndicators.isDetectedPoolerEndpoint).toBe(true);
-      expect(txIndicators.isConfirmedTransactionPooler).toBe(true);
+      expect(txDeclaredIndicators).toMatchObject({
+        declaredPgBouncerServerMode: "transaction",
+        isTransactionPoolingDeclared: true,
+        isStatementPoolingDeclared: false,
+        isSessionPoolingDeclared: false,
+        requiresPrismaPgBouncerCompatibility: true,
+        isRemoteServerModeVerified: false,
+      });
 
-      // Session-pooler configurations (with or without DB_PGBOUNCER_MODE="session" and pgbouncer=false) pass cleanly
-      expect(() =>
-        validateEnv(validProductionEnv({ DATABASE_URL: sessionPoolerUrl }))
-      ).not.toThrow();
-      expect(() =>
-        validateEnv(validProductionEnv({ DATABASE_URL: neonPort5432Url }))
-      ).not.toThrow();
-      expect(() =>
-        validateEnv(
-          validProductionEnv({
-            DB_PGBOUNCER_MODE: "session",
-            DATABASE_URL: sessionPoolerUrl,
-            DATABASE_AUTH_URL: `postgresql://auth_service_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?pgbouncer=false&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
-            DATABASE_ADMIN_URL: `postgresql://admin_service_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
-          })
-        )
-      ).not.toThrow();
+      const stmtDeclaredIndicators = inspectPooledEndpointIndicators(
+        new URL(customEndpointWithFlagUrl),
+        "statement"
+      );
+      expect(stmtDeclaredIndicators).toMatchObject({
+        declaredPgBouncerServerMode: "statement",
+        isTransactionPoolingDeclared: false,
+        isStatementPoolingDeclared: true,
+        isSessionPoolingDeclared: false,
+        requiresPrismaPgBouncerCompatibility: true,
+        isRemoteServerModeVerified: false,
+      });
 
-      // Confirmed transaction pooling: port 6543 or DB_PGBOUNCER_MODE="transaction"|"statement" requires pgbouncer=true
+      const sessionDeclaredIndicators = inspectPooledEndpointIndicators(
+        new URL(genericPooler5432Url),
+        "session"
+      );
+      expect(sessionDeclaredIndicators).toMatchObject({
+        declaredPgBouncerServerMode: "session",
+        isTransactionPoolingDeclared: false,
+        isStatementPoolingDeclared: false,
+        isSessionPoolingDeclared: true,
+        requiresPrismaPgBouncerCompatibility: false,
+        isRemoteServerModeVerified: false,
+      });
+
+      // resolveRuntimePoolPolicy exposes honest poolerIndicators without claiming remote verification
+      const policy = resolveDbPoolPolicy({
+        databaseUrl: customEndpointWithFlagUrl,
+        authUrl: `postgresql://auth_service_login:${TEST_SECRET}@custom-db.internal.example.com:6432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        adminUrl: `postgresql://admin_service_login:${TEST_SECRET}@custom-db.internal.example.com:6432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+      });
+      expect(policy.app.poolerIndicators?.isRemoteServerModeVerified).toBe(false);
+      expect(policy.app.poolerIndicators?.hasPrismaPgBouncerCompatibilityFlag).toBe(true);
+      expect(policy.app.poolerIndicators?.isTransactionPoolingDeclared).toBe(false);
+
+      // Accepted runtime configurations across all valid classification combinations:
+      // - Generic pooler hostnames on port 5432 (with statement_cache_size=100 or omitted)
+      // - Custom host & port with ?pgbouncer=true and undeclared DB_PGBOUNCER_MODE
+      // - DB_PGBOUNCER_MODE="session" on 5432 (without pgbouncer, with pgbouncer=false, AND with redundant pgbouncer=true when statement_cache_size <= 0)
+      // - DB_PGBOUNCER_MODE="session" on custom port 6543 WITH pgbouncer=true (custom session pooler bound on 6543 stays safe in either server mode)
+      // - DB_PGBOUNCER_MODE="transaction" and "statement" with ?pgbouncer=true on custom host/port
+      const validConfigs: Array<Record<string, string | undefined>> = [
+        validProductionEnv({ DATABASE_URL: genericPooler5432Url }),
+        validProductionEnv({ DATABASE_URL: neonPort5432Url }),
+        validProductionEnv({ DATABASE_URL: customEndpointWithFlagUrl }),
+        validProductionEnv({
+          DB_PGBOUNCER_MODE: "session",
+          DATABASE_URL: genericPooler5432Url,
+          DATABASE_AUTH_URL: `postgresql://auth_service_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?pgbouncer=false&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+          DATABASE_ADMIN_URL: `postgresql://admin_service_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        }),
+        validProductionEnv({
+          DB_PGBOUNCER_MODE: "session",
+          DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@custom-db.internal.example.com:6432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          DATABASE_AUTH_URL: `postgresql://auth_service_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?pgbouncer=true&statement_cache_size=0&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+          DATABASE_ADMIN_URL: `postgresql://admin_service_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        }),
+        validProductionEnv({
+          DB_PGBOUNCER_MODE: "transaction",
+          DATABASE_URL: customEndpointWithFlagUrl,
+        }),
+        validProductionEnv({
+          DB_PGBOUNCER_MODE: "statement",
+          DATABASE_URL: customEndpointWithFlagUrl,
+        }),
+      ];
+
+      for (const validConfig of validConfigs) {
+        expect(() => validateEnv(validConfig)).not.toThrow();
+      }
+
+      // Transaction/statement declarations and port 6543 convention heuristic require ?pgbouncer=true
       const missingFlagTransactionCases = [
         {
-          desc: "port 6543 without pgbouncer=true",
+          desc: "pooler hostname on port 6543 without pgbouncer=true",
           env: validProductionEnv({
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          }),
+        },
+        {
+          desc: "port 6543 with DB_PGBOUNCER_MODE=session but missing pgbouncer=true (remote mode cannot be verified)",
+          env: validProductionEnv({
+            DB_PGBOUNCER_MODE: "session",
             DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@db.example.com:6543/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
           }),
         },
@@ -516,7 +634,7 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
           desc: "custom host on 5432 when DB_PGBOUNCER_MODE=statement omits pgbouncer=true",
           env: validProductionEnv({
             DB_PGBOUNCER_MODE: "statement",
-            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@custom-pgbouncer.internal.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@custom-db.internal.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
           }),
         },
       ];
@@ -531,17 +649,8 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
         expect(err, testCase.desc).toBeInstanceOf(Error);
         const msg = assertErrorDoesNotLeakSecrets(err);
         expect(msg).toContain("pgbouncer=true");
+        expect(msg.toLowerCase()).not.toContain("confirmed");
       }
-
-      // Custom DNS PgBouncer endpoint on port 5432 with explicit pgbouncer=true & DB_PGBOUNCER_MODE="transaction" is accepted
-      expect(() =>
-        validateEnv(
-          validProductionEnv({
-            DB_PGBOUNCER_MODE: "transaction",
-            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@custom-db.internal.example.com:5432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
-          })
-        )
-      ).not.toThrow();
     });
 
     it("rejects unsupported pool_mode / unknown URL parameters, never forwards metadata to createPrismaClient, and forwards valid pooled URLs safely", async () => {
@@ -633,43 +742,85 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
       }
     });
 
-    it("rejects contradictory DB_PGBOUNCER_MODE, pgbouncer, and statement_cache_size combinations", () => {
-      const invalidCases: Array<Record<string, string | undefined>> = [
-        validProductionEnv({
-          DB_PGBOUNCER_MODE: "session",
-          DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@db.example.com:5432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
-        }),
-        validProductionEnv({
-          DB_PGBOUNCER_MODE: "session",
-          DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
-        }),
-        validProductionEnv({
-          DB_PGBOUNCER_MODE: "transaction",
-          DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@db.example.com:5432/mytravelroad?pgbouncer=false&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
-        }),
-        validProductionEnv({
-          DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@db.example.com:6543/mytravelroad?pgbouncer=false&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
-        }),
-        validProductionEnv({
-          DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&statement_cache_size=100&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
-        }),
-        validProductionEnv({
-          DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@db.example.com:6543/mytravelroad?pgbouncer=yes&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
-        }),
-        validProductionEnv({
-          DB_PGBOUNCER_MODE: "invalid_mode",
-        }),
+    it("rejects genuinely contradictory PgBouncer, statement_cache_size, and DB_PGBOUNCER_MODE configurations", () => {
+      const invalidCases: Array<{ desc: string; env: Record<string, string | undefined> }> = [
+        {
+          desc: "pgbouncer=true disables Prisma statement cache so statement_cache_size=100 contradicts it (mode unset)",
+          env: validProductionEnv({
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@custom-db.internal.example.com:6432/mytravelroad?pgbouncer=true&statement_cache_size=100&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          }),
+        },
+        {
+          desc: "pgbouncer=true + statement_cache_size=100 under DB_PGBOUNCER_MODE=session",
+          env: validProductionEnv({
+            DB_PGBOUNCER_MODE: "session",
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?pgbouncer=true&statement_cache_size=100&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          }),
+        },
+        {
+          desc: "port 6543 + pgbouncer=false under DB_PGBOUNCER_MODE=session (remote mode cannot be verified)",
+          env: validProductionEnv({
+            DB_PGBOUNCER_MODE: "session",
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=false&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          }),
+        },
+        {
+          desc: "DB_PGBOUNCER_MODE=transaction + pgbouncer=false",
+          env: validProductionEnv({
+            DB_PGBOUNCER_MODE: "transaction",
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@db.example.com:5432/mytravelroad?pgbouncer=false&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          }),
+        },
+        {
+          desc: "DB_PGBOUNCER_MODE=statement + pgbouncer=false",
+          env: validProductionEnv({
+            DB_PGBOUNCER_MODE: "statement",
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@db.example.com:5432/mytravelroad?pgbouncer=false&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          }),
+        },
+        {
+          desc: "port 6543 + pgbouncer=false with mode unset",
+          env: validProductionEnv({
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@db.example.com:6543/mytravelroad?pgbouncer=false&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          }),
+        },
+        {
+          desc: "port 6543 + pgbouncer=true + statement_cache_size=100",
+          env: validProductionEnv({
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&statement_cache_size=100&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          }),
+        },
+        {
+          desc: "DB_PGBOUNCER_MODE=transaction + pgbouncer=true + statement_cache_size=50",
+          env: validProductionEnv({
+            DB_PGBOUNCER_MODE: "transaction",
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@db.example.com:5432/mytravelroad?pgbouncer=true&statement_cache_size=50&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          }),
+        },
+        {
+          desc: "invalid pgbouncer boolean string",
+          env: validProductionEnv({
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@db.example.com:6543/mytravelroad?pgbouncer=yes&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          }),
+        },
+        {
+          desc: "invalid DB_PGBOUNCER_MODE enum value",
+          env: validProductionEnv({
+            DB_PGBOUNCER_MODE: "invalid_mode",
+          }),
+        },
       ];
 
-      for (const badEnv of invalidCases) {
+      for (const badCase of invalidCases) {
         let err: unknown;
         try {
-          validateEnv(badEnv);
+          validateEnv(badCase.env);
         } catch (e) {
           err = e;
         }
-        expect(err).toBeInstanceOf(Error);
-        assertErrorDoesNotLeakSecrets(err);
+        expect(err, badCase.desc).toBeInstanceOf(Error);
+        const msg = assertErrorDoesNotLeakSecrets(err);
+        expect(msg.toLowerCase()).not.toContain("confirmed");
       }
     });
 

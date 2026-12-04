@@ -164,13 +164,29 @@ export interface ProductionPostgresInputs {
 }
 
 export interface PooledEndpointIndicators {
-  hasPoolerPort: boolean;
-  hasPoolerHostname: boolean;
-  hasPgBouncerFlag: boolean;
+  /** URL uses port 6543, a managed-provider convention often used for transaction poolers (heuristic only, not remote verification). */
+  hasTransactionPoolerPortHeuristic: boolean;
+  /** URL hostname matches common pooler DNS patterns (-pooler., .pooler., pooler., pgbouncer., .pgbouncer.) (heuristic only, not server mode). */
+  hasPoolerHostnameHeuristic: boolean;
+  /** URL sets Prisma Client's client-side `pgbouncer=true` compatibility flag (disables Quaint prepared-statement caching; not proof of remote server pool_mode). */
+  hasPrismaPgBouncerCompatibilityFlag: boolean;
+  /** Explicit singular boolean string value of the `pgbouncer` query parameter when present and valid. */
+  prismaPgBouncerFlagValue?: "true" | "false";
+  /** True when any URL-level pooler heuristic (port 6543, pooler hostname pattern) or `pgbouncer=true` flag is present. Does not imply server mode. */
   isDetectedPoolerEndpoint: boolean;
-  isConfirmedTransactionPooler: boolean;
-  pgbouncerValue?: "true" | "false";
-  pgbouncerMode?: PgBouncerServerMode;
+  /** Operator-declared server mode from `DB_PGBOUNCER_MODE` (metadata declaration only; never remotely verified). */
+  declaredPgBouncerServerMode?: PgBouncerServerMode;
+  /** True iff operator explicitly declared `DB_PGBOUNCER_MODE="transaction"`. */
+  isTransactionPoolingDeclared: boolean;
+  /** True iff operator explicitly declared `DB_PGBOUNCER_MODE="statement"`. */
+  isStatementPoolingDeclared: boolean;
+  /** True iff operator explicitly declared `DB_PGBOUNCER_MODE="session"`. */
+  isSessionPoolingDeclared: boolean;
+  /** Always false: local URL parsing and environment configuration never connect to or remotely verify external PgBouncer settings. */
+  isRemoteServerModeVerified: false;
+  /** True when transaction/statement pooling is operator-declared OR the port 6543 convention heuristic applies, requiring Prisma's `pgbouncer=true` flag. */
+  requiresPrismaPgBouncerCompatibility: boolean;
+  /** Alias of `isDetectedPoolerEndpoint` for pooler endpoint checks (e.g., `DIRECT_URL` rejection and `DB_POOLER_TENANT_ID` eligibility). */
   isPooled: boolean;
 }
 
@@ -180,8 +196,8 @@ export interface ParsedPoolParameters {
   poolTimeout?: number;
   socketTimeout?: number;
   statementCacheSize?: number;
-  pgbouncerValue?: "true" | "false";
-  pgbouncerMode?: PgBouncerServerMode;
+  prismaPgBouncerFlagValue?: "true" | "false";
+  declaredPgBouncerServerMode?: PgBouncerServerMode;
   sslModeValue?: string;
   indicators: PooledEndpointIndicators;
 }
@@ -196,6 +212,7 @@ export interface ResolvedRolePoolPolicy {
   connectTimeoutSource: "explicit" | "default";
   poolTimeoutSource: "explicit" | "default";
   isPooled: boolean;
+  poolerIndicators?: PooledEndpointIndicators;
 }
 
 export interface ResolvedRuntimePoolPolicy {
@@ -285,11 +302,17 @@ export function getUnsupportedPrismaQueryParams(url: URL): string[] {
 }
 
 /**
- * Classifies pooler endpoint signals separately from confirmed transaction-pooling signals.
- * Limitation: Hostname/port heuristics cannot inspect remote PgBouncer configuration;
- * managed session-mode poolers on port 5432 often share `*.pooler.*` hostnames with
- * transaction-mode poolers on port 6543, and custom-port PgBouncer deployments must
- * declare transaction pooling explicitly via `pgbouncer=true` and optional `DB_PGBOUNCER_MODE`.
+ * Classifies local URL endpoint heuristics, Prisma's client-side `pgbouncer=true`
+ * compatibility flag, and operator-declared `DB_PGBOUNCER_MODE` metadata separately
+ * without ever claiming remote server verification.
+ *
+ * Distinctions:
+ * - Hostname patterns (`-pooler.`, `.pooler.`, `pooler.`, `pgbouncer.`, `.pgbouncer.`) are
+ *   heuristics indicating a likely pooler endpoint, not its server `pool_mode`.
+ * - Port `6543` is a managed-provider port convention heuristic, not verified server mode.
+ * - `pgbouncer=true` is a Prisma Client / Quaint setting that disables client-side prepared
+ *   statement caching; it is not proof of remote server configuration.
+ * - `DB_PGBOUNCER_MODE` is an explicit operator declaration, not a remotely verified fact.
  */
 export function inspectPooledEndpointIndicators(
   url: URL,
@@ -299,28 +322,39 @@ export function inspectPooledEndpointIndicators(
     v.trim().toLowerCase()
   );
 
-  const hasPgBouncerFlag = pgbouncerValues.includes("true");
-  const hasPoolerPort = url.port === "6543";
-  const hasPoolerHostname = isPoolerHostnamePattern(url.hostname);
-  const isDetectedPoolerEndpoint = hasPoolerPort || hasPoolerHostname || hasPgBouncerFlag;
-  const isConfirmedTransactionPooler =
-    hasPgBouncerFlag ||
-    hasPoolerPort ||
-    pgbouncerMode === "transaction" ||
-    pgbouncerMode === "statement";
+  const hasPrismaPgBouncerCompatibilityFlag = pgbouncerValues.includes("true");
+  const hasTransactionPoolerPortHeuristic = url.port === "6543";
+  const hasPoolerHostnameHeuristic = isPoolerHostnamePattern(url.hostname);
+  const isDetectedPoolerEndpoint =
+    hasTransactionPoolerPortHeuristic ||
+    hasPoolerHostnameHeuristic ||
+    hasPrismaPgBouncerCompatibilityFlag;
 
-  const firstPgBouncer = pgbouncerValues[0];
-  const pgbouncerValue =
-    firstPgBouncer === "true" || firstPgBouncer === "false" ? firstPgBouncer : undefined;
+  const declaredPgBouncerServerMode = pgbouncerMode;
+  const isTransactionPoolingDeclared = declaredPgBouncerServerMode === "transaction";
+  const isStatementPoolingDeclared = declaredPgBouncerServerMode === "statement";
+  const isSessionPoolingDeclared = declaredPgBouncerServerMode === "session";
+  const requiresPrismaPgBouncerCompatibility =
+    hasTransactionPoolerPortHeuristic ||
+    isTransactionPoolingDeclared ||
+    isStatementPoolingDeclared;
+
+  const singlePgBouncer = pgbouncerValues.length === 1 ? pgbouncerValues[0] : undefined;
+  const prismaPgBouncerFlagValue =
+    singlePgBouncer === "true" || singlePgBouncer === "false" ? singlePgBouncer : undefined;
 
   return {
-    hasPoolerPort,
-    hasPoolerHostname,
-    hasPgBouncerFlag,
+    hasTransactionPoolerPortHeuristic,
+    hasPoolerHostnameHeuristic,
+    hasPrismaPgBouncerCompatibilityFlag,
+    prismaPgBouncerFlagValue,
     isDetectedPoolerEndpoint,
-    isConfirmedTransactionPooler,
-    pgbouncerValue,
-    pgbouncerMode,
+    declaredPgBouncerServerMode,
+    isTransactionPoolingDeclared,
+    isStatementPoolingDeclared,
+    isSessionPoolingDeclared,
+    isRemoteServerModeVerified: false,
+    requiresPrismaPgBouncerCompatibility,
     isPooled: isDetectedPoolerEndpoint,
   };
 }
@@ -657,11 +691,11 @@ export function validatePostgresUrlPoolAndPgBouncerParams(
 
   if (!isRuntime) {
     if (
-      indicators.isPooled ||
+      indicators.isDetectedPoolerEndpoint ||
       sawPoolModeParam ||
       pgbouncerValue === "true" ||
-      indicators.hasPoolerPort ||
-      indicators.hasPoolerHostname
+      indicators.hasTransactionPoolerPortHeuristic ||
+      indicators.hasPoolerHostnameHeuristic
     ) {
       issues.push({
         field: "DIRECT_URL",
@@ -670,26 +704,13 @@ export function validatePostgresUrlPoolAndPgBouncerParams(
       });
     }
   } else {
-    const pgbouncerMode = options.pgbouncerMode;
+    const declaredMode = indicators.declaredPgBouncerServerMode;
 
-    if (pgbouncerMode === "session") {
-      if (pgbouncerValue === "true") {
-        issues.push({
-          field,
-          message: `${field} contains contradictory pool settings: 'pgbouncer=true' cannot be combined with DB_PGBOUNCER_MODE='session'.`,
-        });
-      }
-      if (indicators.hasPoolerPort) {
-        issues.push({
-          field,
-          message: `${field} conflicts with DB_PGBOUNCER_MODE='session': port 6543 indicates a transaction-pooling endpoint; use a session-pooling port (e.g. 5432) or set DB_PGBOUNCER_MODE='transaction' with 'pgbouncer=true'.`,
-        });
-      }
-    } else if (pgbouncerMode === "transaction" || pgbouncerMode === "statement") {
+    if (indicators.isTransactionPoolingDeclared || indicators.isStatementPoolingDeclared) {
       if (pgbouncerValue === "false") {
         issues.push({
           field,
-          message: `${field} sets 'pgbouncer=false', which contradicts DB_PGBOUNCER_MODE='${pgbouncerMode}'; transaction/statement pooling requires 'pgbouncer=true'.`,
+          message: `${field} sets 'pgbouncer=false', which conflicts with operator-declared DB_PGBOUNCER_MODE='${declaredMode}'; Prisma Client requires 'pgbouncer=true' to disable client-side prepared-statement caching under ${declaredMode} pooling.`,
         });
       } else if (
         pgbouncerValue !== "true" &&
@@ -698,14 +719,14 @@ export function validatePostgresUrlPoolAndPgBouncerParams(
       ) {
         issues.push({
           field,
-          message: `${field} requires 'pgbouncer=true' to disable incompatible prepared statements when DB_PGBOUNCER_MODE='${pgbouncerMode}' is configured.`,
+          message: `${field} must specify 'pgbouncer=true' when operator-declared DB_PGBOUNCER_MODE='${declaredMode}' is configured so Prisma Client disables incompatible prepared-statement caching.`,
         });
       }
-    } else if (indicators.hasPoolerPort) {
+    } else if (indicators.hasTransactionPoolerPortHeuristic) {
       if (pgbouncerValue === "false") {
         issues.push({
           field,
-          message: `${field} sets 'pgbouncer=false' on transaction-pooling port 6543; PgBouncer transaction compatibility requires 'pgbouncer=true'.`,
+          message: `${field} sets 'pgbouncer=false' on port 6543, which matches the common transaction-pooling port convention heuristic; 'pgbouncer=true' is required on port 6543 because remote PgBouncer server mode cannot be verified locally.`,
         });
       } else if (
         pgbouncerValue !== "true" &&
@@ -714,20 +735,26 @@ export function validatePostgresUrlPoolAndPgBouncerParams(
       ) {
         issues.push({
           field,
-          message: `${field} targets transaction-pooling port 6543 and must specify 'pgbouncer=true' to disable incompatible prepared statements.`,
+          message: `${field} targets port 6543 (common transaction-pooling port convention heuristic) and must specify 'pgbouncer=true' to disable client-side prepared-statement caching because remote PgBouncer server mode cannot be verified locally.`,
         });
       }
     }
 
-    if (
-      (pgbouncerValue === "true" || indicators.isConfirmedTransactionPooler) &&
-      statementCacheSize !== undefined &&
-      statementCacheSize > 0
-    ) {
-      issues.push({
-        field,
-        message: `${field} cannot combine 'statement_cache_size' > 0 with PgBouncer or transaction pooling; omit it or set 'statement_cache_size=0'.`,
-      });
+    if (statementCacheSize !== undefined && statementCacheSize > 0) {
+      if (pgbouncerValue === "true") {
+        issues.push({
+          field,
+          message: `${field} sets conflicting Prisma parameters: 'pgbouncer=true' disables client-side prepared-statement caching while 'statement_cache_size' > 0 requests caching; omit 'statement_cache_size' or set 'statement_cache_size=0'.`,
+        });
+      } else if (
+        indicators.isTransactionPoolingDeclared ||
+        indicators.isStatementPoolingDeclared
+      ) {
+        issues.push({
+          field,
+          message: `${field} sets 'statement_cache_size' > 0 with operator-declared DB_PGBOUNCER_MODE='${declaredMode}'; omit 'statement_cache_size' or set 'statement_cache_size=0'.`,
+        });
+      }
     }
   }
 
@@ -738,8 +765,8 @@ export function validatePostgresUrlPoolAndPgBouncerParams(
       poolTimeout,
       socketTimeout,
       statementCacheSize,
-      pgbouncerValue,
-      pgbouncerMode: options.pgbouncerMode,
+      prismaPgBouncerFlagValue: pgbouncerValue,
+      declaredPgBouncerServerMode: indicators.declaredPgBouncerServerMode,
       sslModeValue,
       indicators,
     },
@@ -1061,6 +1088,7 @@ export function resolveRuntimePoolPolicy(
       connectTimeoutSource: parsed.connectTimeout !== undefined ? "explicit" : "default",
       poolTimeoutSource: parsed.poolTimeout !== undefined ? "explicit" : "default",
       isPooled: parsed.indicators.isDetectedPoolerEndpoint,
+      poolerIndicators: parsed.indicators,
     };
   };
 

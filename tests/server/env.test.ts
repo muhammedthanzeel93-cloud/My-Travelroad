@@ -432,6 +432,23 @@ describe("Environment Configuration & Validation", () => {
       }).DB_PGBOUNCER_MODE
     ).toBe("transaction");
 
+    // DB_PGBOUNCER_MODE="session" allows *.pooler.*:5432 without pgbouncer=true, and also allows pgbouncer=true unless statement_cache_size > 0
+    expect(
+      validateEnv({
+        ...validProd,
+        DB_PGBOUNCER_MODE: "session",
+        DATABASE_URL: `postgresql://app_user_login:${secretDbPassword}@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+      }).DB_PGBOUNCER_MODE
+    ).toBe("session");
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DB_PGBOUNCER_MODE: "session",
+        DATABASE_URL: `postgresql://app_user_login:${secretDbPassword}@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?pgbouncer=true&statement_cache_size=100&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+      })
+    ).toThrowError(/statement_cache_size/);
+
     expect(() =>
       validateEnv({
         ...validProd,
