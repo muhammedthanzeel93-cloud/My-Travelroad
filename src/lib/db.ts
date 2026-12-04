@@ -1,11 +1,13 @@
 import { PrismaClient, Prisma } from "@prisma/client";
 import { sanitizeUrlSecrets } from "../config/logger";
 import {
+  calculateDeploymentPoolBudget,
   resolveExpectedRuntimeRoles,
   resolveRuntimeDatasourceUrl,
   resolveRuntimePoolPolicy,
   validateProductionPostgresEnvironment,
   validateRuntimeStartupPostgresEnvironment,
+  type DeploymentPoolBudgetSummary,
   type ExpectedRuntimeRolesResolution,
   type ResolvedRuntimePoolPolicy,
 } from "../config/postgres-url";
@@ -212,6 +214,7 @@ export function assertRuntimeRolePoolsConfigured(
       usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
       poolerTenantId: sourceEnv.DB_POOLER_TENANT_ID,
       maxCombinedConnections: sourceEnv.DB_MAX_POOL_CONNECTIONS,
+      pgbouncerMode: sourceEnv.DB_PGBOUNCER_MODE,
     },
     { requireStrictProductionSecurity: isProduction }
   );
@@ -248,6 +251,7 @@ export function assertProductionRolePoolsConfigured(
         usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
         poolerTenantId: sourceEnv.DB_POOLER_TENANT_ID,
         maxCombinedConnections: sourceEnv.DB_MAX_POOL_CONNECTIONS,
+        pgbouncerMode: sourceEnv.DB_PGBOUNCER_MODE,
       })
     : validateRuntimeStartupPostgresEnvironment(
         {
@@ -259,6 +263,7 @@ export function assertProductionRolePoolsConfigured(
           usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
           poolerTenantId: sourceEnv.DB_POOLER_TENANT_ID,
           maxCombinedConnections: sourceEnv.DB_MAX_POOL_CONNECTIONS,
+          pgbouncerMode: sourceEnv.DB_PGBOUNCER_MODE,
         },
         { requireStrictProductionSecurity: false }
       );
@@ -351,7 +356,12 @@ export async function verifyConnectedRuntimeRoleIdentity(
   return identity;
 }
 
-export { resolveRuntimePoolPolicy, type ResolvedRuntimePoolPolicy };
+export {
+  calculateDeploymentPoolBudget,
+  resolveRuntimePoolPolicy,
+  type DeploymentPoolBudgetSummary,
+  type ResolvedRuntimePoolPolicy,
+};
 
 /**
  * Resolves all three separated runtime Prisma clients, validates their static URL mappings,
@@ -369,6 +379,7 @@ export async function connectDatabase(
     authUrl: sourceEnv.DATABASE_AUTH_URL,
     adminUrl: sourceEnv.DATABASE_ADMIN_URL,
     maxCombinedConnections: sourceEnv.DB_MAX_POOL_CONNECTIONS,
+    pgbouncerMode: sourceEnv.DB_PGBOUNCER_MODE,
   });
   const applyNonProdDefaults = !isProduction;
   const appUrl = resolveRuntimeDatasourceUrl(

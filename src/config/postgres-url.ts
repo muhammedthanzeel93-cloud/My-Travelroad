@@ -22,8 +22,34 @@
 
 const LOCAL_DB_HOSTS = new Set(["localhost", "127.0.0.1", "::1"]);
 const STRICT_PG_SSL_MODES = new Set(["require", "verify-ca", "verify-full"]);
-const VALID_PG_POOL_MODES = new Set(["transaction", "session", "statement"]);
+export const VALID_PGBOUNCER_MODES = ["transaction", "session", "statement"] as const;
+export type PgBouncerServerMode = (typeof VALID_PGBOUNCER_MODES)[number];
+const VALID_PGBOUNCER_MODE_SET = new Set<string>(VALID_PGBOUNCER_MODES);
 const VALID_BOOLEAN_STRINGS = new Set(["true", "false"]);
+
+/**
+ * Explicit allowlist of PostgreSQL datasource query parameters supported by Prisma Client 5.22.0
+ * and libpq/TLS configuration. Unsupported PgBouncer server-side directives such as `pool_mode`
+ * are rejected from datasource URLs so they are never forwarded to `createPrismaClient()`.
+ */
+export const SUPPORTED_PRISMA_POSTGRES_QUERY_PARAMS = new Set([
+  "schema",
+  "connection_limit",
+  "connect_timeout",
+  "pool_timeout",
+  "socket_timeout",
+  "statement_cache_size",
+  "pgbouncer",
+  "sslmode",
+  "sslcert",
+  "sslkey",
+  "sslrootcert",
+  "sslidentity",
+  "sslpassword",
+  "sslaccept",
+  "channel_binding",
+  "application_name",
+]);
 
 const SENSITIVE_PG_QUERY_PARAMS = new Set([
   "connection_limit",
@@ -32,7 +58,6 @@ const SENSITIVE_PG_QUERY_PARAMS = new Set([
   "socket_timeout",
   "statement_cache_size",
   "pgbouncer",
-  "pool_mode",
   "sslmode",
   "schema",
 ]);
@@ -118,7 +143,8 @@ export type PostgresEnvField =
   | "DATABASE_NAME"
   | "DB_USERNAME_PREFIX"
   | "DB_POOLER_TENANT_ID"
-  | "DB_MAX_POOL_CONNECTIONS";
+  | "DB_MAX_POOL_CONNECTIONS"
+  | "DB_PGBOUNCER_MODE";
 
 export interface ProductionPostgresIssue {
   field: PostgresEnvField;
@@ -134,16 +160,17 @@ export interface ProductionPostgresInputs {
   usernamePrefix?: string;
   poolerTenantId?: string;
   maxCombinedConnections?: number | string;
+  pgbouncerMode?: string;
 }
 
 export interface PooledEndpointIndicators {
   hasPoolerPort: boolean;
   hasPoolerHostname: boolean;
-  hasTransactionPoolMode: boolean;
-  hasAnyPoolerEndpointHint: boolean;
   hasPgBouncerFlag: boolean;
+  isDetectedPoolerEndpoint: boolean;
+  isConfirmedTransactionPooler: boolean;
   pgbouncerValue?: "true" | "false";
-  poolModeValue?: "transaction" | "session" | "statement";
+  pgbouncerMode?: PgBouncerServerMode;
   isPooled: boolean;
 }
 
@@ -154,7 +181,7 @@ export interface ParsedPoolParameters {
   socketTimeout?: number;
   statementCacheSize?: number;
   pgbouncerValue?: "true" | "false";
-  poolModeValue?: "transaction" | "session" | "statement";
+  pgbouncerMode?: PgBouncerServerMode;
   sslModeValue?: string;
   indicators: PooledEndpointIndicators;
 }
@@ -246,44 +273,92 @@ export function isPoolerHostnamePattern(hostname: string): boolean {
   );
 }
 
-export function inspectPooledEndpointIndicators(url: URL): PooledEndpointIndicators {
+export function getUnsupportedPrismaQueryParams(url: URL): string[] {
+  const unsupported: string[] = [];
+  url.searchParams.forEach((_value, key) => {
+    const normalizedKey = key.trim().toLowerCase();
+    if (!SUPPORTED_PRISMA_POSTGRES_QUERY_PARAMS.has(normalizedKey)) {
+      unsupported.push(key);
+    }
+  });
+  return unsupported;
+}
+
+/**
+ * Classifies pooler endpoint signals separately from confirmed transaction-pooling signals.
+ * Limitation: Hostname/port heuristics cannot inspect remote PgBouncer configuration;
+ * managed session-mode poolers on port 5432 often share `*.pooler.*` hostnames with
+ * transaction-mode poolers on port 6543, and custom-port PgBouncer deployments must
+ * declare transaction pooling explicitly via `pgbouncer=true` and optional `DB_PGBOUNCER_MODE`.
+ */
+export function inspectPooledEndpointIndicators(
+  url: URL,
+  pgbouncerMode?: PgBouncerServerMode
+): PooledEndpointIndicators {
   const pgbouncerValues = getAllCaseInsensitiveParamValues(url, "pgbouncer").map((v) =>
-    v.trim().toLowerCase()
-  );
-  const poolModeValues = getAllCaseInsensitiveParamValues(url, "pool_mode").map((v) =>
     v.trim().toLowerCase()
   );
 
   const hasPgBouncerFlag = pgbouncerValues.includes("true");
-  const hasTransactionPoolMode =
-    poolModeValues.includes("transaction") || poolModeValues.includes("statement");
   const hasPoolerPort = url.port === "6543";
   const hasPoolerHostname = isPoolerHostnamePattern(url.hostname);
-  const hasAnyPoolerEndpointHint =
-    hasPoolerPort || hasPoolerHostname || hasTransactionPoolMode;
+  const isDetectedPoolerEndpoint = hasPoolerPort || hasPoolerHostname || hasPgBouncerFlag;
+  const isConfirmedTransactionPooler =
+    hasPgBouncerFlag ||
+    hasPoolerPort ||
+    pgbouncerMode === "transaction" ||
+    pgbouncerMode === "statement";
 
   const firstPgBouncer = pgbouncerValues[0];
   const pgbouncerValue =
     firstPgBouncer === "true" || firstPgBouncer === "false" ? firstPgBouncer : undefined;
-  const firstPoolMode = poolModeValues[0];
-  const poolModeValue = VALID_PG_POOL_MODES.has(firstPoolMode)
-    ? (firstPoolMode as "transaction" | "session" | "statement")
-    : undefined;
 
   return {
     hasPoolerPort,
     hasPoolerHostname,
-    hasTransactionPoolMode,
-    hasAnyPoolerEndpointHint,
     hasPgBouncerFlag,
+    isDetectedPoolerEndpoint,
+    isConfirmedTransactionPooler,
     pgbouncerValue,
-    poolModeValue,
-    isPooled: hasPgBouncerFlag || hasAnyPoolerEndpointHint,
+    pgbouncerMode,
+    isPooled: isDetectedPoolerEndpoint,
   };
 }
 
-export function isPooledPostgresUrl(url: URL): boolean {
-  return inspectPooledEndpointIndicators(url).isPooled;
+export function isPooledPostgresUrl(
+  url: URL,
+  pgbouncerMode?: PgBouncerServerMode
+): boolean {
+  const indicators = inspectPooledEndpointIndicators(url, pgbouncerMode);
+  if (indicators.isPooled) {
+    return true;
+  }
+  const rawPoolModeValues = getAllCaseInsensitiveParamValues(url, "pool_mode").map((v) =>
+    v.trim().toLowerCase()
+  );
+  return rawPoolModeValues.some((v) => VALID_PGBOUNCER_MODE_SET.has(v));
+}
+
+export function parsePgBouncerModeSetting(raw?: string): {
+  value?: PgBouncerServerMode;
+  issue?: ProductionPostgresIssue;
+} {
+  if (raw === undefined) {
+    return { value: undefined };
+  }
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    return { value: undefined };
+  }
+  if (!VALID_PGBOUNCER_MODE_SET.has(trimmed)) {
+    return {
+      issue: {
+        field: "DB_PGBOUNCER_MODE",
+        message: "DB_PGBOUNCER_MODE must be 'transaction', 'session', or 'statement'.",
+      },
+    };
+  }
+  return { value: trimmed as PgBouncerServerMode };
 }
 
 export function parseMaxPoolConnectionsBudget(raw?: number | string): {
@@ -386,12 +461,13 @@ function parseBoundedIntegerQueryParam(
 export interface ValidatePoolAndPgBouncerOptions {
   requireExplicitPoolAndTimeouts: boolean;
   maxCombinedConnections: number;
+  pgbouncerMode?: PgBouncerServerMode;
 }
 
 /**
- * Validates Prisma PostgreSQL connection pool limits, timeouts, duplicate sensitive query keys,
- * and PgBouncer / direct pool-mode consistency for a single parsed URL without ever exposing
- * credentials, hosts, or raw connection URLs.
+ * Validates Prisma PostgreSQL connection pool limits, timeouts, supported Prisma URL query keys,
+ * duplicate sensitive parameters, and PgBouncer / direct pool-mode consistency for a single parsed URL
+ * without ever exposing credentials, hosts, or raw connection URLs.
  */
 export function validatePostgresUrlPoolAndPgBouncerParams(
   field: PostgresConnectionField,
@@ -402,9 +478,35 @@ export function validatePostgresUrlPoolAndPgBouncerParams(
   const isRuntime = field !== "DIRECT_URL";
   const valuesByParam = new Map<string, string[]>();
   const nonCanonicalKeys = new Set<string>();
+  const unsupportedKeys = new Set<string>();
+  let sawPoolModeParam = false;
 
   url.searchParams.forEach((rawVal, rawKey) => {
     const normalizedKey = rawKey.trim().toLowerCase();
+    if (!SUPPORTED_PRISMA_POSTGRES_QUERY_PARAMS.has(normalizedKey)) {
+      if (normalizedKey === "pool_mode") {
+        if (!sawPoolModeParam) {
+          sawPoolModeParam = true;
+          issues.push({
+            field,
+            message: `${field} must not include unsupported Prisma query parameter 'pool_mode' in the datasource URL; configure PgBouncer server-mode metadata separately via DB_PGBOUNCER_MODE.`,
+          });
+        }
+        return;
+      }
+      if (!unsupportedKeys.has(normalizedKey)) {
+        unsupportedKeys.add(normalizedKey);
+        const safeKeyLabel = /^[a-z0-9_]{1,40}$/.test(normalizedKey)
+          ? `'${normalizedKey}'`
+          : "(unrecognized parameter)";
+        issues.push({
+          field,
+          message: `${field} contains unsupported Prisma PostgreSQL query parameter ${safeKeyLabel}.`,
+        });
+      }
+      return;
+    }
+
     if (!SENSITIVE_PG_QUERY_PARAMS.has(normalizedKey)) {
       return;
     }
@@ -524,32 +626,13 @@ export function validatePostgresUrlPoolAndPgBouncerParams(
     }
   }
 
-  let poolModeValue: "transaction" | "session" | "statement" | undefined;
-  let hasValidPoolModeParam = true;
-  const poolModeVals = valuesByParam.get("pool_mode");
-  if (!duplicatedKeys.has("pool_mode") && poolModeVals && poolModeVals.length === 1) {
-    const rawPoolMode = poolModeVals[0];
-    const normPoolMode = rawPoolMode.trim().toLowerCase();
-    if (normPoolMode !== "") {
-      if (rawPoolMode !== rawPoolMode.trim() || !VALID_PG_POOL_MODES.has(normPoolMode)) {
-        hasValidPoolModeParam = false;
-        issues.push({
-          field,
-          message: `${field} query parameter 'pool_mode' must be 'transaction', 'session', or 'statement'.`,
-        });
-      } else {
-        poolModeValue = normPoolMode as "transaction" | "session" | "statement";
-      }
-    }
-  }
-
   const sslVals = valuesByParam.get("sslmode");
   const sslModeValue =
     !duplicatedKeys.has("sslmode") && sslVals && sslVals.length === 1
       ? sslVals[0].trim().toLowerCase() || undefined
       : undefined;
 
-  const indicators = inspectPooledEndpointIndicators(url);
+  const indicators = inspectPooledEndpointIndicators(url, options.pgbouncerMode);
 
   if (options.requireExplicitPoolAndTimeouts && isRuntime) {
     if (!valuesByParam.has("connection_limit")) {
@@ -575,56 +658,69 @@ export function validatePostgresUrlPoolAndPgBouncerParams(
   if (!isRuntime) {
     if (
       indicators.isPooled ||
+      sawPoolModeParam ||
       pgbouncerValue === "true" ||
-      poolModeValue !== undefined ||
       indicators.hasPoolerPort ||
       indicators.hasPoolerHostname
     ) {
       issues.push({
         field: "DIRECT_URL",
         message:
-          "DIRECT_URL must bypass PgBouncer and transaction poolers (direct non-pooled migration connection required).",
+          "DIRECT_URL must bypass PgBouncer and connection poolers (direct non-pooled migration connection required).",
       });
     }
   } else {
-    if (pgbouncerValue === "true" && poolModeValue === "session") {
-      issues.push({
-        field,
-        message: `${field} contains contradictory pool settings: 'pgbouncer=true' cannot be combined with 'pool_mode=session'.`,
-      });
-    } else if (
-      poolModeValue === "session" &&
-      (indicators.hasPoolerPort || indicators.hasPoolerHostname)
-    ) {
-      issues.push({
-        field,
-        message: `${field} cannot set 'pool_mode=session' on a detected pooled PostgreSQL endpoint; use transaction pooling with 'pgbouncer=true' or target an unpooled endpoint.`,
-      });
+    const pgbouncerMode = options.pgbouncerMode;
+
+    if (pgbouncerMode === "session") {
+      if (pgbouncerValue === "true") {
+        issues.push({
+          field,
+          message: `${field} contains contradictory pool settings: 'pgbouncer=true' cannot be combined with DB_PGBOUNCER_MODE='session'.`,
+        });
+      }
+      if (indicators.hasPoolerPort) {
+        issues.push({
+          field,
+          message: `${field} conflicts with DB_PGBOUNCER_MODE='session': port 6543 indicates a transaction-pooling endpoint; use a session-pooling port (e.g. 5432) or set DB_PGBOUNCER_MODE='transaction' with 'pgbouncer=true'.`,
+        });
+      }
+    } else if (pgbouncerMode === "transaction" || pgbouncerMode === "statement") {
+      if (pgbouncerValue === "false") {
+        issues.push({
+          field,
+          message: `${field} sets 'pgbouncer=false', which contradicts DB_PGBOUNCER_MODE='${pgbouncerMode}'; transaction/statement pooling requires 'pgbouncer=true'.`,
+        });
+      } else if (
+        pgbouncerValue !== "true" &&
+        hasValidPgBouncerParam &&
+        !duplicatedKeys.has("pgbouncer")
+      ) {
+        issues.push({
+          field,
+          message: `${field} requires 'pgbouncer=true' to disable incompatible prepared statements when DB_PGBOUNCER_MODE='${pgbouncerMode}' is configured.`,
+        });
+      }
+    } else if (indicators.hasPoolerPort) {
+      if (pgbouncerValue === "false") {
+        issues.push({
+          field,
+          message: `${field} sets 'pgbouncer=false' on transaction-pooling port 6543; PgBouncer transaction compatibility requires 'pgbouncer=true'.`,
+        });
+      } else if (
+        pgbouncerValue !== "true" &&
+        hasValidPgBouncerParam &&
+        !duplicatedKeys.has("pgbouncer")
+      ) {
+        issues.push({
+          field,
+          message: `${field} targets transaction-pooling port 6543 and must specify 'pgbouncer=true' to disable incompatible prepared statements.`,
+        });
+      }
     }
 
     if (
-      pgbouncerValue === "false" &&
-      (indicators.hasAnyPoolerEndpointHint || indicators.hasPoolerPort || indicators.hasPoolerHostname)
-    ) {
-      issues.push({
-        field,
-        message: `${field} sets 'pgbouncer=false' on a detected pooled PostgreSQL endpoint; PgBouncer transaction compatibility requires 'pgbouncer=true'.`,
-      });
-    } else if (
-      indicators.hasAnyPoolerEndpointHint &&
-      pgbouncerValue !== "true" &&
-      hasValidPgBouncerParam &&
-      !duplicatedKeys.has("pgbouncer") &&
-      hasValidPoolModeParam
-    ) {
-      issues.push({
-        field,
-        message: `${field} targets a detected pooled PostgreSQL endpoint and must specify 'pgbouncer=true' to disable incompatible prepared statements.`,
-      });
-    }
-
-    if (
-      (pgbouncerValue === "true" || indicators.isPooled) &&
+      (pgbouncerValue === "true" || indicators.isConfirmedTransactionPooler) &&
       statementCacheSize !== undefined &&
       statementCacheSize > 0
     ) {
@@ -643,7 +739,7 @@ export function validatePostgresUrlPoolAndPgBouncerParams(
       socketTimeout,
       statementCacheSize,
       pgbouncerValue,
-      poolModeValue,
+      pgbouncerMode: options.pgbouncerMode,
       sslModeValue,
       indicators,
     },
@@ -822,19 +918,114 @@ export function resolveExpectedRuntimeRoles(inputs: {
   };
 }
 
+export interface DeploymentPoolBudgetInputs {
+  perInstanceMaxConnections?: number | string;
+  maxReplicas: number;
+  migrationConnections: number;
+  auditMaintenanceConnections: number;
+  operationalReserveConnections: number;
+  databaseMaxConnections?: number;
+}
+
+export interface DeploymentPoolBudgetSummary {
+  perInstanceMaxConnections: number;
+  maxReplicas: number;
+  maxAppConnections: number;
+  migrationConnections: number;
+  auditMaintenanceConnections: number;
+  operationalReserveConnections: number;
+  reservedNonAppConnections: number;
+  totalMaxDatabaseConnections: number;
+  databaseMaxConnections?: number;
+  withinDatabaseLimit?: boolean;
+}
+
+function assertBoundedInt(value: number, label: string, min: number, max: number): number {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${label} must be an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
+
 /**
- * Resolves the effective per-role PostgreSQL connection pool policy and combined replica budget.
+ * Calculates deployment-wide PostgreSQL connection consumption across all application replicas
+ * plus migration_owner, audit_maintenance_login, and operational/monitoring reserves.
+ * Note: DB_MAX_POOL_CONNECTIONS bounds a SINGLE application instance only; deployment-wide safety
+ * depends on (maxReplicas * DB_MAX_POOL_CONNECTIONS + reserves) fitting PostgreSQL / PgBouncer capacity.
+ */
+export function calculateDeploymentPoolBudget(
+  inputs: DeploymentPoolBudgetInputs
+): DeploymentPoolBudgetSummary {
+  const perInstanceBudget = parseMaxPoolConnectionsBudget(inputs.perInstanceMaxConnections);
+  if (perInstanceBudget.issue) {
+    throw new Error(perInstanceBudget.issue.message);
+  }
+
+  const maxReplicas = assertBoundedInt(inputs.maxReplicas, "maxReplicas", 1, 1000);
+  const migrationConnections = assertBoundedInt(
+    inputs.migrationConnections,
+    "migrationConnections",
+    0,
+    50
+  );
+  const auditMaintenanceConnections = assertBoundedInt(
+    inputs.auditMaintenanceConnections,
+    "auditMaintenanceConnections",
+    0,
+    50
+  );
+  const operationalReserveConnections = assertBoundedInt(
+    inputs.operationalReserveConnections,
+    "operationalReserveConnections",
+    0,
+    500
+  );
+
+  const maxAppConnections = maxReplicas * perInstanceBudget.value;
+  const reservedNonAppConnections =
+    migrationConnections + auditMaintenanceConnections + operationalReserveConnections;
+  const totalMaxDatabaseConnections = maxAppConnections + reservedNonAppConnections;
+
+  let databaseMaxConnections: number | undefined;
+  let withinDatabaseLimit: boolean | undefined;
+  if (inputs.databaseMaxConnections !== undefined) {
+    databaseMaxConnections = assertBoundedInt(
+      inputs.databaseMaxConnections,
+      "databaseMaxConnections",
+      1,
+      100_000
+    );
+    withinDatabaseLimit = totalMaxDatabaseConnections <= databaseMaxConnections;
+  }
+
+  return {
+    perInstanceMaxConnections: perInstanceBudget.value,
+    maxReplicas,
+    maxAppConnections,
+    migrationConnections,
+    auditMaintenanceConnections,
+    operationalReserveConnections,
+    reservedNonAppConnections,
+    totalMaxDatabaseConnections,
+    databaseMaxConnections,
+    withinDatabaseLimit,
+  };
+}
+
+/**
+ * Resolves the effective per-role PostgreSQL connection pool policy and combined per-instance budget.
  * Uses explicit query parameters when specified and documented defaults otherwise.
  */
 export function resolveRuntimePoolPolicy(
   inputs: Pick<
     ProductionPostgresInputs,
-    "databaseUrl" | "authUrl" | "adminUrl" | "maxCombinedConnections"
+    "databaseUrl" | "authUrl" | "adminUrl" | "maxCombinedConnections" | "pgbouncerMode"
   >
 ): ResolvedRuntimePoolPolicy {
   const { value: maxCombinedConnections } = parseMaxPoolConnectionsBudget(
     inputs.maxCombinedConnections
   );
+  const { value: pgbouncerMode } = parsePgBouncerModeSetting(inputs.pgbouncerMode);
 
   const resolveRole = (
     field: "DATABASE_URL" | "DATABASE_AUTH_URL" | "DATABASE_ADMIN_URL",
@@ -857,6 +1048,7 @@ export function resolveRuntimePoolPolicy(
     const { parsed } = validatePostgresUrlPoolAndPgBouncerParams(field, parsedUrl, {
       requireExplicitPoolAndTimeouts: false,
       maxCombinedConnections,
+      pgbouncerMode,
     });
 
     return {
@@ -868,7 +1060,7 @@ export function resolveRuntimePoolPolicy(
       connectionLimitSource: parsed.connectionLimit !== undefined ? "explicit" : "default",
       connectTimeoutSource: parsed.connectTimeout !== undefined ? "explicit" : "default",
       poolTimeoutSource: parsed.poolTimeout !== undefined ? "explicit" : "default",
-      isPooled: parsed.indicators.isPooled,
+      isPooled: parsed.indicators.isDetectedPoolerEndpoint,
     };
   };
 
@@ -887,8 +1079,8 @@ export function resolveRuntimePoolPolicy(
 
 /**
  * Materializes documented connection_limit and timeout defaults onto an ALREADY VALIDATED
- * non-production datasource URL when omitted. Never mutates invalid URLs or alters URLs
- * whose pool and timeout parameters are already explicitly configured.
+ * non-production datasource URL when omitted. Verifies only Prisma-supported parameters are present
+ * and never mutates invalid URLs or appends server-side metadata.
  */
 export function resolveRuntimeDatasourceUrl(
   validatedUrl: string,
@@ -897,6 +1089,18 @@ export function resolveRuntimeDatasourceUrl(
   applyDefaultsWhenOmitted: boolean
 ): string {
   const trimmed = validatedUrl.trim();
+  const url = parseUrlSafely(trimmed);
+  if (!url) {
+    throw new Error(`${field} must be a valid PostgreSQL datasource URL.`);
+  }
+
+  const unsupported = getUnsupportedPrismaQueryParams(url);
+  if (unsupported.length > 0) {
+    throw new Error(
+      `${field} contains unsupported Prisma query parameter(s) and cannot be forwarded to createPrismaClient().`
+    );
+  }
+
   if (!applyDefaultsWhenOmitted) {
     return trimmed;
   }
@@ -905,11 +1109,6 @@ export function resolveRuntimeDatasourceUrl(
     policy.connectTimeoutSource === "explicit" &&
     policy.poolTimeoutSource === "explicit"
   ) {
-    return trimmed;
-  }
-
-  const url = parseUrlSafely(trimmed);
-  if (!url) {
     return trimmed;
   }
 
@@ -926,13 +1125,18 @@ export function resolveRuntimeDatasourceUrl(
 }
 
 /**
- * Validates pool sizing, timeout bounds, duplicate parameters, and PgBouncer / unpooled DIRECT_URL
- * rules across all provided PostgreSQL environment variables (usable in all environments).
+ * Validates pool sizing, timeout bounds, duplicate parameters, Prisma query allowlist, and
+ * PgBouncer / unpooled DIRECT_URL rules across all provided PostgreSQL environment variables.
  */
 export function validatePostgresPoolPolicyForEnv(
   inputs: Pick<
     ProductionPostgresInputs,
-    "databaseUrl" | "authUrl" | "adminUrl" | "directUrl" | "maxCombinedConnections"
+    | "databaseUrl"
+    | "authUrl"
+    | "adminUrl"
+    | "directUrl"
+    | "maxCombinedConnections"
+    | "pgbouncerMode"
   > & { nodeEnv?: string }
 ): ProductionPostgresIssue[] {
   const issues: ProductionPostgresIssue[] = [];
@@ -942,6 +1146,13 @@ export function validatePostgresPoolPolicyForEnv(
     parseMaxPoolConnectionsBudget(inputs.maxCombinedConnections);
   if (budgetIssue) {
     issues.push(budgetIssue);
+  }
+
+  const { value: pgbouncerMode, issue: pgbouncerModeIssue } = parsePgBouncerModeSetting(
+    inputs.pgbouncerMode
+  );
+  if (pgbouncerModeIssue) {
+    issues.push(pgbouncerModeIssue);
   }
 
   const runtimeSpecs: Array<{
@@ -967,6 +1178,7 @@ export function validatePostgresPoolPolicyForEnv(
     const validation = validatePostgresUrlPoolAndPgBouncerParams(spec.field, url, {
       requireExplicitPoolAndTimeouts,
       maxCombinedConnections,
+      pgbouncerMode,
     });
     issues.push(...validation.issues);
 
@@ -991,6 +1203,7 @@ export function validatePostgresPoolPolicyForEnv(
         {
           requireExplicitPoolAndTimeouts: false,
           maxCombinedConnections,
+          pgbouncerMode,
         }
       );
       issues.push(...directValidation.issues);
@@ -1035,6 +1248,13 @@ export function validateRuntimeStartupPostgresEnvironment(
     issues.push(budgetIssue);
   }
 
+  const { value: pgbouncerMode, issue: pgbouncerModeIssue } = parsePgBouncerModeSetting(
+    inputs.pgbouncerMode
+  );
+  if (pgbouncerModeIssue) {
+    issues.push(pgbouncerModeIssue);
+  }
+
   const { prefix: validPrefix, issues: prefixIssues } = resolveExpectedRuntimeRoles({
     usernamePrefix: rawPrefix,
   });
@@ -1074,6 +1294,7 @@ export function validateRuntimeStartupPostgresEnvironment(
       ? validatePostgresUrlPoolAndPgBouncerParams(def.field, parsed, {
           requireExplicitPoolAndTimeouts: requireStrictProd && def.isRuntime,
           maxCombinedConnections,
+          pgbouncerMode,
         })
       : undefined;
     return {

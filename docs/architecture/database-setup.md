@@ -213,7 +213,7 @@ In production (`NODE_ENV="production"`), the application enforces strict 1:1 con
 - *(Scheduled telemetry worker)*: `audit_maintenance_login` -> member of `audit_maintenance_role` (`NOLOGIN`) for `audit_log_telemetry` PII anonymization/retention.
 - *(Optional explicit provider identity overrides)*: Only if a managed provider mandates role name prefixes or Supavisor pooled suffixes, explicitly set `DB_USERNAME_PREFIX` (`^[a-z][a-z0-9_]{0,30}_$`) and/or `DB_POOLER_TENANT_ID` (`^[a-z0-9]{4,32}$`). Arbitrary usernames are never accepted.
 
-### Connection Pool Limits, Timeouts & PgBouncer Enforcement Policy (`LFC-04`)
+### Connection Pool Limits, Timeouts & PgBouncer Enforcement Policy (`LFC-04` / `E3-R1`–`E3-R3`)
 
 Because each Node.js process creates **three independent `PrismaClient` pools** (`app_user_login`, `auth_service_login`, `admin_service_login`), omitting `connection_limit` would trigger Prisma's default (`num_physical_cpus * 2 + 1` per client), allocating `3 * (num_physical_cpus * 2 + 1)` connections per replica and risking exhaustion of PostgreSQL/PgBouncer limits. Startup and environment validation enforce the following fail-closed policy before binding HTTP traffic:
 
@@ -222,31 +222,40 @@ Because each Node.js process creates **three independent `PrismaClient` pools** 
    - `DATABASE_AUTH_URL` (`auth_service_login`): integer **`1..10`** (non-production default policy: **`5`**).
    - `DATABASE_ADMIN_URL` (`admin_service_login`): integer **`1..10`** (non-production default policy: **`5`**).
    - `DIRECT_URL` (`migration_owner`): optional for CLI/migration commands; if supplied, must be integer **`1..5`**.
-2. **Combined Application Pool Budget (`DB_MAX_POOL_CONNECTIONS`):**
-   - Default combined cap per instance: **`20`** (`10 + 5 + 5 = 20`, leaving connection headroom across replicas plus `migration_owner`, `audit_maintenance_login`, and maintenance sessions on typical managed 80–100 `max_connections` tiers).
-   - Configurable only via explicit validated `DB_MAX_POOL_CONNECTIONS` (integer **`3..30`**).
-   - Combined `DATABASE_URL + DATABASE_AUTH_URL + DATABASE_ADMIN_URL` `connection_limit` sum must not exceed `DB_MAX_POOL_CONNECTIONS`.
+2. **Per-Instance Budget vs. Deployment-Wide Connection Calculation:**
+   - **Per-Instance Setting Only:** `DB_MAX_POOL_CONNECTIONS` (integer **`3..30`**, default **`20 = 10 + 5 + 5`**) bounds the combined `DATABASE_URL + DATABASE_AUTH_URL + DATABASE_ADMIN_URL` `connection_limit` inside **one single Node.js application process**. **This per-instance setting alone does NOT guarantee database-wide connection safety across multi-replica deployments.**
+   - **Deployment-Wide Total Calculation:** Operators must size cluster capacity using:
+     $$\text{Total\_Max\_DB\_Connections} = (R_{\max} \times \text{DB\_MAX\_POOL\_CONNECTIONS}) + C_{\text{mig}} + C_{\text{audit}} + C_{\text{ops}}$$
+     where $R_{\max}$ is the maximum concurrent replica count (including HPA max + rolling-deploy surge replicas), $C_{\text{mig}}$ is `migration_owner` (`DIRECT_URL`) connections (typically `1..5`), $C_{\text{audit}}$ is `audit_maintenance_login` retention/anonymization connections (typically `1..2`), and $C_{\text{ops}}$ is superuser/provider/monitoring/DBA reserve (typically `10..20`).
+   - **Capacity Example (`max_connections = 100` without external pooler):** With `DB_MAX_POOL_CONNECTIONS = 20` and non-app reserves $C_{\text{mig}}(5) + C_{\text{audit}}(2) + C_{\text{ops}}(13) = 20$, at most **$R_{\max} = 4$ concurrent replicas** ($4 \times 20 + 20 = 100$) can run safely; scaling beyond 4 replicas requires lowering `DB_MAX_POOL_CONNECTIONS` proportionally (e.g. `10` per replica -> up to `8` replicas) or routing runtime traffic through PgBouncer/Supavisor (`R_max * DB_MAX_POOL_CONNECTIONS <= PgBouncer max_client_conn` while backend `default_pool_size` stays within PostgreSQL limits).
 3. **Timeout & Prepared Statement Bounds:**
    - **`connect_timeout`:** integer **`1..30` seconds** (Prisma/runtime default **`5`s**; `0`/negative rejected to prevent unbounded TCP stalls).
    - **`pool_timeout`:** integer **`1..30` seconds** (Prisma/runtime default **`10`s**; `0`/negative rejected to bound queue wait).
    - **`socket_timeout` (optional):** integer **`1..60` seconds** when set.
-   - **`statement_cache_size` (optional):** integer **`0..1000`** when set; must be **`0`** (or omitted) when `pgbouncer=true` or pooled endpoints are active.
+   - **`statement_cache_size` (optional):** integer **`0..1000`** when set; must be **`0`** (or omitted) when transaction pooling or `pgbouncer=true` is active.
    - **Production vs. Non-Production:** In `NODE_ENV="production"`, explicit `connection_limit`, `connect_timeout`, and `pool_timeout` are **mandatory** on all three runtime URLs (invalid or missing values fail startup immediately without rewriting URLs). In `development` / `test` / CI, omitting them is permitted and `connectDatabase()` materializes safe documented defaults (`10/5/5`, `5s`, `10s`) only onto valid URLs.
-4. **PgBouncer Enforcement, Duplicate Rejection & Detection Limitations:**
-   - **Detected Pooler Indicators:** Port `6543`, pooler DNS patterns (`-pooler.`, `.pooler.`, `pooler.`, `pgbouncer.`, `.pgbouncer.`), or `pool_mode=transaction|statement` require **`pgbouncer=true`** on runtime URLs (`42P05` prepared-statement protection).
-   - **Detection Limitation:** Host/port URL inspection cannot verify server-side PgBouncer config when a proxy listens on a custom port (`5432`) without a `pooler` hostname. Explicit `pgbouncer=true` on a port-`5432` runtime URL is permitted, whereas contradictory flags (`pgbouncer=true` + `pool_mode=session`, `pgbouncer=false` on `:6543`, `statement_cache_size > 0` with `pgbouncer=true`) and duplicate or mixed-case query parameters (`?connection_limit=5&CONNECTION_LIMIT=50`, `?sslmode=verify-full&sslmode=disable`) are rejected fail-closed.
-   - **Unpooled `DIRECT_URL`:** `DIRECT_URL` strictly rejects `pgbouncer=true`, any `pool_mode`, port `6543`, pooler hostnames, and `DB_POOLER_TENANT_ID` across all environments.
+4. **Prisma Supported Parameters, `DB_PGBOUNCER_MODE` Separation & Heuristic Boundaries:**
+   - **Unsupported URL Parameters Rejected (`E3-R1`):** Prisma Client `5.22.0` does **not** support `pool_mode` as a datasource query parameter. Runtime and `DIRECT_URL` validation accepts only Prisma-supported query keys (`schema`, `connection_limit`, `connect_timeout`, `pool_timeout`, `socket_timeout`, `statement_cache_size`, `pgbouncer`, `sslmode`, `sslcert`, `sslkey`, `sslrootcert`, `sslidentity`, `sslpassword`, `sslaccept`, `channel_binding`, `application_name`) and rejects `pool_mode` or unknown keys before calling `createPrismaClient()`. Configure server-side pooler metadata cleanly via optional `DB_PGBOUNCER_MODE` (`"transaction" | "session" | "statement"`), which is never forwarded into Prisma URLs.
+   - **Detected Pooler vs. Confirmed Transaction Pooler (`E3-R3`):**
+     - *Detected pooler endpoint*: port `6543`, pooler DNS patterns (`-pooler.`, `.pooler.`, `pooler.`, `pgbouncer.`, `.pgbouncer.`), or `pgbouncer=true`. Enables `DB_POOLER_TENANT_ID` suffixes and stays forbidden on `DIRECT_URL`.
+     - *Confirmed transaction-pooling endpoint*: port `6543`, explicit `pgbouncer=true`, or `DB_PGBOUNCER_MODE="transaction"|"statement"`. Strictly requires `pgbouncer=true` (`pgbouncer=false` and `statement_cache_size > 0` rejected).
+     - *Session-pooling support*: endpoints with `pooler` hostnames on standard port `5432` (such as Supavisor session mode on `:5432`, with or without `DB_PGBOUNCER_MODE="session"`) are **not** forced to set `pgbouncer=true`, while `DB_PGBOUNCER_MODE="session"` explicitly rejects `pgbouncer=true` and port `6543`.
+   - **Heuristic Limitations Disclaimer:** Local validation parses URLs and declared `DB_PGBOUNCER_MODE` only; **it does NOT connect to or verify remote PgBouncer server configuration**. Because port-`5432` poolers can operate in either session mode (e.g. Supavisor `:5432`) or transaction mode (e.g. Neon `:5432`), operators using transaction pooling on non-`6543` ports MUST append `pgbouncer=true` to runtime URLs and should set `DB_PGBOUNCER_MODE="transaction"` to enforce fail-closed startup checks. Duplicate or mixed-case query keys (`?connection_limit=5&CONNECTION_LIMIT=50`, `?sslmode=verify-full&sslmode=disable`) are rejected fail-closed.
+   - **Unpooled `DIRECT_URL`:** `DIRECT_URL` rejects `pgbouncer=true`, `pool_mode`, port `6543`, pooler hostnames, and `DB_POOLER_TENANT_ID` across all environments.
 5. **Valid & Invalid Connection URL Examples (Placeholder Credentials Only):**
-   - **Valid Production Pooled Runtime + Direct Migration:**
+   - **Valid Production Transaction-Pooled Runtime (`DB_PGBOUNCER_MODE="transaction"`) + Unpooled Direct Migration:**
      - `DATABASE_URL="postgresql://app_user_login:PASSWORD@ep-demo-pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10"`
      - `DATABASE_AUTH_URL="postgresql://auth_service_login:PASSWORD@ep-demo-pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10"`
      - `DATABASE_ADMIN_URL="postgresql://admin_service_login:PASSWORD@ep-demo-pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10"`
      - `DIRECT_URL="postgresql://migration_owner:PASSWORD@db.example.com:5432/mytravelroad?schema=public&sslmode=verify-full"`
+   - **Valid Session-Pooler Runtime (`DB_PGBOUNCER_MODE="session"`, port `5432` without `pgbouncer=true`):**
+     - `DATABASE_URL="postgresql://app_user_login.tenant123:PASSWORD@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?schema=public&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10"`
    - **Invalid Examples (Rejected Fail-Closed):**
+     - `postgresql://app_user_login:PASSWORD@db.example.com:6543/mytravelroad?pgbouncer=true&pool_mode=transaction&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10` *(unsupported `pool_mode` parameter in Prisma URL; move to `DB_PGBOUNCER_MODE`)*
      - `postgresql://app_user_login:PASSWORD@db.example.com:6543/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10` *(missing `pgbouncer=true` on port `6543`)*
-     - `postgresql://app_user_login:PASSWORD@db.example.com:5432/mytravelroad?pgbouncer=true&pool_mode=session&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10` *(contradictory pool mode)*
+     - `postgresql://app_user_login:PASSWORD@db.example.com:5432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10` *with `DB_PGBOUNCER_MODE="session"` (contradictory mode vs. `pgbouncer=true`)*
      - `postgresql://app_user_login:PASSWORD@localhost:5432/mytravelroad?connection_limit=0` *(zero pool size)*
-     - `postgresql://migration_owner:PASSWORD@db.example.com:5432/mytravelroad?pgbouncer=true&sslmode=verify-full` *(`pgbouncer=true` forbidden on `DIRECT_URL`)*
+     - `postgresql://migration_owner:PASSWORD@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?sslmode=verify-full` *(pooler host forbidden on `DIRECT_URL`)*
 
 For fresh self-hosted setup or managed PostgreSQL providers that restrict `CREATEROLE`, a DBA must pre-enable extensions, create the 9 roles and 1:1 memberships, grant `USAGE, CREATE` on `public` to `migration_owner`, and transfer ownership of any pre-existing app objects (injecting strong secrets out-of-band) before running migrations:
 ```sql

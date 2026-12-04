@@ -424,6 +424,28 @@ describe("Environment Configuration & Validation", () => {
       ).toThrowError(/DB_MAX_POOL_CONNECTIONS must be an integer between 3 and 30/);
     }
 
+    // Separate DB_PGBOUNCER_MODE metadata validation & rejection of unsupported URL pool_mode
+    expect(
+      validateEnv({
+        ...validProd,
+        DB_PGBOUNCER_MODE: "transaction",
+      }).DB_PGBOUNCER_MODE
+    ).toBe("transaction");
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DB_PGBOUNCER_MODE: "bad_mode",
+      })
+    ).toThrowError(/DB_PGBOUNCER_MODE/);
+
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DATABASE_URL: `postgresql://app_user_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&pool_mode=transaction&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+      })
+    ).toThrowError(/pool_mode/);
+
     expect(() =>
       validateEnv({
         ...validProd,

@@ -19,9 +19,11 @@ import {
   isLocalHostname,
   isValidPostgresUrl,
   parseMaxPoolConnectionsBudget,
+  parsePgBouncerModeSetting,
   parseUrlSafely,
   validatePostgresPoolPolicyForEnv,
   validateProductionPostgresEnvironment,
+  type PgBouncerServerMode,
 } from "./postgres-url";
 
 const READINESS_TIMEOUT_RANGE_MESSAGE = `READINESS_PROBE_TIMEOUT_MS must be an integer between ${MIN_READINESS_PROBE_TIMEOUT_MS} and ${MAX_READINESS_PROBE_TIMEOUT_MS} milliseconds.`;
@@ -269,6 +271,21 @@ export const envSchema = z
         }
         return parsed.value;
       }),
+    DB_PGBOUNCER_MODE: z
+      .string()
+      .optional()
+      .transform((val, ctx): PgBouncerServerMode | undefined => {
+        if (val === undefined) return undefined;
+        const parsed = parsePgBouncerModeSetting(val);
+        if (parsed.issue) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: parsed.issue.message,
+          });
+          return undefined;
+        }
+        return parsed.value;
+      }),
     CORS_ALLOWED_ORIGINS: z
       .string()
       .default("http://localhost:3000")
@@ -421,6 +438,7 @@ export const envSchema = z
         adminUrl: data.DATABASE_ADMIN_URL,
         directUrl: data.DIRECT_URL,
         maxCombinedConnections: data.DB_MAX_POOL_CONNECTIONS,
+        pgbouncerMode: data.DB_PGBOUNCER_MODE,
         nodeEnv: data.NODE_ENV,
       });
       for (const issue of nonProdPoolIssues) {
@@ -442,6 +460,7 @@ export const envSchema = z
       usernamePrefix: data.DB_USERNAME_PREFIX,
       poolerTenantId: data.DB_POOLER_TENANT_ID,
       maxCombinedConnections: data.DB_MAX_POOL_CONNECTIONS,
+      pgbouncerMode: data.DB_PGBOUNCER_MODE,
     });
     for (const issue of pgIssues) {
       ctx.addIssue({

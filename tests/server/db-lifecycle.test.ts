@@ -289,6 +289,36 @@ describe("Production Database Role Pool Isolation Guard", () => {
       })
     ).toThrowError(/must specify 'pgbouncer=true'/);
 
+    // Valid session pooler on *.pooler.*:5432 passes without pgbouncer=true (both with DB_PGBOUNCER_MODE="session" and omitted), while pool_mode in URL is rejected
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        ...validBase,
+        DATABASE_URL:
+          "postgresql://app_user_login:secret@aws-0-ap-south-1.pooler.example.com:5432/prod?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10",
+      })
+    ).not.toThrow();
+
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        ...validBase,
+        DB_PGBOUNCER_MODE: "session",
+        DATABASE_URL:
+          "postgresql://app_user_login:secret@aws-0-ap-south-1.pooler.example.com:5432/prod?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10",
+        DATABASE_AUTH_URL:
+          "postgresql://auth_service_login:secret@aws-0-ap-south-1.pooler.example.com:5432/prod?sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10",
+        DATABASE_ADMIN_URL:
+          "postgresql://admin_service_login:secret@aws-0-ap-south-1.pooler.example.com:5432/prod?sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10",
+      })
+    ).not.toThrow();
+
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        ...validBase,
+        DATABASE_URL:
+          "postgresql://app_user_login:secret@db.example.com:6543/prod?pgbouncer=true&pool_mode=transaction&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10",
+      })
+    ).toThrowError(/unsupported Prisma query parameter 'pool_mode'/);
+
     expect(() =>
       assertProductionRolePoolsConfigured({
         ...validBase,
