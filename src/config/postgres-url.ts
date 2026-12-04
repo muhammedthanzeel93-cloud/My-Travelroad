@@ -172,7 +172,7 @@ export interface PooledEndpointIndicators {
   hasPrismaPgBouncerCompatibilityFlag: boolean;
   /** Explicit singular boolean string value of the `pgbouncer` query parameter when present and valid. */
   prismaPgBouncerFlagValue?: "true" | "false";
-  /** True when any URL-level pooler heuristic (port 6543, pooler hostname pattern) or `pgbouncer=true` flag is present. Does not imply server mode. */
+  /** True iff URL matches an endpoint pooler heuristic (pooler hostname pattern or port 6543 convention). Excludes `hasPrismaPgBouncerCompatibilityFlag`. */
   isDetectedPoolerEndpoint: boolean;
   /** Operator-declared server mode from `DB_PGBOUNCER_MODE` (metadata declaration only; never remotely verified). */
   declaredPgBouncerServerMode?: PgBouncerServerMode;
@@ -186,7 +186,7 @@ export interface PooledEndpointIndicators {
   isRemoteServerModeVerified: false;
   /** True when transaction/statement pooling is operator-declared OR the port 6543 convention heuristic applies, requiring Prisma's `pgbouncer=true` flag. */
   requiresPrismaPgBouncerCompatibility: boolean;
-  /** Alias of `isDetectedPoolerEndpoint` for pooler endpoint checks (e.g., `DIRECT_URL` rejection and `DB_POOLER_TENANT_ID` eligibility). */
+  /** Alias of `isDetectedPoolerEndpoint` for actual endpoint detection (e.g., `DB_POOLER_TENANT_ID` eligibility). Does not reflect Prisma client compatibility flags. */
   isPooled: boolean;
 }
 
@@ -326,9 +326,7 @@ export function inspectPooledEndpointIndicators(
   const hasTransactionPoolerPortHeuristic = url.port === "6543";
   const hasPoolerHostnameHeuristic = isPoolerHostnamePattern(url.hostname);
   const isDetectedPoolerEndpoint =
-    hasTransactionPoolerPortHeuristic ||
-    hasPoolerHostnameHeuristic ||
-    hasPrismaPgBouncerCompatibilityFlag;
+    hasTransactionPoolerPortHeuristic || hasPoolerHostnameHeuristic;
 
   const declaredPgBouncerServerMode = pgbouncerMode;
   const isTransactionPoolingDeclared = declaredPgBouncerServerMode === "transaction";
@@ -363,8 +361,21 @@ export function isPooledPostgresUrl(
   url: URL,
   pgbouncerMode?: PgBouncerServerMode
 ): boolean {
+  return inspectPooledEndpointIndicators(url, pgbouncerMode).isDetectedPoolerEndpoint;
+}
+
+/**
+ * Returns true when a PostgreSQL URL carries any detected pooler endpoint indicator,
+ * Prisma's client `pgbouncer=true` compatibility flag (including duplicates/case variants),
+ * or unsupported `pool_mode` directives — all forbidden on direct migration/bootstrap URLs
+ * (`DIRECT_URL`, `TEST_DATABASE_URL`, `TEST_MIGRATION_DATABASE_URL`).
+ */
+export function isDisallowedDirectMigrationUrl(
+  url: URL,
+  pgbouncerMode?: PgBouncerServerMode
+): boolean {
   const indicators = inspectPooledEndpointIndicators(url, pgbouncerMode);
-  if (indicators.isPooled) {
+  if (indicators.isDetectedPoolerEndpoint || indicators.hasPrismaPgBouncerCompatibilityFlag) {
     return true;
   }
   const rawPoolModeValues = getAllCaseInsensitiveParamValues(url, "pool_mode").map((v) =>
@@ -692,6 +703,7 @@ export function validatePostgresUrlPoolAndPgBouncerParams(
   if (!isRuntime) {
     if (
       indicators.isDetectedPoolerEndpoint ||
+      indicators.hasPrismaPgBouncerCompatibilityFlag ||
       sawPoolModeParam ||
       pgbouncerValue === "true" ||
       indicators.hasTransactionPoolerPortHeuristic ||
@@ -808,7 +820,7 @@ function classifyIdentityMismatch(
   validTenantId?: string
 ): string | null {
   const expectedBase = `${validPrefix}${expectedCanonical}`;
-  const isPooled = isPooledPostgresUrl(url);
+  const isPooled = inspectPooledEndpointIndicators(url).isDetectedPoolerEndpoint;
 
   if (username === expectedBase) {
     return null;

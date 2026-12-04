@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isPooledPostgresUrl } from "../../src/config/postgres-url";
+import { isDisallowedDirectMigrationUrl } from "../../src/config/postgres-url";
 import { assertTestDatabaseSafety, normalizeHost } from "../helpers/db-safety.helper";
 import {
   buildSafePsqlInvocation,
@@ -252,7 +252,7 @@ export function validateBootstrapConfig(env: SqlEnv = process.env): BootstrapDep
   }
 
   const bootstrapUrl = env.TEST_DATABASE_URL!.trim();
-  if (isPooledPostgresUrl(new URL(bootstrapUrl))) {
+  if (isDisallowedDirectMigrationUrl(new URL(bootstrapUrl))) {
     throw new Error(
       "TEST_DATABASE_URL must point to an unpooled direct PostgreSQL endpoint (PgBouncer/pooler URLs rejected)."
     );
@@ -285,7 +285,7 @@ export function validateMigrationDeployConfig(
     "migration_owner"
   );
 
-  if (isPooledPostgresUrl(new URL(rawMigrationUrl!))) {
+  if (isDisallowedDirectMigrationUrl(new URL(rawMigrationUrl!))) {
     throw new Error(
       "TEST_MIGRATION_DATABASE_URL must point to an unpooled direct PostgreSQL endpoint (PgBouncer/pooler URLs rejected)."
     );

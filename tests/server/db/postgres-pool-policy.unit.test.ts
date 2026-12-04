@@ -28,6 +28,7 @@ import {
   calculateDeploymentPoolBudget,
   getUnsupportedPrismaQueryParams,
   inspectPooledEndpointIndicators,
+  isDisallowedDirectMigrationUrl,
   isPooledPostgresUrl,
   resolveRuntimeDatasourceUrl,
   resolveRuntimePoolPolicy,
@@ -482,10 +483,10 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
         requiresPrismaPgBouncerCompatibility: false,
         isPooled: true,
       });
+      expect(isPooledPostgresUrl(new URL(genericPooler5432Url))).toBe(true);
       expect("isConfirmedTransactionPooler" in pooler5432Indicators).toBe(false);
 
-      // 4b. Pooler hostname on port 6543 with ?pgbouncer=true and undeclared DB_PGBOUNCER_MODE:
-      // Port 6543 heuristic + Prisma compatibility flag are recorded accurately WITHOUT claiming transaction mode is declared or verified
+      // 4b. Pooler hostname on port 6543 and non-pooler hostname on port 6543 (detected by port heuristic)
       const pooler6543Url = `postgresql://app_user_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`;
       const pooler6543Indicators = inspectPooledEndpointIndicators(new URL(pooler6543Url));
       expect(pooler6543Indicators).toEqual({
@@ -502,9 +503,40 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
         requiresPrismaPgBouncerCompatibility: true,
         isPooled: true,
       });
+      expect(isPooledPostgresUrl(new URL(pooler6543Url))).toBe(true);
       expect("isConfirmedTransactionPooler" in pooler6543Indicators).toBe(false);
 
-      // 4c. Custom hostname & custom port with ?pgbouncer=true and undeclared DB_PGBOUNCER_MODE
+      const nonPoolerHostPort6543Url = `postgresql://app_user_login:${TEST_SECRET}@db.example.com:6543/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`;
+      expect(inspectPooledEndpointIndicators(new URL(nonPoolerHostPort6543Url))).toMatchObject({
+        hasPoolerHostnameHeuristic: false,
+        hasTransactionPoolerPortHeuristic: true,
+        hasPrismaPgBouncerCompatibilityFlag: false,
+        isDetectedPoolerEndpoint: true,
+        isPooled: true,
+        isRemoteServerModeVerified: false,
+      });
+      expect(isPooledPostgresUrl(new URL(nonPoolerHostPort6543Url))).toBe(true);
+
+      // 4c. Normal custom hostname & custom port WITHOUT vs. WITH ?pgbouncer=true:
+      // Neither qualifies as a detected pooler endpoint; ?pgbouncer=true only sets hasPrismaPgBouncerCompatibilityFlag
+      const plainCustomEndpointUrl = `postgresql://app_user_login:${TEST_SECRET}@custom-db.internal.example.com:6432/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`;
+      const plainCustomIndicators = inspectPooledEndpointIndicators(new URL(plainCustomEndpointUrl));
+      expect(plainCustomIndicators).toEqual({
+        hasPoolerHostnameHeuristic: false,
+        hasTransactionPoolerPortHeuristic: false,
+        hasPrismaPgBouncerCompatibilityFlag: false,
+        prismaPgBouncerFlagValue: undefined,
+        isDetectedPoolerEndpoint: false,
+        declaredPgBouncerServerMode: undefined,
+        isTransactionPoolingDeclared: false,
+        isStatementPoolingDeclared: false,
+        isSessionPoolingDeclared: false,
+        isRemoteServerModeVerified: false,
+        requiresPrismaPgBouncerCompatibility: false,
+        isPooled: false,
+      });
+      expect(isPooledPostgresUrl(new URL(plainCustomEndpointUrl))).toBe(false);
+
       const customEndpointWithFlagUrl = `postgresql://app_user_login:${TEST_SECRET}@custom-db.internal.example.com:6432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`;
       const customFlagIndicators = inspectPooledEndpointIndicators(new URL(customEndpointWithFlagUrl));
       expect(customFlagIndicators).toEqual({
@@ -512,15 +544,27 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
         hasTransactionPoolerPortHeuristic: false,
         hasPrismaPgBouncerCompatibilityFlag: true,
         prismaPgBouncerFlagValue: "true",
-        isDetectedPoolerEndpoint: true,
+        isDetectedPoolerEndpoint: false,
         declaredPgBouncerServerMode: undefined,
         isTransactionPoolingDeclared: false,
         isStatementPoolingDeclared: false,
         isSessionPoolingDeclared: false,
         isRemoteServerModeVerified: false,
         requiresPrismaPgBouncerCompatibility: false,
-        isPooled: true,
+        isPooled: false,
       });
+      expect(isPooledPostgresUrl(new URL(customEndpointWithFlagUrl))).toBe(false);
+
+      // DIRECT_URL rejects ?pgbouncer=true independently even when endpoint heuristics are false
+      const directCustomFlagUrl = `postgresql://migration_owner:${TEST_SECRET}@db.example.com:5432/mytravelroad?pgbouncer=true&sslmode=verify-full`;
+      expect(inspectPooledEndpointIndicators(new URL(directCustomFlagUrl))).toMatchObject({
+        isDetectedPoolerEndpoint: false,
+        isPooled: false,
+        hasPrismaPgBouncerCompatibilityFlag: true,
+        isRemoteServerModeVerified: false,
+      });
+      expect(isPooledPostgresUrl(new URL(directCustomFlagUrl))).toBe(false);
+      expect(isDisallowedDirectMigrationUrl(new URL(directCustomFlagUrl))).toBe(true);
 
       // 4d. Operator-declared modes (transaction, session, statement) always stay distinct from remote verification
       const txDeclaredIndicators = inspectPooledEndpointIndicators(
@@ -532,6 +576,8 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
         isTransactionPoolingDeclared: true,
         isStatementPoolingDeclared: false,
         isSessionPoolingDeclared: false,
+        isDetectedPoolerEndpoint: false,
+        hasPrismaPgBouncerCompatibilityFlag: true,
         requiresPrismaPgBouncerCompatibility: true,
         isRemoteServerModeVerified: false,
       });
@@ -562,12 +608,14 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
         isRemoteServerModeVerified: false,
       });
 
-      // resolveRuntimePoolPolicy exposes honest poolerIndicators without claiming remote verification
+      // resolveRuntimePoolPolicy keeps isPooled=false for plain host + ?pgbouncer=true while surfacing compatibility flag honestly
       const policy = resolveDbPoolPolicy({
         databaseUrl: customEndpointWithFlagUrl,
         authUrl: `postgresql://auth_service_login:${TEST_SECRET}@custom-db.internal.example.com:6432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
         adminUrl: `postgresql://admin_service_login:${TEST_SECRET}@custom-db.internal.example.com:6432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
       });
+      expect(policy.app.isPooled).toBe(false);
+      expect(policy.app.poolerIndicators?.isDetectedPoolerEndpoint).toBe(false);
       expect(policy.app.poolerIndicators?.isRemoteServerModeVerified).toBe(false);
       expect(policy.app.poolerIndicators?.hasPrismaPgBouncerCompatibilityFlag).toBe(true);
       expect(policy.app.poolerIndicators?.isTransactionPoolingDeclared).toBe(false);
@@ -854,18 +902,28 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
         ).toThrow(/bypass PgBouncer/);
       }
 
-      // Case-insensitive duplicate pgbouncer parameter also detected by isPooledPostgresUrl
+      // Case-insensitive duplicate pgbouncer parameter and plain host ?pgbouncer=true:
+      // isPooledPostgresUrl inspects endpoint heuristics only, while isDisallowedDirectMigrationUrl rejects compatibility flags too
+      const plainWithDuplicateFlag = new URL(
+        "postgresql://migration_owner:pw@db.example.com:5432/mytravelroad?pgbouncer=false&PgBouncer=true"
+      );
+      expect(isPooledPostgresUrl(plainWithDuplicateFlag)).toBe(false);
+      expect(inspectPooledEndpointIndicators(plainWithDuplicateFlag).hasPrismaPgBouncerCompatibilityFlag).toBe(true);
+      expect(isDisallowedDirectMigrationUrl(plainWithDuplicateFlag)).toBe(true);
       expect(
-        isPooledPostgresUrl(
-          new URL(
-            "postgresql://migration_owner:pw@db.example.com:5432/mytravelroad?pgbouncer=false&PgBouncer=true"
-          )
+        isDisallowedDirectMigrationUrl(
+          new URL("postgresql://migration_owner:pw@db.example.com:5432/mytravelroad?pgbouncer=true")
+        )
+      ).toBe(true);
+      expect(
+        isDisallowedDirectMigrationUrl(
+          new URL("postgresql://migration_owner:pw@db.example.com:5432/mytravelroad?pool_mode=transaction")
         )
       ).toBe(true);
     });
 
-    it("enforces DB_POOLER_TENANT_ID on both transaction-pooled and session-pooled runtime URLs without permitting direct unpooled tenant suffixes", () => {
-      // Valid prefix + tenant on transaction-pooled URL (:6543 + pgbouncer=true)
+    it("enforces DB_POOLER_TENANT_ID only on detected pooler endpoints and rejects tenant suffixes on non-pooler hosts even with pgbouncer=true", () => {
+      // Valid prefix + tenant on detected pooler endpoint (:6543 + *.pooler.*)
       expect(() =>
         validateEnv(
           validProductionEnv({
@@ -875,6 +933,18 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
             DATABASE_AUTH_URL: `postgresql://ten_auth_service_login.projref123:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
             DATABASE_ADMIN_URL: `postgresql://ten_admin_service_login.projref123:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
             DIRECT_URL: `postgresql://ten_migration_owner:${TEST_SECRET}@db.example.com:5432/mytravelroad?sslmode=verify-full`,
+          })
+        )
+      ).not.toThrow();
+
+      // Valid tenant on port 6543 convention endpoint (db.example.com:6543)
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DB_POOLER_TENANT_ID: "projref123",
+            DATABASE_URL: `postgresql://app_user_login.projref123:${TEST_SECRET}@db.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+            DATABASE_AUTH_URL: `postgresql://auth_service_login.projref123:${TEST_SECRET}@db.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+            DATABASE_ADMIN_URL: `postgresql://admin_service_login.projref123:${TEST_SECRET}@db.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
           })
         )
       ).not.toThrow();
@@ -892,7 +962,7 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
         )
       ).not.toThrow();
 
-      // Rejects valid tenant suffix when URL is NOT pooled (:5432 direct non-pooler host)
+      // Rejects valid tenant suffix when URL is NOT a detected pooler endpoint (:5432 direct non-pooler host)
       expect(() =>
         validateEnv(
           validProductionEnv({
@@ -901,6 +971,31 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
           })
         )
       ).toThrow(/DB_POOLER_TENANT_ID without a pooled PostgreSQL endpoint/);
+
+      // Custom endpoint with ?pgbouncer=true MUST NOT qualify for DB_POOLER_TENANT_ID suffixes solely because of the Prisma flag
+      for (const nonPoolerWithFlag of [
+        `postgresql://app_user_login.projref123:${TEST_SECRET}@custom-db.internal.example.com:5432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login.projref123:${TEST_SECRET}@custom-db.internal.example.com:6432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+      ]) {
+        expect(() =>
+          validateEnv(
+            validProductionEnv({
+              DB_POOLER_TENANT_ID: "projref123",
+              DATABASE_URL: nonPoolerWithFlag,
+            })
+          )
+        ).toThrow(/DB_POOLER_TENANT_ID without a pooled PostgreSQL endpoint/);
+      }
+
+      // Bare canonical username passes cleanly on custom host with ?pgbouncer=true even when DB_POOLER_TENANT_ID is set
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DB_POOLER_TENANT_ID: "projref123",
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@custom-db.internal.example.com:6432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          })
+        )
+      ).not.toThrow();
 
       // Rejects tenant suffix on :6543 missing pgbouncer=true
       expect(() =>
