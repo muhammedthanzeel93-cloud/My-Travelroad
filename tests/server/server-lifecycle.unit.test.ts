@@ -9,7 +9,12 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import type { PrismaClient } from "@prisma/client";
 import type { Redis as RedisInstance } from "ioredis";
 import request from "supertest";
-import { bootstrap } from "../../src/server/index";
+import {
+  bootstrap,
+  cleanupStartupResources,
+  type StartupRollbackCleanupResult,
+} from "../../src/server/index";
+import { logger } from "../../src/config/logger";
 import {
   connectDatabase,
   disconnectDatabase,
@@ -708,5 +713,299 @@ describe("Server Startup Cleanup, Idempotent Drain & Shutdown Lifecycle (TASK 02
     expect(defRes.redisClosed).toBe(true);
     // Notice ioredis-mock or wait client cleans cleanly without errors
     expect(singletonQuitSpy.mock.calls.length).toBeLessThanOrEqual(1);
+  });
+
+  it("collects independent structured PG and Redis outcomes with sanitized logs in cleanupStartupResources (TASK 02-B2-E4)", async () => {
+    const pgSecret = "PgCleanupSecret_881";
+    const redisSecret = "RedisCleanupSecret_992";
+    const bearerSecret = "BearerSecretToken_773";
+    const jwtSecret = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhZG1pbiJ9.SecretSignatureValue";
+
+    // 1. PostgreSQL cleanup fails while Redis cleanup succeeds
+    const logSpy1 = { error: vi.fn() };
+    const pgFailBundle = makeMockRuntimeBundle({
+      auth: {
+        $disconnect: vi
+          .fn()
+          .mockRejectedValue(
+            new Error(
+              `disconnect error at postgresql://auth_service_login:${pgSecret}@db.internal:5432/prod Bearer ${bearerSecret}`
+            )
+          ),
+      },
+    });
+    const okRedis1 = makeMockRedisClient();
+    const resPgFail = await cleanupStartupResources({
+      runtimeClients: pgFailBundle,
+      sessionStore: new RedisSessionStore(okRedis1),
+      dbTimeoutMs: 500,
+      redisTimeoutMs: 500,
+      phase: "httpListen",
+      log: logSpy1,
+    });
+
+    expect(resPgFail.ok).toBe(false);
+    expect(resPgFail.postgresClosed).toBe(false);
+    expect(resPgFail.redisClosed).toBe(true);
+    expect(resPgFail.errors).toHaveLength(1);
+    expect(resPgFail.errors[0].component).toBe("postgres");
+    expect(resPgFail.errors[0].message).toContain("postgresql://[REDACTED]@db.internal:5432/prod");
+    const pgResSerialized = JSON.stringify(resPgFail);
+    expect(pgResSerialized).not.toContain(pgSecret);
+    expect(pgResSerialized).not.toContain(bearerSecret);
+    expect((pgFailBundle.appPrisma.$disconnect as any)).toHaveBeenCalledTimes(1);
+    expect((pgFailBundle.adminPrisma.$disconnect as any)).toHaveBeenCalledTimes(1);
+    expect((okRedis1.quit as any)).toHaveBeenCalledTimes(1);
+    expect(logSpy1.error).toHaveBeenCalledTimes(1);
+    expect(logSpy1.error.mock.calls[0][0]).toMatchObject({
+      component: "postgres",
+      phase: "httpListen",
+    });
+    const pgLogSerialized = JSON.stringify(logSpy1.error.mock.calls);
+    expect(pgLogSerialized).not.toContain(pgSecret);
+    expect(pgLogSerialized).not.toContain(bearerSecret);
+
+    // 2. Redis cleanup fails while PostgreSQL cleanup succeeds
+    const logSpy2 = { error: vi.fn() };
+    const okBundle2 = makeMockRuntimeBundle();
+    const failingRedis2 = makeMockRedisClient({
+      quit: vi
+        .fn()
+        .mockRejectedValue(
+          new Error(
+            `quit error rediss://default:${redisSecret}@redis.internal:6380 token=${jwtSecret}`
+          )
+        ),
+      disconnect: vi.fn(),
+    });
+    const resRedisFail = await cleanupStartupResources({
+      runtimeClients: okBundle2,
+      sessionStore: new RedisSessionStore(failingRedis2),
+      dbTimeoutMs: 500,
+      redisTimeoutMs: 500,
+      phase: "createApp",
+      log: logSpy2,
+    });
+
+    expect(resRedisFail.ok).toBe(false);
+    expect(resRedisFail.postgresClosed).toBe(true);
+    expect(resRedisFail.redisClosed).toBe(false);
+    expect(resRedisFail.errors).toHaveLength(1);
+    expect(resRedisFail.errors[0].component).toBe("redis");
+    expect(resRedisFail.errors[0].message).toContain("rediss://[REDACTED]@redis.internal:6380");
+    const redisResSerialized = JSON.stringify(resRedisFail);
+    expect(redisResSerialized).not.toContain(redisSecret);
+    expect(redisResSerialized).not.toContain(jwtSecret);
+    expect((okBundle2.appPrisma.$disconnect as any)).toHaveBeenCalledTimes(1);
+    expect((okBundle2.authPrisma.$disconnect as any)).toHaveBeenCalledTimes(1);
+    expect((okBundle2.adminPrisma.$disconnect as any)).toHaveBeenCalledTimes(1);
+    expect((failingRedis2.quit as any)).toHaveBeenCalledTimes(1);
+    expect((failingRedis2.disconnect as any)).toHaveBeenCalledTimes(1);
+    expect(logSpy2.error).toHaveBeenCalledTimes(1);
+    expect(logSpy2.error.mock.calls[0][0]).toMatchObject({
+      component: "redis",
+      phase: "createApp",
+    });
+
+    // 3. Both PG and Redis fail simultaneously (including synchronous throw from $disconnect)
+    const logSpy3 = { error: vi.fn() };
+    const syncThrowBundle = makeMockRuntimeBundle({
+      app: {
+        $disconnect: vi.fn(() => {
+          throw new Error(`sync pg throw password=${pgSecret}`);
+        }),
+      },
+    });
+    const bothFailRedis = makeMockRedisClient({
+      quit: vi.fn().mockRejectedValue(new Error(`async redis fail REDIS_PASSWORD=${redisSecret}`)),
+      disconnect: vi.fn(),
+    });
+    const resBothFail = await cleanupStartupResources({
+      runtimeClients: syncThrowBundle,
+      sessionStore: new RedisSessionStore(bothFailRedis),
+      dbTimeoutMs: 500,
+      redisTimeoutMs: 500,
+      log: logSpy3,
+    });
+
+    expect(resBothFail.ok).toBe(false);
+    expect(resBothFail.postgresClosed).toBe(false);
+    expect(resBothFail.redisClosed).toBe(false);
+    expect(resBothFail.errors.map((e) => e.component)).toEqual(["postgres", "redis"]);
+    const bothResSerialized = JSON.stringify(resBothFail);
+    expect(bothResSerialized).not.toContain(pgSecret);
+    expect(bothResSerialized).not.toContain(redisSecret);
+    expect((syncThrowBundle.authPrisma.$disconnect as any)).toHaveBeenCalledTimes(1);
+    expect((syncThrowBundle.adminPrisma.$disconnect as any)).toHaveBeenCalledTimes(1);
+    expect((bothFailRedis.disconnect as any)).toHaveBeenCalledTimes(1);
+    expect(logSpy3.error).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves primary error and logs structured sanitized rollback telemetry when createApp or EADDRINUSE fails alongside cleanup failures (TASK 02-B2-E4)", async () => {
+    const pgSecret = "SuperSecretPgRollback_111";
+    const redisSecret = "SuperSecretRedisRollback_222";
+    const tokenSecret = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4ifQ.SecretSig_333";
+
+    const errorSpy = vi.spyOn(logger, "error");
+    const fatalSpy = vi.spyOn(logger, "fatal");
+
+    // A. createApp() fails AND both PG and Redis rollback fail -> original error preserved
+    const badSharedClient = makeMockPrismaClient("shared_bad_pg", {
+      $disconnect: vi
+        .fn()
+        .mockRejectedValue(
+          new Error(`pg rollback failed postgresql://app_user_login:${pgSecret}@db.host:5432/prod`)
+        ),
+    });
+    const badAdminClient = makeMockPrismaClient("admin_ok");
+    const failingRedisA = makeMockRedisClient({
+      quit: vi
+        .fn()
+        .mockRejectedValue(
+          new Error(`redis rollback failed rediss://default:${redisSecret}@redis.host:6380`)
+        ),
+      disconnect: vi.fn(),
+    });
+    let rollbackA: StartupRollbackCleanupResult | undefined;
+
+    await expect(
+      bootstrap({
+        env: VALID_TEST_ENV,
+        sessionStore: new RedisSessionStore(failingRedisA),
+        exitOnFailure: false,
+        registerSignalHandlers: false,
+        connectDatabaseFn: async () => ({
+          appPrisma: badSharedClient,
+          authPrisma: badSharedClient, // forces createApp() failure
+          adminPrisma: badAdminClient,
+          identities: {
+            app: { currentUser: "app_user_login", sessionUser: "app_user_login", rolsuper: false },
+            auth: { currentUser: "auth_service_login", sessionUser: "auth_service_login", rolsuper: false },
+            admin: { currentUser: "admin_service_login", sessionUser: "admin_service_login", rolsuper: false },
+          },
+        }),
+        onStartupRollback: (res) => {
+          rollbackA = res;
+          throw new Error("observer failure must not replace primary startup error");
+        },
+      })
+    ).rejects.toThrow(/distinct PrismaClient instances/);
+
+    expect(rollbackA).toBeDefined();
+    expect(rollbackA!.ok).toBe(false);
+    expect(rollbackA!.postgresClosed).toBe(false);
+    expect(rollbackA!.redisClosed).toBe(false);
+    expect(rollbackA!.errors.map((e) => e.component)).toEqual(["postgres", "redis"]);
+    expect((badAdminClient.$disconnect as any)).toHaveBeenCalledTimes(1);
+    expect((failingRedisA.quit as any)).toHaveBeenCalledTimes(1);
+    expect((failingRedisA.disconnect as any)).toHaveBeenCalledTimes(1);
+
+    const fatalCallA = fatalSpy.mock.calls.at(-1)!;
+    expect(fatalCallA[0]).toMatchObject({
+      phase: "createApp",
+      rollbackCleanup: rollbackA,
+    });
+    const logsSerializedA = JSON.stringify([...errorSpy.mock.calls, fatalCallA]);
+    expect(logsSerializedA).not.toContain(pgSecret);
+    expect(logsSerializedA).not.toContain(redisSecret);
+
+    // B. app.listen() fails with EADDRINUSE AND both PG & Redis cleanups fail (bounded timeouts + no unhandledRejection)
+    errorSpy.mockClear();
+    fatalSpy.mockClear();
+    const blocker = net.createServer();
+    await new Promise<void>((resolve) => blocker.listen(0, () => resolve()));
+    const occupiedPort = (blocker.address() as net.AddressInfo).port;
+
+    const unhandledSpy = vi.fn();
+    process.on("unhandledRejection", unhandledSpy);
+    try {
+      const hungPgBundle = makeMockRuntimeBundle({
+        app: {
+          $disconnect: vi.fn().mockImplementation(() => new Promise(() => {})),
+        },
+        auth: {
+          $disconnect: vi
+            .fn()
+            .mockRejectedValue(new Error(`auth disconnect Bearer ${tokenSecret}`)),
+        },
+      });
+      const hungFailRedis = makeMockRedisClient({
+        quit: vi.fn().mockImplementation(() => new Promise(() => {})),
+        disconnect: vi.fn(),
+      });
+      let rollbackB: StartupRollbackCleanupResult | undefined;
+
+      await expect(
+        bootstrap({
+          env: VALID_TEST_ENV,
+          port: occupiedPort,
+          sessionStore: new RedisSessionStore(hungFailRedis),
+          dbDisconnectTimeoutMs: 50,
+          redisDisconnectTimeoutMs: 50,
+          exitOnFailure: false,
+          registerSignalHandlers: false,
+          connectDatabaseFn: async () => hungPgBundle,
+          onStartupRollback: (res) => {
+            rollbackB = res;
+          },
+        })
+      ).rejects.toThrow(/EADDRINUSE|address already in use/i);
+
+      expect(rollbackB).toBeDefined();
+      expect(rollbackB!.ok).toBe(false);
+      expect(rollbackB!.postgresClosed).toBe(false);
+      expect(rollbackB!.redisClosed).toBe(false);
+      expect(rollbackB!.errors.map((e) => e.component)).toEqual(["postgres", "redis"]);
+      expect(
+        rollbackB!.errors.some((e) => e.component === "postgres" && e.message.includes("timed out"))
+      ).toBe(true);
+      expect(
+        rollbackB!.errors.some((e) => e.component === "redis" && e.message.includes("timed out"))
+      ).toBe(true);
+      expect((hungPgBundle.adminPrisma.$disconnect as any)).toHaveBeenCalledTimes(1);
+      expect((hungFailRedis.quit as any)).toHaveBeenCalledTimes(1);
+      expect((hungFailRedis.disconnect as any)).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalledTimes(2);
+      const fatalCallB = fatalSpy.mock.calls.at(-1)!;
+      expect(fatalCallB[0]).toMatchObject({
+        phase: "httpListen",
+        rollbackCleanup: rollbackB,
+      });
+      const logsSerializedB = JSON.stringify([...errorSpy.mock.calls, fatalCallB]);
+      expect(logsSerializedB).not.toContain(tokenSecret);
+      expect(unhandledSpy).not.toHaveBeenCalled();
+
+      // C. exitOnFailure: true invokes process.exit(1) AFTER bounded failed rollback telemetry completes
+      const exitSpy = vi
+        .spyOn(process, "exit")
+        .mockImplementation((() => undefined) as never);
+      let rollbackC: StartupRollbackCleanupResult | undefined;
+      await expect(
+        bootstrap({
+          env: VALID_TEST_ENV,
+          port: occupiedPort,
+          sessionStore: new RedisSessionStore(
+            makeMockRedisClient({
+              quit: vi.fn().mockRejectedValue(new Error("redis exit fail")),
+            })
+          ),
+          exitOnFailure: true,
+          registerSignalHandlers: false,
+          connectDatabaseFn: async () => makeMockRuntimeBundle(),
+          onStartupRollback: (res) => {
+            rollbackC = res;
+          },
+        })
+      ).rejects.toThrow(/EADDRINUSE|address already in use/i);
+      expect(rollbackC).toMatchObject({
+        ok: false,
+        postgresClosed: true,
+        redisClosed: false,
+      });
+      expect(exitSpy).toHaveBeenCalledWith(1);
+    } finally {
+      process.off("unhandledRejection", unhandledSpy);
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
   });
 });

@@ -59,12 +59,18 @@ export const logger = pino({
 });
 
 /**
- * Strips embedded credentials in PostgreSQL or Redis connection URLs before logging.
+ * Strips embedded credentials in PostgreSQL/Redis connection URLs, Bearer tokens,
+ * raw JWTs, and secret key-value fields before logging.
  */
 export function sanitizeUrlSecrets(value: string): string {
   return value
     .replace(/((?:postgres(?:ql)?|rediss?):\/\/)[^\s"'`]+@/gi, "$1[REDACTED]@")
-    .replace(/(password|secret|token)=([^&\s;]+)/gi, "$1=[REDACTED]");
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_JWT]")
+    .replace(
+      /\b((?:[A-Z0-9_]*_)?(?:password|pass|pwd|secret|secret_key|api_key|apikey|access_token|refresh_token|token|credentials)(?:["'])?)\s*([:=])\s*(["']?)([^&\s;"',}\]]+)\3/gi,
+      (_match, key, sep, quote) => `${key}${sep}${quote}[REDACTED]${quote}`
+    );
 }
 
 /**

@@ -204,5 +204,13 @@ describe("Pino Sensitive Data Redaction", () => {
     const safeErr = sanitizeErrorForLog(new Error(rawMsg)) as Record<string, unknown>;
     expect(String(safeErr.message)).not.toContain("P@ssw0rd!Secret");
     expect(String(safeErr.message)).not.toContain("RedisPass123");
+
+    const tokenMsg =
+      'Auth failed Bearer TopSecretBearer_999 token="SecretTok_888" REDIS_PASSWORD=RedisPass_777 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.SigValue_666';
+    const sanitizedTokenMsg = sanitizeUrlSecrets(tokenMsg);
+    expect(sanitizedTokenMsg).not.toContain("TopSecretBearer_999");
+    expect(sanitizedTokenMsg).not.toContain("SecretTok_888");
+    expect(sanitizedTokenMsg).not.toContain("RedisPass_777");
+    expect(sanitizedTokenMsg).not.toContain("SigValue_666");
   });
 });

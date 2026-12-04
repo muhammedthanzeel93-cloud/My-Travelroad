@@ -44,6 +44,21 @@ export interface BootstrapOptions {
   dbDisconnectTimeoutMs?: number;
   redisDisconnectTimeoutMs?: number;
   shutdownTimeoutMs?: number;
+  onStartupRollback?: (result: StartupRollbackCleanupResult) => void;
+}
+
+export type StartupRollbackPhase = "createApp" | "httpListen" | "startupRollback";
+
+export interface StartupCleanupError {
+  component: "postgres" | "redis";
+  message: string;
+}
+
+export interface StartupRollbackCleanupResult {
+  ok: boolean;
+  postgresClosed: boolean;
+  redisClosed: boolean;
+  errors: StartupCleanupError[];
 }
 
 export interface ShutdownComponentError {
@@ -182,16 +197,117 @@ async function drainHttpServer(
   }
 }
 
-async function cleanupStartupResources(params: {
+/**
+ * Independently disconnects PostgreSQL runtime pools and Redis/session-store
+ * resources within bounded timeouts during startup rollback, logs sanitized
+ * component failures with actionable metadata, and returns a structured outcome
+ * without throwing so the original startup exception remains primary.
+ */
+export async function cleanupStartupResources(params: {
   runtimeClients: ConnectedRuntimeClients;
   sessionStore?: RedisSessionStore;
   dbTimeoutMs: number;
   redisTimeoutMs: number;
-}): Promise<void> {
-  await Promise.allSettled([
-    disconnectDatabase(params.runtimeClients, { timeoutMs: params.dbTimeoutMs }),
-    closeSessionStoreResource(params.sessionStore, params.redisTimeoutMs),
+  phase?: StartupRollbackPhase;
+  log?: Pick<typeof logger, "error">;
+}): Promise<StartupRollbackCleanupResult> {
+  const [pgSettled, redisSettled] = await Promise.allSettled([
+    Promise.resolve().then(() =>
+      disconnectDatabase(params.runtimeClients, { timeoutMs: params.dbTimeoutMs })
+    ),
+    Promise.resolve().then(() =>
+      closeSessionStoreResource(params.sessionStore, params.redisTimeoutMs)
+    ),
   ]);
+
+  const activeLogger = params.log ?? logger;
+  const phase = params.phase ?? "startupRollback";
+  const errors: StartupCleanupError[] = [];
+
+  const outcomes: Array<{
+    component: "postgres" | "redis";
+    settled: PromiseSettledResult<void>;
+    logMessage: string;
+  }> = [
+    {
+      component: "postgres",
+      settled: pgSettled,
+      logMessage: "Startup rollback failed while disconnecting PostgreSQL runtime pools",
+    },
+    {
+      component: "redis",
+      settled: redisSettled,
+      logMessage: "Startup rollback failed while disconnecting Redis/session store",
+    },
+  ];
+
+  for (const entry of outcomes) {
+    if (entry.settled.status === "rejected") {
+      const rawMsg =
+        entry.settled.reason instanceof Error
+          ? entry.settled.reason.message
+          : String(entry.settled.reason);
+      const safeMessage = sanitizeUrlSecrets(rawMsg);
+      errors.push({ component: entry.component, message: safeMessage });
+      activeLogger.error(
+        {
+          component: entry.component,
+          phase,
+          err: sanitizeErrorForLog(entry.settled.reason),
+        },
+        entry.logMessage
+      );
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    postgresClosed: pgSettled.status === "fulfilled",
+    redisClosed: redisSettled.status === "fulfilled",
+    errors,
+  };
+}
+
+async function rollbackBootstrapFailure(params: {
+  err: unknown;
+  phase: StartupRollbackPhase;
+  fatalMessage: string;
+  runtimeClients: ConnectedRuntimeClients;
+  sessionStore?: RedisSessionStore;
+  dbTimeoutMs: number;
+  redisTimeoutMs: number;
+  exitOnFailure: boolean;
+  onStartupRollback?: (result: StartupRollbackCleanupResult) => void;
+}): Promise<never> {
+  const rollbackCleanup = await cleanupStartupResources({
+    runtimeClients: params.runtimeClients,
+    sessionStore: params.sessionStore,
+    dbTimeoutMs: params.dbTimeoutMs,
+    redisTimeoutMs: params.redisTimeoutMs,
+    phase: params.phase,
+  });
+
+  if (params.onStartupRollback) {
+    try {
+      params.onStartupRollback(rollbackCleanup);
+    } catch {
+      // Observer callback failures must not mask cleanup telemetry or primary startup error
+    }
+  }
+
+  logger.fatal(
+    {
+      err: sanitizeErrorForLog(params.err),
+      phase: params.phase,
+      rollbackCleanup,
+    },
+    params.fatalMessage
+  );
+
+  if (params.exitOnFailure) {
+    process.exit(1);
+  }
+  throw params.err;
 }
 
 async function bootstrap(
@@ -247,20 +363,18 @@ async function bootstrap(
       corsOrigins: activeEnv.CORS_ALLOWED_ORIGINS,
     });
   } catch (err) {
-    await cleanupStartupResources({
+    return rollbackBootstrapFailure({
+      err,
+      phase: "createApp",
+      fatalMessage:
+        "Failed to wire Express application runtime database boundaries during bootstrap",
       runtimeClients,
       sessionStore,
       dbTimeoutMs: dbDisconnectTimeoutMs,
       redisTimeoutMs: redisDisconnectTimeoutMs,
+      exitOnFailure,
+      onStartupRollback: options.onStartupRollback,
     });
-    logger.fatal(
-      { err: sanitizeErrorForLog(err) },
-      "Failed to wire Express application runtime database boundaries during bootstrap"
-    );
-    if (exitOnFailure) {
-      process.exit(1);
-    }
-    throw err;
   }
 
   // 3. Start HTTP server only after all database and wiring invariants have succeeded
@@ -287,20 +401,17 @@ async function bootstrap(
       srv.once("error", onError);
     });
   } catch (err) {
-    await cleanupStartupResources({
+    return rollbackBootstrapFailure({
+      err,
+      phase: "httpListen",
+      fatalMessage: "Failed to bind HTTP listener during bootstrap",
       runtimeClients,
       sessionStore,
       dbTimeoutMs: dbDisconnectTimeoutMs,
       redisTimeoutMs: redisDisconnectTimeoutMs,
+      exitOnFailure,
+      onStartupRollback: options.onStartupRollback,
     });
-    logger.fatal(
-      { err: sanitizeErrorForLog(err) },
-      "Failed to bind HTTP listener during bootstrap"
-    );
-    if (exitOnFailure) {
-      process.exit(1);
-    }
-    throw err;
   }
 
   const boundPort = (server.address() as { port?: number } | null)?.port ?? listenPort;
