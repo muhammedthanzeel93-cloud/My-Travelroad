@@ -213,6 +213,41 @@ In production (`NODE_ENV="production"`), the application enforces strict 1:1 con
 - *(Scheduled telemetry worker)*: `audit_maintenance_login` -> member of `audit_maintenance_role` (`NOLOGIN`) for `audit_log_telemetry` PII anonymization/retention.
 - *(Optional explicit provider identity overrides)*: Only if a managed provider mandates role name prefixes or Supavisor pooled suffixes, explicitly set `DB_USERNAME_PREFIX` (`^[a-z][a-z0-9_]{0,30}_$`) and/or `DB_POOLER_TENANT_ID` (`^[a-z0-9]{4,32}$`). Arbitrary usernames are never accepted.
 
+### Connection Pool Limits, Timeouts & PgBouncer Enforcement Policy (`LFC-04`)
+
+Because each Node.js process creates **three independent `PrismaClient` pools** (`app_user_login`, `auth_service_login`, `admin_service_login`), omitting `connection_limit` would trigger Prisma's default (`num_physical_cpus * 2 + 1` per client), allocating `3 * (num_physical_cpus * 2 + 1)` connections per replica and risking exhaustion of PostgreSQL/PgBouncer limits. Startup and environment validation enforce the following fail-closed policy before binding HTTP traffic:
+
+1. **Per-Role Connection Limits & Defaults (`connection_limit`):**
+   - `DATABASE_URL` (`app_user_login`): integer **`1..15`** (non-production default policy: **`10`**).
+   - `DATABASE_AUTH_URL` (`auth_service_login`): integer **`1..10`** (non-production default policy: **`5`**).
+   - `DATABASE_ADMIN_URL` (`admin_service_login`): integer **`1..10`** (non-production default policy: **`5`**).
+   - `DIRECT_URL` (`migration_owner`): optional for CLI/migration commands; if supplied, must be integer **`1..5`**.
+2. **Combined Application Pool Budget (`DB_MAX_POOL_CONNECTIONS`):**
+   - Default combined cap per instance: **`20`** (`10 + 5 + 5 = 20`, leaving connection headroom across replicas plus `migration_owner`, `audit_maintenance_login`, and maintenance sessions on typical managed 80–100 `max_connections` tiers).
+   - Configurable only via explicit validated `DB_MAX_POOL_CONNECTIONS` (integer **`3..30`**).
+   - Combined `DATABASE_URL + DATABASE_AUTH_URL + DATABASE_ADMIN_URL` `connection_limit` sum must not exceed `DB_MAX_POOL_CONNECTIONS`.
+3. **Timeout & Prepared Statement Bounds:**
+   - **`connect_timeout`:** integer **`1..30` seconds** (Prisma/runtime default **`5`s**; `0`/negative rejected to prevent unbounded TCP stalls).
+   - **`pool_timeout`:** integer **`1..30` seconds** (Prisma/runtime default **`10`s**; `0`/negative rejected to bound queue wait).
+   - **`socket_timeout` (optional):** integer **`1..60` seconds** when set.
+   - **`statement_cache_size` (optional):** integer **`0..1000`** when set; must be **`0`** (or omitted) when `pgbouncer=true` or pooled endpoints are active.
+   - **Production vs. Non-Production:** In `NODE_ENV="production"`, explicit `connection_limit`, `connect_timeout`, and `pool_timeout` are **mandatory** on all three runtime URLs (invalid or missing values fail startup immediately without rewriting URLs). In `development` / `test` / CI, omitting them is permitted and `connectDatabase()` materializes safe documented defaults (`10/5/5`, `5s`, `10s`) only onto valid URLs.
+4. **PgBouncer Enforcement, Duplicate Rejection & Detection Limitations:**
+   - **Detected Pooler Indicators:** Port `6543`, pooler DNS patterns (`-pooler.`, `.pooler.`, `pooler.`, `pgbouncer.`, `.pgbouncer.`), or `pool_mode=transaction|statement` require **`pgbouncer=true`** on runtime URLs (`42P05` prepared-statement protection).
+   - **Detection Limitation:** Host/port URL inspection cannot verify server-side PgBouncer config when a proxy listens on a custom port (`5432`) without a `pooler` hostname. Explicit `pgbouncer=true` on a port-`5432` runtime URL is permitted, whereas contradictory flags (`pgbouncer=true` + `pool_mode=session`, `pgbouncer=false` on `:6543`, `statement_cache_size > 0` with `pgbouncer=true`) and duplicate or mixed-case query parameters (`?connection_limit=5&CONNECTION_LIMIT=50`, `?sslmode=verify-full&sslmode=disable`) are rejected fail-closed.
+   - **Unpooled `DIRECT_URL`:** `DIRECT_URL` strictly rejects `pgbouncer=true`, any `pool_mode`, port `6543`, pooler hostnames, and `DB_POOLER_TENANT_ID` across all environments.
+5. **Valid & Invalid Connection URL Examples (Placeholder Credentials Only):**
+   - **Valid Production Pooled Runtime + Direct Migration:**
+     - `DATABASE_URL="postgresql://app_user_login:PASSWORD@ep-demo-pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10"`
+     - `DATABASE_AUTH_URL="postgresql://auth_service_login:PASSWORD@ep-demo-pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10"`
+     - `DATABASE_ADMIN_URL="postgresql://admin_service_login:PASSWORD@ep-demo-pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10"`
+     - `DIRECT_URL="postgresql://migration_owner:PASSWORD@db.example.com:5432/mytravelroad?schema=public&sslmode=verify-full"`
+   - **Invalid Examples (Rejected Fail-Closed):**
+     - `postgresql://app_user_login:PASSWORD@db.example.com:6543/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10` *(missing `pgbouncer=true` on port `6543`)*
+     - `postgresql://app_user_login:PASSWORD@db.example.com:5432/mytravelroad?pgbouncer=true&pool_mode=session&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10` *(contradictory pool mode)*
+     - `postgresql://app_user_login:PASSWORD@localhost:5432/mytravelroad?connection_limit=0` *(zero pool size)*
+     - `postgresql://migration_owner:PASSWORD@db.example.com:5432/mytravelroad?pgbouncer=true&sslmode=verify-full` *(`pgbouncer=true` forbidden on `DIRECT_URL`)*
+
 For fresh self-hosted setup or managed PostgreSQL providers that restrict `CREATEROLE`, a DBA must pre-enable extensions, create the 9 roles and 1:1 memberships, grant `USAGE, CREATE` on `public` to `migration_owner`, and transfer ownership of any pre-existing app objects (injecting strong secrets out-of-band) before running migrations:
 ```sql
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";

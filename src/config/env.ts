@@ -13,13 +13,19 @@ import {
 import {
   DB_POOLER_TENANT_ID_REGEX,
   DB_USERNAME_PREFIX_REGEX,
+  DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS,
+  HARD_MAX_COMBINED_RUNTIME_CONNECTIONS,
+  MIN_COMBINED_RUNTIME_CONNECTIONS,
   isLocalHostname,
   isValidPostgresUrl,
+  parseMaxPoolConnectionsBudget,
   parseUrlSafely,
+  validatePostgresPoolPolicyForEnv,
   validateProductionPostgresEnvironment,
 } from "./postgres-url";
 
 const READINESS_TIMEOUT_RANGE_MESSAGE = `READINESS_PROBE_TIMEOUT_MS must be an integer between ${MIN_READINESS_PROBE_TIMEOUT_MS} and ${MAX_READINESS_PROBE_TIMEOUT_MS} milliseconds.`;
+const MAX_POOL_CONNECTIONS_RANGE_MESSAGE = `DB_MAX_POOL_CONNECTIONS must be an integer between ${MIN_COMBINED_RUNTIME_CONNECTIONS} and ${HARD_MAX_COMBINED_RUNTIME_CONNECTIONS}.`;
 
 const TRUST_PROXY_PREDEFINED_RANGES = new Set([
   "loopback",
@@ -239,6 +245,30 @@ export const envSchema = z
         }
         return trimmed;
       }),
+    DB_MAX_POOL_CONNECTIONS: z
+      .unknown()
+      .optional()
+      .transform((val, ctx): number => {
+        if (val === undefined) {
+          return DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS;
+        }
+        if (typeof val !== "string" && typeof val !== "number") {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: MAX_POOL_CONNECTIONS_RANGE_MESSAGE,
+          });
+          return DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS;
+        }
+        const parsed = parseMaxPoolConnectionsBudget(val);
+        if (parsed.issue) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: parsed.issue.message,
+          });
+          return DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS;
+        }
+        return parsed.value;
+      }),
     CORS_ALLOWED_ORIGINS: z
       .string()
       .default("http://localhost:3000")
@@ -385,6 +415,21 @@ export const envSchema = z
   })
   .superRefine((data, ctx) => {
     if (data.NODE_ENV !== "production") {
+      const nonProdPoolIssues = validatePostgresPoolPolicyForEnv({
+        databaseUrl: data.DATABASE_URL,
+        authUrl: data.DATABASE_AUTH_URL,
+        adminUrl: data.DATABASE_ADMIN_URL,
+        directUrl: data.DIRECT_URL,
+        maxCombinedConnections: data.DB_MAX_POOL_CONNECTIONS,
+        nodeEnv: data.NODE_ENV,
+      });
+      for (const issue of nonProdPoolIssues) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [issue.field],
+          message: issue.message,
+        });
+      }
       return;
     }
 
@@ -396,6 +441,7 @@ export const envSchema = z
       expectedDatabaseName: data.DATABASE_NAME,
       usernamePrefix: data.DB_USERNAME_PREFIX,
       poolerTenantId: data.DB_POOLER_TENANT_ID,
+      maxCombinedConnections: data.DB_MAX_POOL_CONNECTIONS,
     });
     for (const issue of pgIssues) {
       ctx.addIssue({

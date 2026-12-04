@@ -69,11 +69,11 @@ describe("Production Database Role Pool Isolation Guard", () => {
       {
         NODE_ENV: "production",
         DATABASE_URL:
-          "postgresql://app_user_login:secret@db.example.com:6543/prod?sslmode=verify-full",
+          "postgresql://app_user_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10",
         DATABASE_AUTH_URL:
-          "postgresql://auth_service_login:secret@db.example.com:6543/prod?sslmode=verify-full",
+          "postgresql://auth_service_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10",
         DATABASE_ADMIN_URL:
-          "postgresql://admin_service_login:secret@db.example.com:6543/prod?sslmode=verify-full",
+          "postgresql://admin_service_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10",
         DIRECT_URL:
           "postgresql://migration_owner:secret@db.example.com:5432/prod?sslmode=verify-full",
         DATABASE_NAME: "prod",
@@ -114,7 +114,8 @@ describe("Production Database Role Pool Isolation Guard", () => {
     expect(() =>
       assertProductionRolePoolsConfigured({
         NODE_ENV: "production",
-        DATABASE_URL: "postgresql://app_user_login:secret@db.example.com:6543/prod?sslmode=verify-full",
+        DATABASE_URL:
+          "postgresql://app_user_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10",
         DIRECT_URL: "postgresql://migration_owner:secret@db.example.com:5432/prod?sslmode=verify-full",
       })
     ).toThrowError(/PRODUCTION DATABASE CONFIGURATION ERROR/);
@@ -124,9 +125,12 @@ describe("Production Database Role Pool Isolation Guard", () => {
     expect(() =>
       assertProductionRolePoolsConfigured({
         NODE_ENV: "production",
-        DATABASE_URL: "postgresql://app_user_login:secret@db.example.com:6543/prod?sslmode=verify-full",
-        DATABASE_AUTH_URL: "postgresql://app_user_login:secret@db.example.com:6543/prod?sslmode=require",
-        DATABASE_ADMIN_URL: "postgresql://admin_service_login:secret@db.example.com:6543/prod?sslmode=verify-full",
+        DATABASE_URL:
+          "postgresql://app_user_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10",
+        DATABASE_AUTH_URL:
+          "postgresql://app_user_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=require&connection_limit=5&connect_timeout=5&pool_timeout=10",
+        DATABASE_ADMIN_URL:
+          "postgresql://admin_service_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10",
         DIRECT_URL: "postgresql://migration_owner:secret@db.example.com:5432/prod?sslmode=verify-full",
       })
     ).toThrowError(/distinct database roles/);
@@ -139,9 +143,9 @@ describe("Production Database Role Pool Isolation Guard", () => {
     expect(() =>
       assertProductionRolePoolsConfigured({
         NODE_ENV: "production",
-        DATABASE_URL: `postgresql://migration_owner:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
-        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
-        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DATABASE_URL: `postgresql://migration_owner:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
         DIRECT_URL: `postgresql://migration_owner:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
       })
     ).toThrowError(/must not use migration_owner/);
@@ -150,9 +154,9 @@ describe("Production Database Role Pool Isolation Guard", () => {
     expect(() =>
       assertProductionRolePoolsConfigured({
         NODE_ENV: "production",
-        DATABASE_URL: `postgresql://app_user:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
-        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
-        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DATABASE_URL: `postgresql://app_user:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
         DIRECT_URL: `postgresql://migration_owner:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
       })
     ).toThrowError(/NOLOGIN capability group role/);
@@ -161,9 +165,9 @@ describe("Production Database Role Pool Isolation Guard", () => {
     expect(() =>
       assertProductionRolePoolsConfigured({
         NODE_ENV: "production",
-        DATABASE_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
-        DATABASE_AUTH_URL: `postgresql://app_user_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
-        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DATABASE_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        DATABASE_AUTH_URL: `postgresql://app_user_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
         DIRECT_URL: `postgresql://migration_owner:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
       })
     ).toThrowError(/distinct database roles/);
@@ -172,9 +176,9 @@ describe("Production Database Role Pool Isolation Guard", () => {
     expect(() =>
       assertProductionRolePoolsConfigured({
         NODE_ENV: "production",
-        DATABASE_URL: `postgresql://app_user_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
-        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
-        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DATABASE_URL: `postgresql://app_user_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
         DIRECT_URL: `postgresql://app_user_login:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
       })
     ).toThrowError(/must not use a runtime application identity/);
@@ -182,9 +186,9 @@ describe("Production Database Role Pool Isolation Guard", () => {
     expect(() =>
       assertProductionRolePoolsConfigured({
         NODE_ENV: "production",
-        DATABASE_URL: `postgresql://app_user_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
-        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
-        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DATABASE_URL: `postgresql://app_user_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
         DIRECT_URL: `postgresql://postgres:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
       })
     ).toThrowError(/superuser role/);
@@ -194,9 +198,9 @@ describe("Production Database Role Pool Isolation Guard", () => {
     try {
       assertProductionRolePoolsConfigured({
         NODE_ENV: "production",
-        DATABASE_URL: `postgresql://db.example.com:6543/prod?sslmode=verify-full`,
-        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/other_db?sslmode=verify-full`,
-        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
+        DATABASE_URL: `postgresql://db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@db.example.com:6543/other_db?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
         DIRECT_URL: `postgresql://migration_owner:${secret}@db.example.com:6543/prod?sslmode=verify-full`,
       });
     } catch (e) {
@@ -215,9 +219,9 @@ describe("Production Database Role Pool Isolation Guard", () => {
     expect(() =>
       assertProductionRolePoolsConfigured({
         NODE_ENV: "production",
-        DATABASE_URL: `postgresql://app_user_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
-        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
-        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
+        DATABASE_URL: `postgresql://app_user_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        DATABASE_AUTH_URL: `postgresql://auth_service_login:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
         DIRECT_URL: `postgresql://migration_owner:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
       })
     ).toThrowError(/required production PostgreSQL login identity/);
@@ -228,9 +232,9 @@ describe("Production Database Role Pool Isolation Guard", () => {
         NODE_ENV: "production",
         DB_USERNAME_PREFIX: "proj1_",
         DB_POOLER_TENANT_ID: "projref123",
-        DATABASE_URL: `postgresql://proj1_app_user_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
-        DATABASE_AUTH_URL: `postgresql://proj1_auth_service_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
-        DATABASE_ADMIN_URL: `postgresql://proj1_admin_service_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
+        DATABASE_URL: `postgresql://proj1_app_user_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        DATABASE_AUTH_URL: `postgresql://proj1_auth_service_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        DATABASE_ADMIN_URL: `postgresql://proj1_admin_service_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
         DIRECT_URL: `postgresql://proj1_migration_owner:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
       })
     ).not.toThrow();
@@ -241,25 +245,73 @@ describe("Production Database Role Pool Isolation Guard", () => {
         NODE_ENV: "production",
         DB_USERNAME_PREFIX: "proj1_",
         DB_POOLER_TENANT_ID: "projref123",
-        DATABASE_URL: `postgresql://proj1_app_user_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
-        DATABASE_AUTH_URL: `postgresql://proj1_auth_service_login:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
-        DATABASE_ADMIN_URL: `postgresql://proj1_admin_service_login:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full`,
+        DATABASE_URL: `postgresql://proj1_app_user_login.projref123:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        DATABASE_AUTH_URL: `postgresql://proj1_auth_service_login:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        DATABASE_ADMIN_URL: `postgresql://proj1_admin_service_login:${secret}@pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
         DIRECT_URL: `postgresql://proj1_migration_owner.projref123:${secret}@db.example.com:5432/prod?sslmode=verify-full`,
       })
     ).toThrowError(/required production PostgreSQL login identity/);
   });
 
-  it("passes in production when all role URLs, database users, target DB, and TLS are distinct and valid", () => {
+  it("passes in production when all role URLs, pool bounds, PgBouncer flags, database users, target DB, and TLS are valid", () => {
     expect(() =>
       assertProductionRolePoolsConfigured({
         NODE_ENV: "production",
-        DATABASE_URL: "postgresql://app_user_login:secret@db.example.com:6543/prod?sslmode=verify-full",
-        DATABASE_AUTH_URL: "postgresql://auth_service_login:secret@db.example.com:6543/prod?sslmode=verify-full",
-        DATABASE_ADMIN_URL: "postgresql://admin_service_login:secret@db.example.com:6543/prod?sslmode=verify-full",
+        DATABASE_URL:
+          "postgresql://app_user_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10",
+        DATABASE_AUTH_URL:
+          "postgresql://auth_service_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10",
+        DATABASE_ADMIN_URL:
+          "postgresql://admin_service_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10",
         DIRECT_URL: "postgresql://migration_owner:secret@db.example.com:5432/prod?sslmode=verify-full",
         DATABASE_NAME: "prod",
       })
     ).not.toThrow();
+  });
+
+  it("rejects pooled :6543 URLs missing pgbouncer=true, missing connection_limit/timeouts, invalid pool_timeout=0, and budget overflow in production (LFC-04)", () => {
+    const validBase = {
+      NODE_ENV: "production",
+      DATABASE_URL:
+        "postgresql://app_user_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10",
+      DATABASE_AUTH_URL:
+        "postgresql://auth_service_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10",
+      DATABASE_ADMIN_URL:
+        "postgresql://admin_service_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10",
+      DIRECT_URL: "postgresql://migration_owner:secret@db.example.com:5432/prod?sslmode=verify-full",
+    };
+
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        ...validBase,
+        DATABASE_URL:
+          "postgresql://app_user_login:secret@db.example.com:6543/prod?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10",
+      })
+    ).toThrowError(/must specify 'pgbouncer=true'/);
+
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        ...validBase,
+        DATABASE_AUTH_URL:
+          "postgresql://auth_service_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connect_timeout=5&pool_timeout=10",
+      })
+    ).toThrowError(/must explicitly specify 'connection_limit'/);
+
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        ...validBase,
+        DATABASE_ADMIN_URL:
+          "postgresql://admin_service_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=0",
+      })
+    ).toThrowError(/pool_timeout/);
+
+    expect(() =>
+      assertProductionRolePoolsConfigured({
+        ...validBase,
+        DATABASE_URL:
+          "postgresql://app_user_login:secret@db.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=15&connect_timeout=5&pool_timeout=10",
+      })
+    ).toThrowError(/exceeds the approved per-instance budget/);
   });
 
   describe("Explicit Bounded Database & PostGIS Health Helpers (TASK 02-B2-E1)", () => {

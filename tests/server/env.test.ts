@@ -361,9 +361,9 @@ describe("Environment Configuration & Validation", () => {
     const secretDbPassword = "UltraSecretDbPassword_999";
     const validProd = {
       NODE_ENV: "production",
-      DATABASE_URL: `postgresql://app_user_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full`,
-      DATABASE_AUTH_URL: `postgresql://auth_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=require`,
-      DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full`,
+      DATABASE_URL: `postgresql://app_user_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+      DATABASE_AUTH_URL: `postgresql://auth_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=require&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+      DATABASE_ADMIN_URL: `postgresql://admin_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
       DIRECT_URL: `postgresql://migration_owner:${secretDbPassword}@db.example.com:5432/mytravelroad?schema=public&sslmode=verify-full`,
       DATABASE_NAME: "mytravelroad",
       REDIS_URL: "rediss://default:RedisSecret_888@cache.example.com:6380",
@@ -376,13 +376,14 @@ describe("Environment Configuration & Validation", () => {
     expect(parsedProd.DATABASE_ADMIN_URL).toBe(validProd.DATABASE_ADMIN_URL);
     expect(parsedProd.DIRECT_URL).toBe(validProd.DIRECT_URL);
     expect(parsedProd.DATABASE_NAME).toBe("mytravelroad");
+    expect(parsedProd.DB_MAX_POOL_CONNECTIONS).toBe(20);
     expect(parsedProd.REDIS_URL).toBe(validProd.REDIS_URL);
 
     // Reject arbitrary unconfigured dot-suffix, while permitting explicitly configured DB_POOLER_TENANT_ID + DB_USERNAME_PREFIX
     expect(() =>
       validateEnv({
         ...validProd,
-        DATABASE_URL: `postgresql://app_user_login.projref123:${secretDbPassword}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=require`,
+        DATABASE_URL: `postgresql://app_user_login.projref123:${secretDbPassword}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=require&connection_limit=10&connect_timeout=5&pool_timeout=10`,
       })
     ).toThrowError(/required production PostgreSQL login identity/);
 
@@ -390,7 +391,7 @@ describe("Environment Configuration & Validation", () => {
       validateEnv({
         ...validProd,
         DB_POOLER_TENANT_ID: "projref123",
-        DATABASE_URL: `postgresql://app_user_login.projref123:${secretDbPassword}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=require`,
+        DATABASE_URL: `postgresql://app_user_login.projref123:${secretDbPassword}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=require&connection_limit=10&connect_timeout=5&pool_timeout=10`,
       })
     ).not.toThrow();
 
@@ -398,12 +399,30 @@ describe("Environment Configuration & Validation", () => {
       validateEnv({
         ...validProd,
         DB_USERNAME_PREFIX: "acme_",
-        DATABASE_URL: `postgresql://acme_app_user_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full`,
-        DATABASE_AUTH_URL: `postgresql://acme_auth_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=require`,
-        DATABASE_ADMIN_URL: `postgresql://acme_admin_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full`,
+        DATABASE_URL: `postgresql://acme_app_user_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        DATABASE_AUTH_URL: `postgresql://acme_auth_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=require&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+        DATABASE_ADMIN_URL: `postgresql://acme_admin_service_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
         DIRECT_URL: `postgresql://acme_migration_owner:${secretDbPassword}@db.example.com:5432/mytravelroad?sslmode=verify-full`,
       })
     ).not.toThrow();
+
+    // Validate DB_MAX_POOL_CONNECTIONS within approved [3, 30] budget range
+    expect(() =>
+      validateEnv({
+        ...validProd,
+        DB_MAX_POOL_CONNECTIONS: "25",
+        DATABASE_URL: `postgresql://app_user_login:${secretDbPassword}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=15&connect_timeout=5&pool_timeout=10`,
+      })
+    ).not.toThrow();
+
+    for (const invalidBudget of ["0", "2", "-5", "31", "20.5", "abc"]) {
+      expect(() =>
+        validateEnv({
+          ...validProd,
+          DB_MAX_POOL_CONNECTIONS: invalidBudget,
+        })
+      ).toThrowError(/DB_MAX_POOL_CONNECTIONS must be an integer between 3 and 30/);
+    }
 
     expect(() =>
       validateEnv({

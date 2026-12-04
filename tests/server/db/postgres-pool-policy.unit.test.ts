@@ -1,0 +1,716 @@
+/**
+ * My Travelroad — PostgreSQL Connection Pool Limits, Timeout Bounds & PgBouncer Enforcement Tests
+ * (TASK 02-B2-E3: LFC-04)
+ */
+
+import net from "node:net";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import type { PrismaClient } from "@prisma/client";
+import request from "supertest";
+import { validateEnv } from "../../../src/config/env";
+import {
+  DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS,
+  DEFAULT_PG_CONNECT_TIMEOUT_SEC,
+  DEFAULT_PG_POOL_TIMEOUT_SEC,
+  DEFAULT_ROLE_CONNECTION_LIMITS,
+  HARD_MAX_COMBINED_RUNTIME_CONNECTIONS,
+  MAX_ADMIN_CONNECTION_LIMIT,
+  MAX_APP_CONNECTION_LIMIT,
+  MAX_AUTH_CONNECTION_LIMIT,
+  MAX_DIRECT_CONNECTION_LIMIT,
+  MAX_PG_CONNECT_TIMEOUT_SEC,
+  MAX_PG_POOL_TIMEOUT_SEC,
+  MAX_PG_SOCKET_TIMEOUT_SEC,
+  MAX_PG_STATEMENT_CACHE_SIZE,
+  MIN_COMBINED_RUNTIME_CONNECTIONS,
+  MIN_POSTGRES_CONNECTION_LIMIT,
+  isPooledPostgresUrl,
+  resolveRuntimePoolPolicy,
+} from "../../../src/config/postgres-url";
+import {
+  assertProductionRolePoolsConfigured,
+  assertRuntimeRolePoolsConfigured,
+  connectDatabase,
+  disconnectDatabase,
+  resolveRuntimePoolPolicy as resolveDbPoolPolicy,
+} from "../../../src/lib/db";
+import { bootstrap } from "../../../src/server/index";
+import { RedisSessionStore } from "../../../src/server/redis";
+
+const VALID_JWT_SECRET = "test-secret-at-least-32-characters-long-for-e3!";
+const TEST_SECRET = "SuperSecret_PoolPolicy_Pass_9988";
+
+function validProductionEnv(
+  overrides: Record<string, string | undefined> = {}
+): Record<string, string | undefined> {
+  return {
+    NODE_ENV: "production",
+    PORT: "4000",
+    JWT_SECRET: VALID_JWT_SECRET,
+    CORS_ALLOWED_ORIGINS: "https://mytravelroad.example.com",
+    REDIS_URL: "rediss://default:RedisSecret_777@cache.example.com:6380",
+    DATABASE_NAME: "mytravelroad",
+    DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+    DATABASE_AUTH_URL: `postgresql://auth_service_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+    DATABASE_ADMIN_URL: `postgresql://admin_service_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?schema=public&pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+    DIRECT_URL: `postgresql://migration_owner:${TEST_SECRET}@db.example.com:5432/mytravelroad?schema=public&sslmode=verify-full`,
+    ...overrides,
+  };
+}
+
+function validDevEnv(
+  overrides: Record<string, string | undefined> = {}
+): Record<string, string | undefined> {
+  return {
+    NODE_ENV: "development",
+    PORT: "4000",
+    JWT_SECRET: VALID_JWT_SECRET,
+    CORS_ALLOWED_ORIGINS: "http://localhost:3000",
+    DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test`,
+    DATABASE_AUTH_URL: `postgresql://auth_service_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test`,
+    DATABASE_ADMIN_URL: `postgresql://admin_service_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test`,
+    ...overrides,
+  };
+}
+
+function assertErrorDoesNotLeakSecrets(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  expect(message).not.toContain(TEST_SECRET);
+  expect(message).not.toContain("postgresql://");
+  expect(message).not.toContain("postgres://");
+  expect(message).not.toContain("db.example.com");
+  expect(message).not.toContain("pooler.example.com");
+  expect(message).not.toContain("aws-0-ap-south-1");
+  return message;
+}
+
+describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-E3 / LFC-04)", () => {
+  afterEach(async () => {
+    await disconnectDatabase().catch(() => {});
+  });
+
+  describe("1. Valid pool sizing, timeout bounds, and documented defaults", () => {
+    it("accepts valid connection_limit, connect_timeout, pool_timeout, socket_timeout, and statement_cache_size bounds in production", () => {
+      const envMap = validProductionEnv({
+        DB_MAX_POOL_CONNECTIONS: "25",
+        DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@ep-main-pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=15&connect_timeout=1&pool_timeout=1&socket_timeout=60&statement_cache_size=0`,
+        DATABASE_AUTH_URL: `postgresql://auth_service_login:${TEST_SECRET}@ep-main-pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=require&connection_limit=5&connect_timeout=30&pool_timeout=30&socket_timeout=1`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${TEST_SECRET}@ep-main-pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-ca&connection_limit=5&connect_timeout=10&pool_timeout=15`,
+        DIRECT_URL: `postgresql://migration_owner:${TEST_SECRET}@db.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=2&connect_timeout=10&pool_timeout=10&statement_cache_size=100`,
+      });
+
+      const parsed = validateEnv(envMap);
+      expect(parsed.DB_MAX_POOL_CONNECTIONS).toBe(25);
+      expect(() => assertProductionRolePoolsConfigured(envMap)).not.toThrow();
+
+      const policy = resolveDbPoolPolicy({
+        databaseUrl: envMap.DATABASE_URL,
+        authUrl: envMap.DATABASE_AUTH_URL,
+        adminUrl: envMap.DATABASE_ADMIN_URL,
+        maxCombinedConnections: envMap.DB_MAX_POOL_CONNECTIONS,
+      });
+      expect(policy.totalConnections).toBe(25);
+      expect(policy.app).toMatchObject({
+        connectionLimit: 15,
+        connectTimeout: 1,
+        poolTimeout: 1,
+        socketTimeout: 60,
+        statementCacheSize: 0,
+        connectionLimitSource: "explicit",
+        isPooled: true,
+      });
+    });
+
+    it("permits omitted connection_limit/timeouts in development/test and materializes documented 10/5/5 defaults in connectDatabase without rewriting invalid URLs", async () => {
+      const dev = validDevEnv();
+      expect(() => validateEnv(dev)).not.toThrow();
+      expect(() => assertRuntimeRolePoolsConfigured(dev)).not.toThrow();
+
+      const resolved = resolveRuntimePoolPolicy({
+        databaseUrl: dev.DATABASE_URL,
+        authUrl: dev.DATABASE_AUTH_URL,
+        adminUrl: dev.DATABASE_ADMIN_URL,
+      });
+      expect(resolved).toMatchObject({
+        totalConnections: DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS,
+        maxCombinedConnections: DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS,
+        app: {
+          connectionLimit: DEFAULT_ROLE_CONNECTION_LIMITS.DATABASE_URL,
+          connectTimeout: DEFAULT_PG_CONNECT_TIMEOUT_SEC,
+          poolTimeout: DEFAULT_PG_POOL_TIMEOUT_SEC,
+          connectionLimitSource: "default",
+        },
+        auth: {
+          connectionLimit: DEFAULT_ROLE_CONNECTION_LIMITS.DATABASE_AUTH_URL,
+          connectTimeout: DEFAULT_PG_CONNECT_TIMEOUT_SEC,
+          poolTimeout: DEFAULT_PG_POOL_TIMEOUT_SEC,
+          connectionLimitSource: "default",
+        },
+        admin: {
+          connectionLimit: DEFAULT_ROLE_CONNECTION_LIMITS.DATABASE_ADMIN_URL,
+          connectTimeout: DEFAULT_PG_CONNECT_TIMEOUT_SEC,
+          poolTimeout: DEFAULT_PG_POOL_TIMEOUT_SEC,
+          connectionLimitSource: "default",
+        },
+      });
+
+      const createdUrls: string[] = [];
+      const connected = await connectDatabase(dev, {
+        clientFactory: (datasourceUrl) => {
+          createdUrls.push(datasourceUrl);
+          return {
+            $connect: vi.fn().mockResolvedValue(undefined),
+            $disconnect: vi.fn().mockResolvedValue(undefined),
+          } as unknown as PrismaClient;
+        },
+        identityExecutor: async (_client, roleKey) => ({
+          currentUser:
+            roleKey === "app"
+              ? "app_user_login"
+              : roleKey === "auth"
+              ? "auth_service_login"
+              : "admin_service_login",
+          sessionUser:
+            roleKey === "app"
+              ? "app_user_login"
+              : roleKey === "auth"
+              ? "auth_service_login"
+              : "admin_service_login",
+          rolsuper: false,
+        }),
+      });
+      expect(connected.identities.app.currentUser).toBe("app_user_login");
+      expect(createdUrls).toHaveLength(3);
+      expect(new URL(createdUrls[0]).searchParams.get("connection_limit")).toBe("10");
+      expect(new URL(createdUrls[1]).searchParams.get("connection_limit")).toBe("5");
+      expect(new URL(createdUrls[2]).searchParams.get("connection_limit")).toBe("5");
+      for (const materialized of createdUrls) {
+        const u = new URL(materialized);
+        expect(u.searchParams.get("connect_timeout")).toBe(String(DEFAULT_PG_CONNECT_TIMEOUT_SEC));
+        expect(u.searchParams.get("pool_timeout")).toBe(String(DEFAULT_PG_POOL_TIMEOUT_SEC));
+      }
+
+      // Invalid URLs fail closed BEFORE clientFactory runs (never silently rewritten)
+      const rewriteCheckFactory = vi.fn();
+      await expect(
+        connectDatabase(
+          validDevEnv({
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?connection_limit=0`,
+          }),
+          { clientFactory: rewriteCheckFactory }
+        )
+      ).rejects.toThrow(/connection_limit/);
+      expect(rewriteCheckFactory).not.toHaveBeenCalled();
+    });
+
+    it("rejects omitted connection_limit, connect_timeout, or pool_timeout in production across all three runtime URLs", () => {
+      const omitParam = (url: string, param: string): string => {
+        const parsed = new URL(url);
+        parsed.searchParams.delete(param);
+        return parsed.toString();
+      };
+
+      const base = validProductionEnv();
+      for (const field of ["DATABASE_URL", "DATABASE_AUTH_URL", "DATABASE_ADMIN_URL"] as const) {
+        for (const param of ["connection_limit", "connect_timeout", "pool_timeout"] as const) {
+          const brokenEnv = {
+            ...base,
+            [field]: omitParam(base[field]!, param),
+          };
+          let envErr: unknown;
+          try {
+            validateEnv(brokenEnv);
+          } catch (e) {
+            envErr = e;
+          }
+          expect(envErr).toBeInstanceOf(Error);
+          const msg = assertErrorDoesNotLeakSecrets(envErr);
+          expect(msg).toContain(field);
+          expect(msg).toContain(param);
+
+          expect(() => assertProductionRolePoolsConfigured(brokenEnv)).toThrow(param);
+        }
+      }
+    });
+  });
+
+  describe("2. Invalid numeric, duplicate, and excessive URL parameter rejection", () => {
+    it("rejects zero, negative, fractional, malformed, mixed-case, and excessive connection_limit values across runtime & DIRECT_URL", () => {
+      const invalidCases = [
+        "0",
+        "-1",
+        "-10",
+        "5.5",
+        "10.0",
+        "1e1",
+        "abc",
+        "",
+        " 5",
+        String(MIN_POSTGRES_CONNECTION_LIMIT - 1),
+      ];
+
+      for (const badVal of invalidCases) {
+        const dev = validDevEnv({
+          DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?connection_limit=${encodeURIComponent(
+            badVal
+          )}`,
+        });
+        let err: unknown;
+        try {
+          validateEnv(dev);
+        } catch (e) {
+          err = e;
+        }
+        expect(err).toBeInstanceOf(Error);
+        assertErrorDoesNotLeakSecrets(err);
+      }
+
+      // Per-role ceilings (app <= 15, auth <= 10, admin <= 10, direct <= 5)
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DB_MAX_POOL_CONNECTIONS: "30",
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=${
+              MAX_APP_CONNECTION_LIMIT + 1
+            }&connect_timeout=5&pool_timeout=10`,
+          })
+        )
+      ).toThrow(/connection_limit/);
+
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DB_MAX_POOL_CONNECTIONS: "30",
+            DATABASE_AUTH_URL: `postgresql://auth_service_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=${
+              MAX_AUTH_CONNECTION_LIMIT + 1
+            }&connect_timeout=5&pool_timeout=10`,
+          })
+        )
+      ).toThrow(/connection_limit/);
+
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DB_MAX_POOL_CONNECTIONS: "30",
+            DATABASE_ADMIN_URL: `postgresql://admin_service_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=${
+              MAX_ADMIN_CONNECTION_LIMIT + 1
+            }&connect_timeout=5&pool_timeout=10`,
+          })
+        )
+      ).toThrow(/connection_limit/);
+
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DIRECT_URL: `postgresql://migration_owner:${TEST_SECRET}@db.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=${
+              MAX_DIRECT_CONNECTION_LIMIT + 1
+            }`,
+          })
+        )
+      ).toThrow(/DIRECT_URL.*connection_limit/);
+
+      // Mixed-case query key bypass (e.g., CONNECTION_LIMIT=10 ignored by Rust driver)
+      expect(() =>
+        validateEnv(
+          validDevEnv({
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?CONNECTION_LIMIT=10`,
+          })
+        )
+      ).toThrow(/lowercase canonical naming/);
+    });
+
+    it("rejects invalid connect_timeout, pool_timeout, socket_timeout, and statement_cache_size values", () => {
+      const badConnectTimeouts = ["0", "-2", "1.5", "fast", String(MAX_PG_CONNECT_TIMEOUT_SEC + 1)];
+      for (const bad of badConnectTimeouts) {
+        expect(() =>
+          validateEnv(
+            validDevEnv({
+              DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?connect_timeout=${bad}`,
+            })
+          )
+        ).toThrow(/connect_timeout/);
+      }
+
+      const badPoolTimeouts = ["0", "-1", "2.2", "none", String(MAX_PG_POOL_TIMEOUT_SEC + 1)];
+      for (const bad of badPoolTimeouts) {
+        expect(() =>
+          validateEnv(
+            validDevEnv({
+              DATABASE_AUTH_URL: `postgresql://auth_service_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?pool_timeout=${bad}`,
+            })
+          )
+        ).toThrow(/pool_timeout/);
+      }
+
+      for (const bad of ["0", "-5", "abc", String(MAX_PG_SOCKET_TIMEOUT_SEC + 1)]) {
+        expect(() =>
+          validateEnv(
+            validDevEnv({
+              DATABASE_ADMIN_URL: `postgresql://admin_service_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?socket_timeout=${bad}`,
+            })
+          )
+        ).toThrow(/socket_timeout/);
+      }
+
+      for (const bad of ["-1", "10.5", "abc", String(MAX_PG_STATEMENT_CACHE_SIZE + 1)]) {
+        expect(() =>
+          validateEnv(
+            validDevEnv({
+              DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?statement_cache_size=${bad}`,
+            })
+          )
+        ).toThrow(/statement_cache_size/);
+      }
+    });
+
+    it("detects and rejects duplicate security-sensitive URL query parameters including case variants", () => {
+      const duplicateCases = [
+        `postgresql://app_user_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?connection_limit=5&connection_limit=50`,
+        `postgresql://app_user_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?connection_limit=5&CONNECTION_LIMIT=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&pgbouncer=false&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&PgBouncer=false&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?connect_timeout=5&connect_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?pool_timeout=10&pool_timeout=20`,
+        `postgresql://app_user_login:${TEST_SECRET}@db.example.com:5432/mytravelroad?sslmode=verify-full&sslmode=disable&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?schema=public&schema=private`,
+      ];
+
+      for (const badUrl of duplicateCases) {
+        let err: unknown;
+        try {
+          validateEnv(validDevEnv({ DATABASE_URL: badUrl }));
+        } catch (e) {
+          err = e;
+        }
+        expect(err).toBeInstanceOf(Error);
+        const msg = assertErrorDoesNotLeakSecrets(err);
+        expect(msg).toMatch(/duplicate/i);
+      }
+    });
+  });
+
+  describe("3. Combined application pool budget enforcement", () => {
+    it("enforces combined limit <= DB_MAX_POOL_CONNECTIONS (default 20, bounded override 3..30)", () => {
+      // 15 + 5 + 5 = 25 > default 20 -> rejected
+      let overDefaultErr: unknown;
+      try {
+        validateEnv(
+          validProductionEnv({
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=15&connect_timeout=5&pool_timeout=10`,
+          })
+        );
+      } catch (e) {
+        overDefaultErr = e;
+      }
+      expect(overDefaultErr).toBeInstanceOf(Error);
+      expect(assertErrorDoesNotLeakSecrets(overDefaultErr)).toMatch(
+        /Combined PostgreSQL runtime pool connection_limit allocation \(25\) exceeds the approved per-instance budget \(20\)/
+      );
+
+      // Rebalancing to 12 + 4 + 4 = 20 passes under default budget
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=12&connect_timeout=5&pool_timeout=10`,
+            DATABASE_AUTH_URL: `postgresql://auth_service_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=4&connect_timeout=5&pool_timeout=10`,
+            DATABASE_ADMIN_URL: `postgresql://admin_service_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=4&connect_timeout=5&pool_timeout=10`,
+          })
+        )
+      ).not.toThrow();
+
+      // Raising DB_MAX_POOL_CONNECTIONS to 30 allows 15 + 8 + 7 = 30
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DB_MAX_POOL_CONNECTIONS: "30",
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=15&connect_timeout=5&pool_timeout=10`,
+            DATABASE_AUTH_URL: `postgresql://auth_service_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=8&connect_timeout=5&pool_timeout=10`,
+            DATABASE_ADMIN_URL: `postgresql://admin_service_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=7&connect_timeout=5&pool_timeout=10`,
+          })
+        )
+      ).not.toThrow();
+
+      // 15 + 9 + 7 = 31 > hard ceiling 30 -> rejected
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DB_MAX_POOL_CONNECTIONS: String(HARD_MAX_COMBINED_RUNTIME_CONNECTIONS),
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=15&connect_timeout=5&pool_timeout=10`,
+            DATABASE_AUTH_URL: `postgresql://auth_service_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=9&connect_timeout=5&pool_timeout=10`,
+            DATABASE_ADMIN_URL: `postgresql://admin_service_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=7&connect_timeout=5&pool_timeout=10`,
+          })
+        )
+      ).toThrow(/exceeds the approved per-instance budget/);
+
+      // Reject invalid DB_MAX_POOL_CONNECTIONS outside [3, 30] in connectDatabase too
+      expect(() =>
+        assertRuntimeRolePoolsConfigured(
+          validDevEnv({ DB_MAX_POOL_CONNECTIONS: String(MIN_COMBINED_RUNTIME_CONNECTIONS - 1) })
+        )
+      ).toThrow(/DB_MAX_POOL_CONNECTIONS/);
+      expect(() =>
+        assertRuntimeRolePoolsConfigured(
+          validDevEnv({ DB_MAX_POOL_CONNECTIONS: String(HARD_MAX_COMBINED_RUNTIME_CONNECTIONS + 1) })
+        )
+      ).toThrow(/DB_MAX_POOL_CONNECTIONS/);
+    });
+  });
+
+  describe("4. PgBouncer detection, DIRECT_URL unpooled enforcement, contradictions & tenant suffixes", () => {
+    it("requires pgbouncer=true on detected pooled endpoints (:6543, pooler hosts, transaction/statement pool_mode)", () => {
+      const missingFlagUrls = [
+        `postgresql://app_user_login:${TEST_SECRET}@db.example.com:6543/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@ep-wild-pine-pooler.us-east-1.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@pgbouncer.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@db.example.com:5432/mytravelroad?pool_mode=transaction&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@db.example.com:5432/mytravelroad?pool_mode=statement&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+      ];
+
+      for (const pooledNoFlag of missingFlagUrls) {
+        let err: unknown;
+        try {
+          validateEnv(validProductionEnv({ DATABASE_URL: pooledNoFlag }));
+        } catch (e) {
+          err = e;
+        }
+        expect(err).toBeInstanceOf(Error);
+        const msg = assertErrorDoesNotLeakSecrets(err);
+        expect(msg).toContain("pgbouncer=true");
+      }
+
+      // Custom DNS PgBouncer endpoint on port 5432 with explicit pgbouncer=true IS permitted for runtime pools
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@custom-db.internal.example.com:5432/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          })
+        )
+      ).not.toThrow();
+    });
+
+    it("rejects contradictory pool_mode, pgbouncer, and statement_cache_size combinations", () => {
+      const contradictions = [
+        `postgresql://app_user_login:${TEST_SECRET}@db.example.com:5432/mytravelroad?pgbouncer=true&pool_mode=session&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@db.example.com:6543/mytravelroad?pgbouncer=false&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@db.example.com:5432/mytravelroad?pool_mode=transaction&pgbouncer=false&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&pool_mode=session&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@pooler.example.com:6543/mytravelroad?pgbouncer=true&statement_cache_size=100&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@db.example.com:6543/mytravelroad?pgbouncer=yes&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+        `postgresql://app_user_login:${TEST_SECRET}@db.example.com:5432/mytravelroad?pool_mode=custom&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+      ];
+
+      for (const badUrl of contradictions) {
+        let err: unknown;
+        try {
+          validateEnv(validProductionEnv({ DATABASE_URL: badUrl }));
+        } catch (e) {
+          err = e;
+        }
+        expect(err).toBeInstanceOf(Error);
+        assertErrorDoesNotLeakSecrets(err);
+      }
+    });
+
+    it("strictly rejects pgbouncer=true and detected poolers/pool_mode on DIRECT_URL across all environments", () => {
+      const badDirectUrls = [
+        `postgresql://migration_owner:${TEST_SECRET}@db.example.com:5432/mytravelroad?pgbouncer=true&sslmode=verify-full`,
+        `postgresql://migration_owner:${TEST_SECRET}@db.example.com:6543/mytravelroad?sslmode=verify-full`,
+        `postgresql://migration_owner:${TEST_SECRET}@ep-foo-pooler.us-east-1.example.com:5432/mytravelroad?sslmode=verify-full`,
+        `postgresql://migration_owner:${TEST_SECRET}@db.example.com:5432/mytravelroad?pool_mode=session&sslmode=verify-full`,
+        `postgresql://migration_owner:${TEST_SECRET}@db.example.com:5432/mytravelroad?pool_mode=transaction&sslmode=verify-full`,
+      ];
+
+      for (const badDirect of badDirectUrls) {
+        let prodErr: unknown;
+        try {
+          validateEnv(validProductionEnv({ DIRECT_URL: badDirect }));
+        } catch (e) {
+          prodErr = e;
+        }
+        expect(prodErr).toBeInstanceOf(Error);
+        expect(assertErrorDoesNotLeakSecrets(prodErr)).toContain("bypass PgBouncer");
+
+        // Also rejected in development validateEnv and assertRuntimeRolePoolsConfigured
+        expect(() => validateEnv(validDevEnv({ DIRECT_URL: badDirect }))).toThrow(/bypass PgBouncer/);
+        expect(() =>
+          assertRuntimeRolePoolsConfigured(validDevEnv({ DIRECT_URL: badDirect }))
+        ).toThrow(/bypass PgBouncer/);
+      }
+
+      // Case-insensitive duplicate pgbouncer parameter also detected by isPooledPostgresUrl
+      expect(
+        isPooledPostgresUrl(
+          new URL(
+            "postgresql://migration_owner:pw@db.example.com:5432/mytravelroad?pgbouncer=false&PgBouncer=true"
+          )
+        )
+      ).toBe(true);
+    });
+
+    it("enforces DB_POOLER_TENANT_ID and DB_USERNAME_PREFIX exclusively with valid pooled runtime configs", () => {
+      // Valid prefix + tenant on pooled URL with pgbouncer=true & valid limits
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DB_USERNAME_PREFIX: "ten_",
+            DB_POOLER_TENANT_ID: "projref123",
+            DATABASE_URL: `postgresql://ten_app_user_login.projref123:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+            DATABASE_AUTH_URL: `postgresql://ten_auth_service_login.projref123:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+            DATABASE_ADMIN_URL: `postgresql://ten_admin_service_login.projref123:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=5&connect_timeout=5&pool_timeout=10`,
+            DIRECT_URL: `postgresql://ten_migration_owner:${TEST_SECRET}@db.example.com:5432/mytravelroad?sslmode=verify-full`,
+          })
+        )
+      ).not.toThrow();
+
+      // Rejects valid tenant suffix when URL is NOT pooled (:5432 direct)
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DB_POOLER_TENANT_ID: "projref123",
+            DATABASE_URL: `postgresql://app_user_login.projref123:${TEST_SECRET}@db.example.com:5432/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          })
+        )
+      ).toThrow(/DB_POOLER_TENANT_ID without a pooled PostgreSQL endpoint/);
+
+      // Rejects tenant suffix on :6543 missing pgbouncer=true
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DB_POOLER_TENANT_ID: "projref123",
+            DATABASE_URL: `postgresql://app_user_login.projref123:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          })
+        )
+      ).toThrow(/pgbouncer=true/);
+
+      // Rejects wrong tenant suffix
+      expect(() =>
+        validateEnv(
+          validProductionEnv({
+            DB_POOLER_TENANT_ID: "projref123",
+            DATABASE_URL: `postgresql://app_user_login.otherref:${TEST_SECRET}@aws-0-ap-south-1.pooler.example.com:6543/mytravelroad?pgbouncer=true&sslmode=verify-full&connection_limit=10&connect_timeout=5&pool_timeout=10`,
+          })
+        )
+      ).toThrow(/required production PostgreSQL login identity/);
+    });
+  });
+
+  describe("5. Regression preservation for TASK E1 multi-pool readiness & TASK E2 startup/shutdown", () => {
+    it("preserves E1 /health/ready & /api/v1/health/ready and E2 EADDRINUSE cleanup + idempotent shutdown with bounded pooled config", async () => {
+      const makePoolStub = (failReady = false) =>
+        ({
+          $connect: vi.fn().mockResolvedValue(undefined),
+          $disconnect: vi.fn().mockResolvedValue(undefined),
+          $queryRaw: failReady
+            ? vi.fn().mockRejectedValue(new Error("pool down"))
+            : vi.fn().mockResolvedValue([{ "?column?": 1 }]),
+        }) as unknown as PrismaClient;
+
+      const devPooledEnv = validDevEnv({
+        DB_MAX_POOL_CONNECTIONS: "24",
+        DATABASE_URL: `postgresql://app_user_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?connection_limit=12&connect_timeout=5&pool_timeout=10`,
+        DATABASE_AUTH_URL: `postgresql://auth_service_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?connection_limit=6&connect_timeout=5&pool_timeout=10`,
+        DATABASE_ADMIN_URL: `postgresql://admin_service_login:${TEST_SECRET}@127.0.0.1:5432/mytravelroad_test?connection_limit=6&connect_timeout=5&pool_timeout=10`,
+      });
+
+      // E2 startup EADDRINUSE cleanup preserves 3 single disconnects + Redis teardown under E3 config
+      const occupied = net.createServer();
+      await new Promise<void>((resolve) => occupied.listen(0, () => resolve()));
+      const occupiedPort = (occupied.address() as net.AddressInfo).port;
+      const failRedis = {
+        status: "ready",
+        quit: vi.fn().mockResolvedValue("OK"),
+        disconnect: vi.fn(),
+        ping: vi.fn().mockResolvedValue("PONG"),
+      };
+      let capturedClients: Awaited<ReturnType<typeof connectDatabase>> | undefined;
+      try {
+        await expect(
+          bootstrap({
+            env: devPooledEnv,
+            port: occupiedPort,
+            sessionStore: new RedisSessionStore(failRedis as never),
+            exitOnFailure: false,
+            registerSignalHandlers: false,
+            connectDatabaseFn: async (envMap) => {
+              capturedClients = await connectDatabase(envMap, {
+                clientFactory: () => makePoolStub(false),
+                identityExecutor: async (_c, roleKey) => ({
+                  currentUser:
+                    roleKey === "app"
+                      ? "app_user_login"
+                      : roleKey === "auth"
+                      ? "auth_service_login"
+                      : "admin_service_login",
+                  sessionUser:
+                    roleKey === "app"
+                      ? "app_user_login"
+                      : roleKey === "auth"
+                      ? "auth_service_login"
+                      : "admin_service_login",
+                  rolsuper: false,
+                }),
+              });
+              return capturedClients;
+            },
+          })
+        ).rejects.toThrow(/EADDRINUSE|address already in use/i);
+        expect((capturedClients!.appPrisma.$disconnect as any)).toHaveBeenCalledTimes(1);
+        expect((capturedClients!.authPrisma.$disconnect as any)).toHaveBeenCalledTimes(1);
+        expect((capturedClients!.adminPrisma.$disconnect as any)).toHaveBeenCalledTimes(1);
+        expect(failRedis.quit).toHaveBeenCalledTimes(1);
+      } finally {
+        await new Promise<void>((resolve) => occupied.close(() => resolve()));
+      }
+
+      // Healthy startup preserves E1 multi-pool readiness (200 OK) & E2 idempotent close()
+      const healthyRedis = {
+        status: "ready",
+        quit: vi.fn().mockResolvedValue("OK"),
+        disconnect: vi.fn(),
+        ping: vi.fn().mockResolvedValue("PONG"),
+      };
+      const booted = await bootstrap({
+        env: devPooledEnv,
+        port: 0,
+        sessionStore: new RedisSessionStore(healthyRedis as never),
+        includeRedisReadinessProbe: true,
+        exitOnFailure: false,
+        registerSignalHandlers: false,
+        connectDatabaseFn: (envMap) =>
+          connectDatabase(envMap, {
+            clientFactory: () => makePoolStub(false),
+            identityExecutor: async (_c, roleKey) => ({
+              currentUser:
+                roleKey === "app"
+                  ? "app_user_login"
+                  : roleKey === "auth"
+                  ? "auth_service_login"
+                  : "admin_service_login",
+              sessionUser:
+                roleKey === "app"
+                  ? "app_user_login"
+                  : roleKey === "auth"
+                  ? "auth_service_login"
+                  : "admin_service_login",
+              rolsuper: false,
+            }),
+          }),
+      });
+
+      const r1 = await request(booted.server).get("/health/ready").expect(200);
+      expect(r1.body.data).toMatchObject({ status: "ready", database: "connected", redis: "connected" });
+      await request(booted.server).get("/api/v1/health/ready").expect(200);
+
+      const [c1, c2] = await Promise.all([booted.close(), booted.close()]);
+      expect(c1).toEqual(c2);
+      expect(c1).toMatchObject({
+        ok: true,
+        exitCode: 0,
+        httpClosed: true,
+        databaseClosed: true,
+        redisClosed: true,
+      });
+    });
+  });
+});

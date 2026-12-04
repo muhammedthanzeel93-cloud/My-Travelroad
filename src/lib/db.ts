@@ -2,9 +2,12 @@ import { PrismaClient, Prisma } from "@prisma/client";
 import { sanitizeUrlSecrets } from "../config/logger";
 import {
   resolveExpectedRuntimeRoles,
+  resolveRuntimeDatasourceUrl,
+  resolveRuntimePoolPolicy,
   validateProductionPostgresEnvironment,
   validateRuntimeStartupPostgresEnvironment,
   type ExpectedRuntimeRolesResolution,
+  type ResolvedRuntimePoolPolicy,
 } from "../config/postgres-url";
 import {
   DatabaseConfigurationError,
@@ -208,6 +211,7 @@ export function assertRuntimeRolePoolsConfigured(
       expectedDatabaseName: sourceEnv.DATABASE_NAME,
       usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
       poolerTenantId: sourceEnv.DB_POOLER_TENANT_ID,
+      maxCombinedConnections: sourceEnv.DB_MAX_POOL_CONNECTIONS,
     },
     { requireStrictProductionSecurity: isProduction }
   );
@@ -243,6 +247,7 @@ export function assertProductionRolePoolsConfigured(
         expectedDatabaseName: sourceEnv.DATABASE_NAME,
         usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
         poolerTenantId: sourceEnv.DB_POOLER_TENANT_ID,
+        maxCombinedConnections: sourceEnv.DB_MAX_POOL_CONNECTIONS,
       })
     : validateRuntimeStartupPostgresEnvironment(
         {
@@ -253,6 +258,7 @@ export function assertProductionRolePoolsConfigured(
           expectedDatabaseName: sourceEnv.DATABASE_NAME,
           usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
           poolerTenantId: sourceEnv.DB_POOLER_TENANT_ID,
+          maxCombinedConnections: sourceEnv.DB_MAX_POOL_CONNECTIONS,
         },
         { requireStrictProductionSecurity: false }
       );
@@ -345,29 +351,58 @@ export async function verifyConnectedRuntimeRoleIdentity(
   return identity;
 }
 
+export { resolveRuntimePoolPolicy, type ResolvedRuntimePoolPolicy };
+
 /**
  * Resolves all three separated runtime Prisma clients, validates their static URL mappings,
- * connects each pool, verifies live non-superuser distinct PostgreSQL identities server-side,
- * and cleans up fail-closed if any check fails.
+ * enforces pool sizing, timeouts, and PgBouncer rules, connects each pool, verifies live
+ * non-superuser distinct PostgreSQL identities server-side, and cleans up fail-closed if any check fails.
  */
 export async function connectDatabase(
   sourceEnv: Record<string, string | undefined> = process.env,
   options: ConnectDatabaseOptions = {}
 ): Promise<ConnectedRuntimeClients> {
+  const isProduction = sourceEnv.NODE_ENV === "production";
   const { prefix, roles } = assertRuntimeRolePoolsConfigured(sourceEnv);
+  const poolPolicy = resolveRuntimePoolPolicy({
+    databaseUrl: sourceEnv.DATABASE_URL,
+    authUrl: sourceEnv.DATABASE_AUTH_URL,
+    adminUrl: sourceEnv.DATABASE_ADMIN_URL,
+    maxCombinedConnections: sourceEnv.DB_MAX_POOL_CONNECTIONS,
+  });
+  const applyNonProdDefaults = !isProduction;
+  const appUrl = resolveRuntimeDatasourceUrl(
+    sourceEnv.DATABASE_URL!,
+    "DATABASE_URL",
+    poolPolicy.app,
+    applyNonProdDefaults
+  );
+  const authUrl = resolveRuntimeDatasourceUrl(
+    sourceEnv.DATABASE_AUTH_URL!,
+    "DATABASE_AUTH_URL",
+    poolPolicy.auth,
+    applyNonProdDefaults
+  );
+  const adminUrl = resolveRuntimeDatasourceUrl(
+    sourceEnv.DATABASE_ADMIN_URL!,
+    "DATABASE_ADMIN_URL",
+    poolPolicy.admin,
+    applyNonProdDefaults
+  );
+
   const makeClient = options.clientFactory ?? createPrismaClient;
   const executor = options.identityExecutor ?? queryPostgresRoleIdentity;
 
   const createdClients: PrismaClient[] = [];
 
   try {
-    const appPrisma = makeClient(sourceEnv.DATABASE_URL!.trim());
+    const appPrisma = makeClient(appUrl);
     createdClients.push(appPrisma);
 
-    const authClient = makeClient(sourceEnv.DATABASE_AUTH_URL!.trim());
+    const authClient = makeClient(authUrl);
     createdClients.push(authClient);
 
-    const adminClient = makeClient(sourceEnv.DATABASE_ADMIN_URL!.trim());
+    const adminClient = makeClient(adminUrl);
     createdClients.push(adminClient);
 
     if (
