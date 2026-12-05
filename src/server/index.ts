@@ -210,35 +210,56 @@ function buildFallbackErrorSummary(err: unknown): {
   message: string;
   code?: string | number;
 } {
-  const sanitized = sanitizeErrorForLog(err);
-  const summary: { name?: string; message: string; code?: string | number } = {
-    message:
-      typeof sanitized.message === "string"
-        ? sanitized.message
-        : extractSafeErrorMessage(err),
-  };
-  if (typeof sanitized.name === "string" && sanitized.name.length > 0) {
-    summary.name = sanitized.name;
+  try {
+    const sanitized = sanitizeErrorForLog(err);
+    const summary: { name?: string; message: string; code?: string | number } = {
+      message:
+        sanitized && typeof sanitized.message === "string"
+          ? sanitizeUrlSecrets(sanitized.message)
+          : extractSafeErrorMessage(err),
+    };
+    if (
+      sanitized &&
+      typeof sanitized.name === "string" &&
+      sanitized.name.length > 0
+    ) {
+      summary.name = sanitizeUrlSecrets(sanitized.name);
+    }
+    if (
+      sanitized &&
+      (typeof sanitized.code === "string" || typeof sanitized.code === "number")
+    ) {
+      summary.code =
+        typeof sanitized.code === "string"
+          ? sanitizeUrlSecrets(sanitized.code)
+          : sanitized.code;
+    }
+    return summary;
+  } catch {
+    return {
+      name: "UnreadableError",
+      message: "[Unreadable error message]",
+    };
   }
-  if (typeof sanitized.code === "string" || typeof sanitized.code === "number") {
-    summary.code = sanitized.code;
-  }
-  return summary;
 }
 
 function serializeFallbackLine(record: Record<string, unknown>): string {
   try {
     return sanitizeUrlSecrets(JSON.stringify(record));
   } catch {
-    const level = typeof record.level === "string" ? record.level : "error";
-    const phase = typeof record.phase === "string" ? record.phase : "lifecycle";
-    const message =
-      typeof record.message === "string"
-        ? sanitizeUrlSecrets(record.message)
-        : "Lifecycle logging fallback";
-    return sanitizeUrlSecrets(
-      `{"level":"${level}","event":"startup_rollback_logger_failure","phase":"${phase}","message":"${message.replace(/"/g, "'")}"}`
-    );
+    try {
+      const level = typeof record.level === "string" ? record.level : "error";
+      const phase = typeof record.phase === "string" ? record.phase : "lifecycle";
+      const message =
+        typeof record.message === "string"
+          ? sanitizeUrlSecrets(record.message)
+          : "Lifecycle logging fallback";
+      return sanitizeUrlSecrets(
+        `{"level":"${level}","event":"startup_rollback_logger_failure","phase":"${phase}","message":"${message.replace(/"/g, "'")}"}`
+      );
+    } catch {
+      return '{"level":"error","event":"startup_rollback_logger_failure","message":"Lifecycle logging fallback"}';
+    }
   }
 }
 
@@ -312,43 +333,54 @@ function safeLifecycleLog(params: {
   componentError?: unknown;
   rollbackCleanup?: StartupRollbackCleanupResult;
 }): void {
-  const customHasMethod =
-    params.log !== undefined && typeof params.log[params.level] === "function";
-  const targetLogger = customHasMethod ? params.log! : logger;
-
   try {
+    const customHasMethod =
+      params.log !== undefined && typeof params.log[params.level] === "function";
+    const targetLogger = customHasMethod ? params.log! : logger;
     const payload = params.metadata ? params.metadata() : undefined;
     emitLifecycleLogRecord(targetLogger, params.level, payload, params.message);
   } catch (logErr) {
-    const fallbackRecord: Record<string, unknown> = {
-      timestamp: new Date().toISOString(),
-      level: params.level,
-      event: "startup_rollback_logger_failure",
-      phase: params.phase,
-      message: sanitizeUrlSecrets(params.message),
-      loggerError: buildFallbackErrorSummary(logErr),
-    };
-    if (params.component) {
-      fallbackRecord.component = params.component;
-    }
-    if (params.componentError !== undefined) {
-      fallbackRecord.componentError = buildFallbackErrorSummary(params.componentError);
-    }
-    if (params.primaryError !== undefined) {
-      fallbackRecord.primaryError = buildFallbackErrorSummary(params.primaryError);
-    }
-    if (params.rollbackCleanup !== undefined) {
-      fallbackRecord.rollbackCleanup = {
-        ok: params.rollbackCleanup.ok,
-        postgresClosed: params.rollbackCleanup.postgresClosed,
-        redisClosed: params.rollbackCleanup.redisClosed,
-        errors: params.rollbackCleanup.errors.map((entry) => ({
-          component: entry.component,
-          message: sanitizeUrlSecrets(entry.message),
-        })),
+    try {
+      const fallbackRecord: Record<string, unknown> = {
+        timestamp: new Date().toISOString(),
+        level: params.level,
+        event: "startup_rollback_logger_failure",
+        phase: params.phase,
+        message: sanitizeUrlSecrets(params.message),
+        loggerError: buildFallbackErrorSummary(logErr),
       };
+      if (params.component) {
+        fallbackRecord.component = params.component;
+      }
+      if (params.componentError !== undefined) {
+        fallbackRecord.componentError = buildFallbackErrorSummary(params.componentError);
+      }
+      if (params.primaryError !== undefined) {
+        fallbackRecord.primaryError = buildFallbackErrorSummary(params.primaryError);
+      }
+      if (params.rollbackCleanup !== undefined) {
+        fallbackRecord.rollbackCleanup = {
+          ok: params.rollbackCleanup.ok,
+          postgresClosed: params.rollbackCleanup.postgresClosed,
+          redisClosed: params.rollbackCleanup.redisClosed,
+          errors: params.rollbackCleanup.errors.map((entry) => ({
+            component: entry.component,
+            message: sanitizeUrlSecrets(entry.message),
+          })),
+        };
+      }
+      writeSafeFallbackStderr(fallbackRecord);
+    } catch {
+      try {
+        if (typeof process.stderr?.write === "function") {
+          process.stderr.write(
+            '{"level":"error","event":"startup_rollback_logger_failure","message":"Fallback error formatting failed"}\n'
+          );
+        }
+      } catch {
+        // Ignore secondary fallback stderr failure
+      }
     }
-    writeSafeFallbackStderr(fallbackRecord);
   }
 }
 

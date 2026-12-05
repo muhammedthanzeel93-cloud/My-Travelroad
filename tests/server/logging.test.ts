@@ -218,14 +218,23 @@ describe("Pino Sensitive Data Redaction", () => {
     expect(sanitizedTokenMsg).not.toContain("SigValue_666");
 
     const httpSinkMsg =
-      "Logger sink unreachable at https://ingest_user:LogSinkPass_555@logs.example.com/v1/events while keeping https://example.com/@traveler";
+      "Logger sink failed across https://username:password_555@logs.example.com/v1/events, https://username_only_666@sink.example.com/a, https://:pass_only_777@sink.example.com/b, and https://user:p@ss_888@host.example.com/c while keeping https://example.com/@traveler, http://example.com/@traveler/posts, https://api.example.com:8443/v1/health, and https://example.com/search?email=user@example.com";
     const sanitizedHttpSinkMsg = sanitizeUrlSecrets(httpSinkMsg);
     expect(sanitizedHttpSinkMsg).toContain("https://[REDACTED]@logs.example.com/v1/events");
+    expect(sanitizedHttpSinkMsg).toContain("https://[REDACTED]@sink.example.com/a");
+    expect(sanitizedHttpSinkMsg).toContain("https://[REDACTED]@sink.example.com/b");
+    expect(sanitizedHttpSinkMsg).toContain("https://[REDACTED]@host.example.com/c");
     expect(sanitizedHttpSinkMsg).toContain("https://example.com/@traveler");
-    expect(sanitizedHttpSinkMsg).not.toContain("LogSinkPass_555");
+    expect(sanitizedHttpSinkMsg).toContain("http://example.com/@traveler/posts");
+    expect(sanitizedHttpSinkMsg).toContain("https://api.example.com:8443/v1/health");
+    expect(sanitizedHttpSinkMsg).toContain("https://example.com/search?email=user@example.com");
+    expect(sanitizedHttpSinkMsg).not.toContain("password_555");
+    expect(sanitizedHttpSinkMsg).not.toContain("username_only_666");
+    expect(sanitizedHttpSinkMsg).not.toContain("pass_only_777");
+    expect(sanitizedHttpSinkMsg).not.toContain("p@ss_888");
   });
 
-  it("extracts and sanitizes hostile or non-coercible error values without throwing", () => {
+  it("extracts and sanitizes hostile objects, non-coercible primitives, and revoked Proxies without throwing", () => {
     const throwingError = new Error("initial");
     Object.defineProperty(throwingError, "name", {
       get() {
@@ -235,6 +244,11 @@ describe("Pino Sensitive Data Redaction", () => {
     Object.defineProperty(throwingError, "message", {
       get() {
         throw new Error("throwing message getter");
+      },
+    });
+    Object.defineProperty(throwingError, "code", {
+      get() {
+        throw new Error("throwing code getter");
       },
     });
     Object.defineProperty(throwingError, "stack", {
@@ -257,5 +271,52 @@ describe("Pino Sensitive Data Redaction", () => {
     const sanitizedThrowing = sanitizeErrorForLog(throwingError);
     expect(sanitizedThrowing.name).toBe("Error");
     expect(sanitizedThrowing.message).toBe("[Unreadable error message]");
+
+    // Revoked Proxies (Error target and plain object target) must never throw
+    const revokedErrorProxy = Proxy.revocable(
+      new Error("revoked https://secret_user:secret_pass@db.internal"),
+      {}
+    );
+    revokedErrorProxy.revoke();
+    const revokedObjProxy = Proxy.revocable({ secret: "should_not_leak" }, {});
+    revokedObjProxy.revoke();
+
+    expect(() => sanitizeErrorForLog(revokedErrorProxy.proxy)).not.toThrow();
+    expect(() => sanitizeErrorForLog(revokedObjProxy.proxy)).not.toThrow();
+    expect(extractSafeErrorMessage(revokedErrorProxy.proxy)).toBe("[Unreadable error message]");
+    expect(sanitizeErrorForLog(revokedErrorProxy.proxy)).toEqual({
+      message: "[Unreadable error message]",
+    });
+    expect(sanitizeErrorForLog(revokedObjProxy.proxy)).toEqual({
+      message: "[Unreadable error message]",
+    });
+
+    // Non-revoked Proxy with throwing getPrototypeOf and property traps
+    const hostileTrapProxy = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw new Error("trap getPrototypeOf failure");
+        },
+        get() {
+          throw new Error("trap get failure");
+        },
+      }
+    );
+    expect(() => sanitizeErrorForLog(hostileTrapProxy)).not.toThrow();
+    expect(sanitizeErrorForLog(hostileTrapProxy)).toEqual({
+      message: "[Unreadable error message]",
+    });
+
+    // Circular objects and non-Error primitive values
+    const circularObj: Record<string, unknown> = { secret: "ignored" };
+    circularObj.self = circularObj;
+    expect(sanitizeErrorForLog(circularObj)).toEqual({ message: "[object Object]" });
+    expect(sanitizeErrorForLog(Object.create(null))).toEqual({
+      message: "[Unreadable error message]",
+    });
+    expect(sanitizeErrorForLog(null)).toEqual({ message: "null" });
+    expect(sanitizeErrorForLog(undefined)).toEqual({ message: "undefined" });
+    expect(sanitizeErrorForLog(BigInt(42))).toEqual({ message: "42" });
   });
 });
