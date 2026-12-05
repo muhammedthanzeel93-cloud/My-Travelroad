@@ -9,7 +9,12 @@ import type { Express } from "express";
 import type { Redis as RedisInstance } from "ioredis";
 import { createApp } from "./app";
 import { env, isLocalHostname, validateEnv, type Env } from "../config/env";
-import { logger, sanitizeErrorForLog, sanitizeUrlSecrets } from "../config/logger";
+import {
+  extractSafeErrorMessage,
+  logger,
+  sanitizeErrorForLog,
+  sanitizeUrlSecrets,
+} from "../config/logger";
 import {
   connectDatabase,
   disconnectDatabase,
@@ -28,6 +33,8 @@ export const DEFAULT_HTTP_DRAIN_TIMEOUT_MS = 5000;
 export const DEFAULT_DB_DISCONNECT_TIMEOUT_MS = 3000;
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
 
+export type LifecycleLogSink = Partial<Pick<typeof logger, "info" | "error" | "fatal">>;
+
 export interface BootstrapOptions {
   env?: Record<string, string | undefined>;
   sessionStore?: RedisSessionStore;
@@ -44,6 +51,7 @@ export interface BootstrapOptions {
   dbDisconnectTimeoutMs?: number;
   redisDisconnectTimeoutMs?: number;
   shutdownTimeoutMs?: number;
+  log?: LifecycleLogSink;
   onStartupRollback?: (result: StartupRollbackCleanupResult) => void;
 }
 
@@ -130,7 +138,7 @@ async function closeSessionStoreResource(
         await disconnectRedisClient(sessionStore as unknown as RedisInstance, { timeoutMs });
       }
     } catch (err) {
-      errors.push(sanitizeUrlSecrets(err instanceof Error ? err.message : String(err)));
+      errors.push(extractSafeErrorMessage(err));
     }
   }
 
@@ -138,7 +146,7 @@ async function closeSessionStoreResource(
   try {
     await disconnectRedis({ timeoutMs });
   } catch (err) {
-    errors.push(sanitizeUrlSecrets(err instanceof Error ? err.message : String(err)));
+    errors.push(extractSafeErrorMessage(err));
   }
 
   if (errors.length > 0) {
@@ -175,7 +183,7 @@ async function drainHttpServer(
     );
     return { httpClosed: true, httpForced: false };
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
+    const rawMsg = extractSafeErrorMessage(err);
     const httpForced = rawMsg.includes("HTTP server drain timed out");
     try {
       server.closeAllConnections?.();
@@ -187,7 +195,7 @@ async function drainHttpServer(
       httpForced,
       error: {
         component: "http",
-        message: sanitizeUrlSecrets(rawMsg),
+        message: rawMsg,
       },
     };
   } finally {
@@ -197,10 +205,157 @@ async function drainHttpServer(
   }
 }
 
+function buildFallbackErrorSummary(err: unknown): {
+  name?: string;
+  message: string;
+  code?: string | number;
+} {
+  const sanitized = sanitizeErrorForLog(err);
+  const summary: { name?: string; message: string; code?: string | number } = {
+    message:
+      typeof sanitized.message === "string"
+        ? sanitized.message
+        : extractSafeErrorMessage(err),
+  };
+  if (typeof sanitized.name === "string" && sanitized.name.length > 0) {
+    summary.name = sanitized.name;
+  }
+  if (typeof sanitized.code === "string" || typeof sanitized.code === "number") {
+    summary.code = sanitized.code;
+  }
+  return summary;
+}
+
+function serializeFallbackLine(record: Record<string, unknown>): string {
+  try {
+    return sanitizeUrlSecrets(JSON.stringify(record));
+  } catch {
+    const level = typeof record.level === "string" ? record.level : "error";
+    const phase = typeof record.phase === "string" ? record.phase : "lifecycle";
+    const message =
+      typeof record.message === "string"
+        ? sanitizeUrlSecrets(record.message)
+        : "Lifecycle logging fallback";
+    return sanitizeUrlSecrets(
+      `{"level":"${level}","event":"startup_rollback_logger_failure","phase":"${phase}","message":"${message.replace(/"/g, "'")}"}`
+    );
+  }
+}
+
+function writeSafeFallbackStderr(record: Record<string, unknown>): void {
+  try {
+    if (typeof process.stderr?.write !== "function") {
+      return;
+    }
+    const safeLine = serializeFallbackLine(record);
+    process.stderr.write(`${safeLine}\n`);
+  } catch {
+    // Never allow fallback stream errors to interrupt rollback or mask primary errors
+  }
+}
+
+function emitLifecycleLogRecord(
+  targetLogger: LifecycleLogSink | typeof logger,
+  level: "info" | "error" | "fatal",
+  payload: Record<string, unknown> | undefined,
+  message: string
+): void {
+  if (level === "fatal") {
+    const fatalFn = targetLogger.fatal;
+    if (typeof fatalFn !== "function") {
+      throw new TypeError("Configured logger does not implement fatal()");
+    }
+    if (payload !== undefined) {
+      fatalFn.call(targetLogger, payload, message);
+    } else {
+      fatalFn.call(targetLogger, message);
+    }
+    return;
+  }
+
+  if (level === "error") {
+    const errorFn = targetLogger.error;
+    if (typeof errorFn !== "function") {
+      throw new TypeError("Configured logger does not implement error()");
+    }
+    if (payload !== undefined) {
+      errorFn.call(targetLogger, payload, message);
+    } else {
+      errorFn.call(targetLogger, message);
+    }
+    return;
+  }
+
+  const infoFn = targetLogger.info;
+  if (typeof infoFn !== "function") {
+    throw new TypeError("Configured logger does not implement info()");
+  }
+  if (payload !== undefined) {
+    infoFn.call(targetLogger, payload, message);
+  } else {
+    infoFn.call(targetLogger, message);
+  }
+}
+
+/**
+ * Invokes structured lifecycle logging inside exception isolation and falls back
+ * directly to secret-scrubbed stderr output without recursively calling any logger.
+ */
+function safeLifecycleLog(params: {
+  log?: LifecycleLogSink;
+  level: "info" | "error" | "fatal";
+  phase: string;
+  message: string;
+  component?: "postgres" | "redis" | "http";
+  metadata?: () => Record<string, unknown>;
+  primaryError?: unknown;
+  componentError?: unknown;
+  rollbackCleanup?: StartupRollbackCleanupResult;
+}): void {
+  const customHasMethod =
+    params.log !== undefined && typeof params.log[params.level] === "function";
+  const targetLogger = customHasMethod ? params.log! : logger;
+
+  try {
+    const payload = params.metadata ? params.metadata() : undefined;
+    emitLifecycleLogRecord(targetLogger, params.level, payload, params.message);
+  } catch (logErr) {
+    const fallbackRecord: Record<string, unknown> = {
+      timestamp: new Date().toISOString(),
+      level: params.level,
+      event: "startup_rollback_logger_failure",
+      phase: params.phase,
+      message: sanitizeUrlSecrets(params.message),
+      loggerError: buildFallbackErrorSummary(logErr),
+    };
+    if (params.component) {
+      fallbackRecord.component = params.component;
+    }
+    if (params.componentError !== undefined) {
+      fallbackRecord.componentError = buildFallbackErrorSummary(params.componentError);
+    }
+    if (params.primaryError !== undefined) {
+      fallbackRecord.primaryError = buildFallbackErrorSummary(params.primaryError);
+    }
+    if (params.rollbackCleanup !== undefined) {
+      fallbackRecord.rollbackCleanup = {
+        ok: params.rollbackCleanup.ok,
+        postgresClosed: params.rollbackCleanup.postgresClosed,
+        redisClosed: params.rollbackCleanup.redisClosed,
+        errors: params.rollbackCleanup.errors.map((entry) => ({
+          component: entry.component,
+          message: sanitizeUrlSecrets(entry.message),
+        })),
+      };
+    }
+    writeSafeFallbackStderr(fallbackRecord);
+  }
+}
+
 /**
  * Independently disconnects PostgreSQL runtime pools and Redis/session-store
  * resources within bounded timeouts during startup rollback, logs sanitized
- * component failures with actionable metadata, and returns a structured outcome
+ * component failures with failure isolation, and returns a structured outcome
  * without throwing so the original startup exception remains primary.
  */
 export async function cleanupStartupResources(params: {
@@ -209,7 +364,7 @@ export async function cleanupStartupResources(params: {
   dbTimeoutMs: number;
   redisTimeoutMs: number;
   phase?: StartupRollbackPhase;
-  log?: Pick<typeof logger, "error">;
+  log?: LifecycleLogSink;
 }): Promise<StartupRollbackCleanupResult> {
   const [pgSettled, redisSettled] = await Promise.allSettled([
     Promise.resolve().then(() =>
@@ -220,7 +375,6 @@ export async function cleanupStartupResources(params: {
     ),
   ]);
 
-  const activeLogger = params.log ?? logger;
   const phase = params.phase ?? "startupRollback";
   const errors: StartupCleanupError[] = [];
 
@@ -243,20 +397,22 @@ export async function cleanupStartupResources(params: {
 
   for (const entry of outcomes) {
     if (entry.settled.status === "rejected") {
-      const rawMsg =
-        entry.settled.reason instanceof Error
-          ? entry.settled.reason.message
-          : String(entry.settled.reason);
-      const safeMessage = sanitizeUrlSecrets(rawMsg);
+      const { reason } = entry.settled;
+      const safeMessage = extractSafeErrorMessage(reason);
       errors.push({ component: entry.component, message: safeMessage });
-      activeLogger.error(
-        {
+      safeLifecycleLog({
+        log: params.log,
+        level: "error",
+        phase,
+        component: entry.component,
+        message: entry.logMessage,
+        componentError: reason,
+        metadata: () => ({
           component: entry.component,
           phase,
-          err: sanitizeErrorForLog(entry.settled.reason),
-        },
-        entry.logMessage
-      );
+          err: sanitizeErrorForLog(reason),
+        }),
+      });
     }
   }
 
@@ -268,7 +424,11 @@ export async function cleanupStartupResources(params: {
   };
 }
 
-async function rollbackBootstrapFailure(params: {
+/**
+ * Executes startup rollback cleanup, isolates observer and fatal-logging errors
+ * behind non-recursive fallbacks, and rethrows the original startup error intact.
+ */
+export async function rollbackBootstrapFailure(params: {
   err: unknown;
   phase: StartupRollbackPhase;
   fatalMessage: string;
@@ -277,6 +437,7 @@ async function rollbackBootstrapFailure(params: {
   dbTimeoutMs: number;
   redisTimeoutMs: number;
   exitOnFailure: boolean;
+  log?: LifecycleLogSink;
   onStartupRollback?: (result: StartupRollbackCleanupResult) => void;
 }): Promise<never> {
   const rollbackCleanup = await cleanupStartupResources({
@@ -285,24 +446,37 @@ async function rollbackBootstrapFailure(params: {
     dbTimeoutMs: params.dbTimeoutMs,
     redisTimeoutMs: params.redisTimeoutMs,
     phase: params.phase,
+    log: params.log,
   });
 
   if (params.onStartupRollback) {
     try {
-      params.onStartupRollback(rollbackCleanup);
+      const maybePromise = params.onStartupRollback(rollbackCleanup) as unknown;
+      if (
+        maybePromise !== null &&
+        typeof maybePromise === "object" &&
+        typeof (maybePromise as { then?: unknown }).then === "function"
+      ) {
+        (maybePromise as PromiseLike<unknown>).then(undefined, () => {});
+      }
     } catch {
       // Observer callback failures must not mask cleanup telemetry or primary startup error
     }
   }
 
-  logger.fatal(
-    {
+  safeLifecycleLog({
+    log: params.log,
+    level: "fatal",
+    phase: params.phase,
+    message: params.fatalMessage,
+    primaryError: params.err,
+    rollbackCleanup,
+    metadata: () => ({
       err: sanitizeErrorForLog(params.err),
       phase: params.phase,
       rollbackCleanup,
-    },
-    params.fatalMessage
-  );
+    }),
+  });
 
   if (params.exitOnFailure) {
     process.exit(1);
@@ -330,17 +504,27 @@ async function bootstrap(
   let runtimeClients: ConnectedRuntimeClients;
   try {
     runtimeClients = await connectFn(sourceEnv, options.connectOptions);
-    logger.info("Connected and verified multi-role PostgreSQL runtime pools");
   } catch (err) {
-    logger.fatal(
-      { err: sanitizeErrorForLog(err) },
-      "Failed to validate or connect runtime database pools during bootstrap"
-    );
+    safeLifecycleLog({
+      log: options.log,
+      level: "fatal",
+      phase: "connectDatabase",
+      message: "Failed to validate or connect runtime database pools during bootstrap",
+      primaryError: err,
+      metadata: () => ({ err: sanitizeErrorForLog(err) }),
+    });
     if (exitOnFailure) {
       process.exit(1);
     }
     throw err;
   }
+
+  safeLifecycleLog({
+    log: options.log,
+    level: "info",
+    phase: "connectDatabase",
+    message: "Connected and verified multi-role PostgreSQL runtime pools",
+  });
 
   // 2. Instantiate Redis store and Express application strictly with verified role-separated DB pools
   let sessionStore: RedisSessionStore | undefined = options.sessionStore;
@@ -373,6 +557,7 @@ async function bootstrap(
       dbTimeoutMs: dbDisconnectTimeoutMs,
       redisTimeoutMs: redisDisconnectTimeoutMs,
       exitOnFailure,
+      log: options.log,
       onStartupRollback: options.onStartupRollback,
     });
   }
@@ -410,19 +595,23 @@ async function bootstrap(
       dbTimeoutMs: dbDisconnectTimeoutMs,
       redisTimeoutMs: redisDisconnectTimeoutMs,
       exitOnFailure,
+      log: options.log,
       onStartupRollback: options.onStartupRollback,
     });
   }
 
   const boundPort = (server.address() as { port?: number } | null)?.port ?? listenPort;
-  logger.info(
-    {
+  safeLifecycleLog({
+    log: options.log,
+    level: "info",
+    phase: "httpListen",
+    message: `Server listening on http://localhost:${boundPort}`,
+    metadata: () => ({
       port: boundPort,
       env: activeEnv.NODE_ENV,
       origins: activeEnv.CORS_ALLOWED_ORIGINS,
-    },
-    `Server listening on http://localhost:${boundPort}`
-  );
+    }),
+  });
 
   // 4. Idempotent bounded shutdown controller
   let shutdownPromise: Promise<ShutdownResult> | null = null;
@@ -470,10 +659,17 @@ async function bootstrap(
       const httpOutcome = await drainHttpServer(server, httpDrainTimeoutMs);
       if (httpOutcome.error) {
         errors.push(httpOutcome.error);
-        logger.error(
-          { err: httpOutcome.error.message, httpForced: httpOutcome.httpForced },
-          "HTTP server drain encountered an error during shutdown"
-        );
+        safeLifecycleLog({
+          log: options.log,
+          level: "error",
+          phase: "shutdown",
+          component: "http",
+          message: "HTTP server drain encountered an error during shutdown",
+          metadata: () => ({
+            err: httpOutcome.error!.message,
+            httpForced: httpOutcome.httpForced,
+          }),
+        });
       }
 
       // Always disconnect PostgreSQL runtime pools regardless of HTTP drain outcome
@@ -482,14 +678,17 @@ async function bootstrap(
         await disconnectDatabase(runtimeClients, { timeoutMs: dbDisconnectTimeoutMs });
         databaseClosed = true;
       } catch (dbErr) {
-        const msg = sanitizeUrlSecrets(
-          dbErr instanceof Error ? dbErr.message : String(dbErr)
-        );
+        const msg = extractSafeErrorMessage(dbErr);
         errors.push({ component: "postgres", message: msg });
-        logger.error(
-          { err: sanitizeErrorForLog(dbErr) },
-          "Error disconnecting PostgreSQL runtime pools during shutdown"
-        );
+        safeLifecycleLog({
+          log: options.log,
+          level: "error",
+          phase: "shutdown",
+          component: "postgres",
+          message: "Error disconnecting PostgreSQL runtime pools during shutdown",
+          componentError: dbErr,
+          metadata: () => ({ err: sanitizeErrorForLog(dbErr) }),
+        });
       }
 
       // Always close Redis (both injected sessionStore client and default singleton)
@@ -498,36 +697,46 @@ async function bootstrap(
         await closeSessionStoreResource(sessionStore, redisDisconnectTimeoutMs);
         redisClosed = true;
       } catch (redisErr) {
-        const msg = sanitizeUrlSecrets(
-          redisErr instanceof Error ? redisErr.message : String(redisErr)
-        );
+        const msg = extractSafeErrorMessage(redisErr);
         errors.push({ component: "redis", message: msg });
-        logger.error(
-          { err: sanitizeErrorForLog(redisErr) },
-          "Error disconnecting Redis during shutdown"
-        );
+        safeLifecycleLog({
+          log: options.log,
+          level: "error",
+          phase: "shutdown",
+          component: "redis",
+          message: "Error disconnecting Redis during shutdown",
+          componentError: redisErr,
+          metadata: () => ({ err: sanitizeErrorForLog(redisErr) }),
+        });
       }
 
       const ok = errors.length === 0 && trigger?.fatalError === undefined;
       const exitCode: 0 | 1 = ok ? 0 : 1;
 
       if (ok) {
-        logger.info(
-          { signal: trigger?.signal },
-          "Graceful shutdown concluded cleanly"
-        );
+        safeLifecycleLog({
+          log: options.log,
+          level: "info",
+          phase: "shutdown",
+          message: "Graceful shutdown concluded cleanly",
+          metadata: () => ({ signal: trigger?.signal }),
+        });
       } else {
-        logger.error(
-          {
+        safeLifecycleLog({
+          log: options.log,
+          level: "error",
+          phase: "shutdown",
+          message: "Shutdown completed with cleanup errors or fatal condition",
+          primaryError: trigger?.fatalError,
+          metadata: () => ({
             signal: trigger?.signal,
             exitCode,
             httpClosed: httpOutcome.httpClosed,
             databaseClosed,
             redisClosed,
             errorCount: errors.length,
-          },
-          "Shutdown completed with cleanup errors or fatal condition"
-        );
+          }),
+        });
       }
 
       return {
@@ -550,12 +759,21 @@ async function bootstrap(
       return;
     }
 
-    logger.info({ signal }, "Received termination signal. Commencing graceful shutdown...");
+    safeLifecycleLog({
+      log: options.log,
+      level: "info",
+      phase: "signalShutdown",
+      message: "Received termination signal. Commencing graceful shutdown...",
+      metadata: () => ({ signal }),
+    });
 
     const forceExitTimer = setTimeout(() => {
-      logger.error(
-        `Graceful shutdown timeout exceeded (${shutdownTimeoutMs}ms). Forcing termination.`
-      );
+      safeLifecycleLog({
+        log: options.log,
+        level: "error",
+        phase: "signalShutdown",
+        message: `Graceful shutdown timeout exceeded (${shutdownTimeoutMs}ms). Forcing termination.`,
+      });
       process.exit(1);
     }, shutdownTimeoutMs);
     forceExitTimer.unref();
@@ -567,10 +785,14 @@ async function bootstrap(
 
   let fatalHandled = false;
   async function handleFatalError(event: string, reason: unknown): Promise<void> {
-    logger.fatal(
-      { err: sanitizeErrorForLog(reason), event },
-      "Fatal runtime error detected; attempting bounded resource cleanup"
-    );
+    safeLifecycleLog({
+      log: options.log,
+      level: "fatal",
+      phase: "fatalError",
+      message: "Fatal runtime error detected; attempting bounded resource cleanup",
+      primaryError: reason,
+      metadata: () => ({ err: sanitizeErrorForLog(reason), event }),
+    });
 
     if (fatalHandled) {
       process.exit(1);
@@ -579,9 +801,12 @@ async function bootstrap(
     fatalHandled = true;
 
     const forceExitTimer = setTimeout(() => {
-      logger.error(
-        `Fatal cleanup timeout exceeded (${shutdownTimeoutMs}ms). Forcing exit.`
-      );
+      safeLifecycleLog({
+        log: options.log,
+        level: "error",
+        phase: "fatalError",
+        message: `Fatal cleanup timeout exceeded (${shutdownTimeoutMs}ms). Forcing exit.`,
+      });
       process.exit(1);
     }, shutdownTimeoutMs);
     forceExitTimer.unref();
@@ -612,7 +837,13 @@ async function bootstrap(
 // Execute bootstrap only when invoked directly
 if (require.main === module) {
   bootstrap().catch((err) => {
-    logger.fatal({ err: sanitizeErrorForLog(err) }, "Fatal error during server bootstrap");
+    safeLifecycleLog({
+      level: "fatal",
+      phase: "bootstrapCli",
+      message: "Fatal error during server bootstrap",
+      primaryError: err,
+      metadata: () => ({ err: sanitizeErrorForLog(err) }),
+    });
     process.exit(1);
   });
 }

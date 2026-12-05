@@ -59,12 +59,13 @@ export const logger = pino({
 });
 
 /**
- * Strips embedded credentials in PostgreSQL/Redis connection URLs, Bearer tokens,
+ * Strips embedded credentials in PostgreSQL/Redis/HTTP connection URLs, Bearer tokens,
  * raw JWTs, and secret key-value fields before logging.
  */
 export function sanitizeUrlSecrets(value: string): string {
   return value
     .replace(/((?:postgres(?:ql)?|rediss?):\/\/)[^\s"'`]+@/gi, "$1[REDACTED]@")
+    .replace(/(https?:\/\/)[^\s"'`/@:]+:[^\s"'`/@]+@/gi, "$1[REDACTED]@")
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_JWT]")
     .replace(
@@ -74,24 +75,63 @@ export function sanitizeUrlSecrets(value: string): string {
 }
 
 /**
+ * Safely extracts and scrubs an error message without allowing throwing getters
+ * or non-coercible error values to interrupt rollback or fallback reporting.
+ */
+export function extractSafeErrorMessage(err: unknown): string {
+  try {
+    const raw = err instanceof Error ? err.message : String(err);
+    return sanitizeUrlSecrets(typeof raw === "string" ? raw : String(raw));
+  } catch {
+    return "[Unreadable error message]";
+  }
+}
+
+/**
  * Extracts a safe, credential-free error summary for structured logging.
  */
 export function sanitizeErrorForLog(err: unknown): Record<string, unknown> {
   if (err instanceof Error) {
+    let safeName = "Error";
+    try {
+      safeName = sanitizeUrlSecrets(
+        typeof err.name === "string" ? err.name : String(err.name)
+      );
+    } catch {
+      safeName = "Error";
+    }
+
     const record: Record<string, unknown> = {
-      name: err.name,
-      message: sanitizeUrlSecrets(err.message),
+      name: safeName,
+      message: extractSafeErrorMessage(err),
     };
-    const maybeCode = (err as { code?: unknown }).code;
-    if (typeof maybeCode === "string" || typeof maybeCode === "number") {
-      record.code = maybeCode;
+
+    try {
+      const maybeCode = (err as { code?: unknown }).code;
+      if (typeof maybeCode === "string" || typeof maybeCode === "number") {
+        record.code =
+          typeof maybeCode === "string" ? sanitizeUrlSecrets(maybeCode) : maybeCode;
+      }
+    } catch {
+      // Ignore unreadable error.code getters during fault containment
     }
-    if (env.NODE_ENV !== "production" && err.stack) {
-      record.stack = sanitizeUrlSecrets(err.stack);
+
+    try {
+      if (
+        env.NODE_ENV !== "production" &&
+        typeof err.stack === "string" &&
+        err.stack.length > 0
+      ) {
+        record.stack = sanitizeUrlSecrets(err.stack);
+      }
+    } catch {
+      // Ignore unreadable error.stack getters during fault containment
     }
+
     return record;
   }
+
   return {
-    message: sanitizeUrlSecrets(String(err)),
+    message: extractSafeErrorMessage(err),
   };
 }

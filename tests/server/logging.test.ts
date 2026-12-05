@@ -9,7 +9,11 @@ import request from "supertest";
 import { Prisma } from "@prisma/client";
 import { requestIdMiddleware } from "../../src/server/middleware/request-id";
 import { createRequestLoggerMiddleware } from "../../src/server/middleware/request-logger";
-import { sanitizeUrlSecrets, sanitizeErrorForLog } from "../../src/config/logger";
+import {
+  extractSafeErrorMessage,
+  sanitizeUrlSecrets,
+  sanitizeErrorForLog,
+} from "../../src/config/logger";
 import { prisma, PRISMA_LOG_CONFIG } from "../../src/lib/db";
 
 describe("Pino Sensitive Data Redaction", () => {
@@ -212,5 +216,46 @@ describe("Pino Sensitive Data Redaction", () => {
     expect(sanitizedTokenMsg).not.toContain("SecretTok_888");
     expect(sanitizedTokenMsg).not.toContain("RedisPass_777");
     expect(sanitizedTokenMsg).not.toContain("SigValue_666");
+
+    const httpSinkMsg =
+      "Logger sink unreachable at https://ingest_user:LogSinkPass_555@logs.example.com/v1/events while keeping https://example.com/@traveler";
+    const sanitizedHttpSinkMsg = sanitizeUrlSecrets(httpSinkMsg);
+    expect(sanitizedHttpSinkMsg).toContain("https://[REDACTED]@logs.example.com/v1/events");
+    expect(sanitizedHttpSinkMsg).toContain("https://example.com/@traveler");
+    expect(sanitizedHttpSinkMsg).not.toContain("LogSinkPass_555");
+  });
+
+  it("extracts and sanitizes hostile or non-coercible error values without throwing", () => {
+    const throwingError = new Error("initial");
+    Object.defineProperty(throwingError, "name", {
+      get() {
+        throw new Error("throwing name getter");
+      },
+    });
+    Object.defineProperty(throwingError, "message", {
+      get() {
+        throw new Error("throwing message getter");
+      },
+    });
+    Object.defineProperty(throwingError, "stack", {
+      get() {
+        throw new Error("throwing stack getter");
+      },
+    });
+
+    expect(extractSafeErrorMessage(throwingError)).toBe("[Unreadable error message]");
+    expect(extractSafeErrorMessage(Symbol("symbol_reason"))).toBe("Symbol(symbol_reason)");
+    expect(
+      extractSafeErrorMessage({
+        toString() {
+          throw new Error("throwing toString");
+        },
+      })
+    ).toBe("[Unreadable error message]");
+    expect(extractSafeErrorMessage(Object.create(null))).toBe("[Unreadable error message]");
+
+    const sanitizedThrowing = sanitizeErrorForLog(throwingError);
+    expect(sanitizedThrowing.name).toBe("Error");
+    expect(sanitizedThrowing.message).toBe("[Unreadable error message]");
   });
 });
