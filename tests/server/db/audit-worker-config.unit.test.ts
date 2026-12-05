@@ -540,4 +540,188 @@ describe("Audit Worker Configuration, Identity Isolation & Pool Budget (TASK 02-
     expect(hasActiveAuditClient()).toBe(false);
     expect(isAuditConnectionInFlight()).toBe(false);
   });
+
+  it("unifies default/explicit disconnect promises and cancels in-progress connect deterministically across deferred races (TASK 02-B3-B-R2)", async () => {
+    const validAuditEnv = validProdApiEnv({
+      AUDIT_WORKER_ENABLED: "true",
+      DATABASE_AUDIT_URL: validProdAuditUrl(),
+    });
+    const validIdentity = async () => ({
+      currentUser: "audit_maintenance_login",
+      sessionUser: "audit_maintenance_login",
+      rolsuper: false,
+    });
+
+    const createDeferred = () => {
+      let resolve!: () => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    // Scenario 1: Default disconnect followed by explicit disconnect during deferred teardown -> 1 $disconnect() call
+    const deferredDisconnect1 = createDeferred();
+    const client1 = {
+      $connect: vi.fn().mockResolvedValue(undefined),
+      $disconnect: vi.fn(() => deferredDisconnect1.promise),
+    } as unknown as PrismaClient;
+    await connectAuditDatabase(validAuditEnv, {
+      clientFactory: () => client1,
+      identityExecutor: validIdentity,
+    });
+
+    let p1Resolved = false;
+    let p2Resolved = false;
+    const dDefaultFirst = disconnectAuditDatabase().then(() => {
+      p1Resolved = true;
+    });
+    const dExplicitSecond = disconnectAuditDatabase(client1).then(() => {
+      p2Resolved = true;
+    });
+
+    await Promise.resolve();
+    expect(client1.$disconnect).toHaveBeenCalledTimes(1);
+    expect(p1Resolved).toBe(false);
+    expect(p2Resolved).toBe(false);
+
+    deferredDisconnect1.resolve();
+    await Promise.all([dDefaultFirst, dExplicitSecond]);
+    expect(p1Resolved).toBe(true);
+    expect(p2Resolved).toBe(true);
+    expect(client1.$disconnect).toHaveBeenCalledTimes(1);
+
+    // Scenario 4: Repeated sequential disconnect calls on already-disconnected client invoke 0 extra $disconnect()
+    await disconnectAuditDatabase(client1);
+    await disconnectAuditDatabase(client1);
+    await disconnectAuditDatabase();
+    expect(client1.$disconnect).toHaveBeenCalledTimes(1);
+
+    // Scenario 2: Explicit disconnect followed by default disconnect during deferred teardown -> default waits cleanly
+    const deferredDisconnect2 = createDeferred();
+    const client2 = {
+      $connect: vi.fn().mockResolvedValue(undefined),
+      $disconnect: vi.fn(() => deferredDisconnect2.promise),
+    } as unknown as PrismaClient;
+    await connectAuditDatabase(validAuditEnv, {
+      clientFactory: () => client2,
+      identityExecutor: validIdentity,
+    });
+
+    let defaultWaitedResolved = false;
+    const dExplicitFirst = disconnectAuditDatabase(client2);
+    const dDefaultSecond = disconnectAuditDatabase().then(() => {
+      defaultWaitedResolved = true;
+    });
+
+    await Promise.resolve();
+    expect(client2.$disconnect).toHaveBeenCalledTimes(1);
+    expect(defaultWaitedResolved).toBe(false);
+
+    deferredDisconnect2.resolve();
+    await Promise.all([dExplicitFirst, dDefaultSecond]);
+    expect(defaultWaitedResolved).toBe(true);
+    expect(client2.$disconnect).toHaveBeenCalledTimes(1);
+
+    // Scenario 3: Two concurrent explicit disconnect calls on standalone client -> single $disconnect() & shared error propagation
+    const deferredExplicitErr = createDeferred();
+    const clientStandalone = {
+      $connect: vi.fn().mockResolvedValue(undefined),
+      $disconnect: vi.fn(() => deferredExplicitErr.promise),
+    } as unknown as PrismaClient;
+    const e1 = disconnectAuditDatabase(clientStandalone);
+    const e2 = disconnectAuditDatabase(clientStandalone);
+    expect(clientStandalone.$disconnect).toHaveBeenCalledTimes(1);
+    deferredExplicitErr.reject(new Error("explicit teardown fault"));
+    await expect(e1).rejects.toThrow(/explicit teardown fault/);
+    await expect(e2).rejects.toThrow(/explicit teardown fault/);
+    expect(clientStandalone.$disconnect).toHaveBeenCalledTimes(1);
+
+    // Scenario 5: Disconnect requested while $connect() is pending
+    const deferredConnectPending = createDeferred();
+    const pendingConnectClient = {
+      $connect: vi.fn(() => deferredConnectPending.promise),
+      $disconnect: vi.fn().mockResolvedValue(undefined),
+    } as unknown as PrismaClient;
+    const identitySpyDuringConnect = vi.fn(validIdentity);
+
+    const connectPendingPromise = connectAuditDatabase(validAuditEnv, {
+      clientFactory: () => pendingConnectClient,
+      identityExecutor: identitySpyDuringConnect,
+    });
+    expect(isAuditConnectionInFlight()).toBe(true);
+
+    let cancelConnectFinished = false;
+    const cancelDuringConnect = disconnectAuditDatabase().then(() => {
+      cancelConnectFinished = true;
+    });
+    await Promise.resolve();
+    expect(cancelConnectFinished).toBe(false);
+    expect(pendingConnectClient.$disconnect).not.toHaveBeenCalled();
+
+    deferredConnectPending.resolve();
+    await expect(connectPendingPromise).rejects.toThrow(/aborted by disconnectAuditDatabase/);
+    await cancelDuringConnect;
+    expect(cancelConnectFinished).toBe(true);
+    expect(identitySpyDuringConnect).not.toHaveBeenCalled();
+    expect(pendingConnectClient.$disconnect).toHaveBeenCalledTimes(1);
+    expect(hasActiveAuditClient()).toBe(false);
+    expect(isAuditConnectionInFlight()).toBe(false);
+
+    // Scenario 6: Disconnect requested while identity verification is pending
+    const deferredIdentity = createDeferred();
+    const pendingVerifyClient = {
+      $connect: vi.fn().mockResolvedValue(undefined),
+      $disconnect: vi.fn().mockResolvedValue(undefined),
+    } as unknown as PrismaClient;
+
+    const connectVerifyPromise = connectAuditDatabase(validAuditEnv, {
+      clientFactory: () => pendingVerifyClient,
+      identityExecutor: async () => {
+        await deferredIdentity.promise;
+        return validIdentity();
+      },
+    });
+
+    await Promise.resolve();
+    expect(pendingVerifyClient.$connect).toHaveBeenCalledTimes(1);
+    expect(isAuditConnectionInFlight()).toBe(true);
+
+    let cancelVerifyFinished = false;
+    const cancelDuringVerify = disconnectAuditDatabase().then(() => {
+      cancelVerifyFinished = true;
+    });
+    await Promise.resolve();
+    expect(cancelVerifyFinished).toBe(false);
+    expect(pendingVerifyClient.$disconnect).not.toHaveBeenCalled();
+
+    deferredIdentity.resolve();
+    await expect(connectVerifyPromise).rejects.toThrow(/aborted by disconnectAuditDatabase/);
+    await cancelDuringVerify;
+    expect(cancelVerifyFinished).toBe(true);
+    expect(pendingVerifyClient.$disconnect).toHaveBeenCalledTimes(1);
+    // Repeated explicit disconnect on that cleaned-up client does not call $disconnect again
+    await disconnectAuditDatabase(pendingVerifyClient);
+    expect(pendingVerifyClient.$disconnect).toHaveBeenCalledTimes(1);
+    expect(hasActiveAuditClient()).toBe(false);
+    expect(isAuditConnectionInFlight()).toBe(false);
+
+    // Scenario 9: Clean reconnect succeeds after settled cancellation/teardown
+    const freshClient = {
+      $connect: vi.fn().mockResolvedValue(undefined),
+      $disconnect: vi.fn().mockResolvedValue(undefined),
+    } as unknown as PrismaClient;
+    const reconnected = await connectAuditDatabase(validAuditEnv, {
+      clientFactory: () => freshClient,
+      identityExecutor: validIdentity,
+    });
+    expect(reconnected.auditPrisma).toBe(freshClient);
+    expect(hasActiveAuditClient()).toBe(true);
+    await disconnectAuditDatabase();
+    await disconnectAuditDatabase(freshClient);
+    expect(freshClient.$disconnect).toHaveBeenCalledTimes(1);
+    expect(hasActiveAuditClient()).toBe(false);
+  });
 });

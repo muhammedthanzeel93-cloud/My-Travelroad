@@ -189,10 +189,19 @@ export interface ConnectAuditDatabaseOptions extends ConnectDatabaseOptions {
   existingRuntimeIdentities?: Partial<Record<"app" | "auth" | "admin", string>>;
 }
 
+interface InFlightAuditConnectAttempt {
+  cancelled: boolean;
+  teardownPromise: Promise<void> | null;
+  cleanupError?: Error;
+  cancelTimeoutMs?: number;
+  settlementPromise: Promise<void>;
+}
+
 let activeAuditClient: ConnectedAuditClient | null = null;
-let isAuditConnectInFlight = false;
-let inFlightAuditDisconnect: Promise<void> | null = null;
-const inFlightExplicitAuditDisconnects = new WeakMap<PrismaClient, Promise<void>>();
+let inFlightAuditConnect: InFlightAuditConnectAttempt | null = null;
+let activeAuditDisconnectPromise: Promise<void> | null = null;
+const inFlightAuditDisconnects = new WeakMap<PrismaClient, Promise<void>>();
+const disconnectedAuditClients = new WeakSet<PrismaClient>();
 
 /**
  * Returns whether connectAuditDatabase() currently holds an active isolated audit client.
@@ -205,7 +214,7 @@ export function hasActiveAuditClient(): boolean {
  * Returns whether connectAuditDatabase() currently has a connection attempt in progress.
  */
 export function isAuditConnectionInFlight(): boolean {
-  return isAuditConnectInFlight;
+  return inFlightAuditConnect !== null;
 }
 
 /**
@@ -597,7 +606,13 @@ export async function disconnectDatabase(
  * (`audit_maintenance_login`), enforcing distinct client identity from app/auth/admin singletons
  * and active runtime pools, preventing duplicate sequential/concurrent connections, verifying
  * server-side `current_user`, `session_user`, and `rolsuper`, and cleaning up deterministically
- * if connection or verification fails without leaving stale in-progress state.
+ * if connection, verification, or shutdown cancellation fails without leaving stale state.
+ *
+ * Lifecycle Shutdown Policy:
+ * If `disconnectAuditDatabase()` is requested while `connectAuditDatabase()` is still pending
+ * (`$connect()` or identity verification), `disconnectAuditDatabase()` cancels the attempt and
+ * awaits its settlement + single-shot `$disconnect()` cleanup so shutdown never silently returns
+ * before a subsequent connection becomes active.
  */
 export async function connectAuditDatabase(
   sourceEnv: Record<string, string | undefined> = process.env,
@@ -608,18 +623,28 @@ export async function connectAuditDatabase(
       "AUDIT DATABASE LIFECYCLE ERROR: An active audit database client is already connected. Disconnect it cleanly before reconnecting."
     );
   }
-  if (isAuditConnectInFlight) {
+  if (inFlightAuditConnect !== null) {
     throw new DatabaseConfigurationError(
       "AUDIT DATABASE LIFECYCLE ERROR: An audit database connection attempt is already in progress."
     );
   }
-  if (inFlightAuditDisconnect !== null) {
+  if (activeAuditDisconnectPromise !== null) {
     throw new DatabaseConfigurationError(
       "AUDIT DATABASE LIFECYCLE ERROR: An audit database disconnect operation is currently in progress."
     );
   }
 
-  isAuditConnectInFlight = true;
+  let resolveSettlement!: () => void;
+  const settlementPromise = new Promise<void>((resolve) => {
+    resolveSettlement = resolve;
+  });
+  const attempt: InFlightAuditConnectAttempt = {
+    cancelled: false,
+    teardownPromise: null,
+    settlementPromise,
+  };
+  inFlightAuditConnect = attempt;
+
   let auditClient: PrismaClient | null = null;
   let disconnectAuditOnError = false;
   try {
@@ -660,8 +685,23 @@ export async function connectAuditDatabase(
       );
     }
 
+    if (attempt.cancelled) {
+      throw new DatabaseConfigurationError(
+        "AUDIT DATABASE LIFECYCLE ERROR: Audit database connection was aborted by disconnectAuditDatabase()."
+      );
+    }
+
     disconnectAuditOnError = true;
     await auditClient.$connect();
+
+    if (attempt.cancelled) {
+      throw new DatabaseConfigurationError(
+        "AUDIT DATABASE LIFECYCLE ERROR: Audit database connection was aborted by disconnectAuditDatabase()."
+      );
+    }
+
+    disconnectedAuditClients.delete(auditClient);
+
     const identity = await verifyConnectedRuntimeRoleIdentity(
       auditClient,
       "audit",
@@ -669,6 +709,12 @@ export async function connectAuditDatabase(
       prefix,
       executor
     );
+
+    if (attempt.cancelled) {
+      throw new DatabaseConfigurationError(
+        "AUDIT DATABASE LIFECYCLE ERROR: Audit database connection was aborted by disconnectAuditDatabase()."
+      );
+    }
 
     const siblingIdentities = [
       activeRuntimeClients?.identities.app.currentUser,
@@ -693,7 +739,14 @@ export async function connectAuditDatabase(
     return connected;
   } catch (err) {
     if (auditClient && disconnectAuditOnError) {
-      await disconnectUniqueClients([auditClient]);
+      try {
+        await disconnectAuditClientOnce(auditClient, attempt.cancelTimeoutMs);
+      } catch (disconnectErr) {
+        attempt.cleanupError =
+          disconnectErr instanceof Error
+            ? disconnectErr
+            : new Error(sanitizeUrlSecrets(String(disconnectErr)));
+      }
     }
     if (err instanceof DatabaseConfigurationError) {
       throw new DatabaseConfigurationError(sanitizeUrlSecrets(err.message));
@@ -703,73 +756,116 @@ export async function connectAuditDatabase(
       `AUDIT DATABASE STARTUP VERIFICATION FAILED: ${sanitizeUrlSecrets(rawMsg)}`
     );
   } finally {
-    isAuditConnectInFlight = false;
+    if (inFlightAuditConnect === attempt) {
+      inFlightAuditConnect = null;
+    }
+    resolveSettlement();
   }
 }
 
-async function performAuditClientDisconnect(
+function disconnectAuditClientOnce(
   target: PrismaClient,
   timeoutMs?: number
 ): Promise<void> {
-  const disconnectErrors = await disconnectUniqueClients([target], timeoutMs);
-  if (disconnectErrors.length > 0) {
-    throw new Error(
-      `Audit PostgreSQL disconnect failed (${disconnectErrors.length} error(s)): ${disconnectErrors.join("; ")}`
-    );
+  const existingInFlight = inFlightAuditDisconnects.get(target);
+  if (existingInFlight) {
+    return existingInFlight;
   }
+  if (disconnectedAuditClients.has(target)) {
+    return Promise.resolve();
+  }
+
+  const disconnectPromise = (async () => {
+    const disconnectErrors = await disconnectUniqueClients([target], timeoutMs);
+    if (disconnectErrors.length > 0) {
+      throw new Error(
+        `Audit PostgreSQL disconnect failed (${disconnectErrors.length} error(s)): ${disconnectErrors.join("; ")}`
+      );
+    }
+    disconnectedAuditClients.add(target);
+  })().finally(() => {
+    if (inFlightAuditDisconnects.get(target) === disconnectPromise) {
+      inFlightAuditDisconnects.delete(target);
+    }
+  });
+
+  inFlightAuditDisconnects.set(target, disconnectPromise);
+  return disconnectPromise;
 }
 
 /**
  * Gracefully disconnects an active or explicit Audit Maintenance Worker PrismaClient strictly once,
- * coalescing concurrent teardown calls and resetting lifecycle state cleanly.
+ * sharing a single per-client teardown promise across overlapping default and explicit callers,
+ * and cancelling + awaiting cleanup if a `connectAuditDatabase()` attempt is currently in progress.
  */
 export async function disconnectAuditDatabase(
   explicitClient?: PrismaClient,
   options: DisconnectDatabaseOptions = {}
 ): Promise<void> {
-  const matchesActive =
+  if (
     explicitClient === undefined ||
     (activeAuditClient !== null &&
-      Object.is(explicitClient, activeAuditClient.auditPrisma));
-
-  if (matchesActive) {
-    if (inFlightAuditDisconnect !== null) {
-      return inFlightAuditDisconnect;
+      Object.is(explicitClient, activeAuditClient.auditPrisma))
+  ) {
+    if (activeAuditClient !== null) {
+      const target = activeAuditClient.auditPrisma;
+      activeAuditClient = null;
+      const activeTeardown = disconnectAuditClientOnce(
+        target,
+        options.timeoutMs
+      ).finally(() => {
+        if (activeAuditDisconnectPromise === activeTeardown) {
+          activeAuditDisconnectPromise = null;
+        }
+      });
+      activeAuditDisconnectPromise = activeTeardown;
+      return activeTeardown;
     }
-    const target = activeAuditClient?.auditPrisma;
-    activeAuditClient = null;
-    if (!target) {
+
+    if (activeAuditDisconnectPromise !== null) {
+      return activeAuditDisconnectPromise;
+    }
+
+    if (explicitClient === undefined && inFlightAuditConnect !== null) {
+      const pendingAttempt = inFlightAuditConnect;
+      pendingAttempt.cancelled = true;
+      if (
+        options.timeoutMs !== undefined &&
+        (pendingAttempt.cancelTimeoutMs === undefined ||
+          options.timeoutMs < pendingAttempt.cancelTimeoutMs)
+      ) {
+        pendingAttempt.cancelTimeoutMs = options.timeoutMs;
+      }
+
+      if (pendingAttempt.teardownPromise !== null) {
+        return pendingAttempt.teardownPromise;
+      }
+
+      const cancelTeardownPromise = (async () => {
+        await pendingAttempt.settlementPromise;
+        if (pendingAttempt.cleanupError) {
+          throw pendingAttempt.cleanupError;
+        }
+        if (activeAuditDisconnectPromise !== null) {
+          await activeAuditDisconnectPromise;
+        } else if (activeAuditClient !== null) {
+          await disconnectAuditDatabase(undefined, options);
+        }
+      })().finally(() => {
+        if (pendingAttempt.teardownPromise === cancelTeardownPromise) {
+          pendingAttempt.teardownPromise = null;
+        }
+      });
+      pendingAttempt.teardownPromise = cancelTeardownPromise;
+      return cancelTeardownPromise;
+    }
+
+    if (explicitClient === undefined) {
       return;
     }
-
-    const activeDisconnectPromise = performAuditClientDisconnect(
-      target,
-      options.timeoutMs
-    ).finally(() => {
-      if (inFlightAuditDisconnect === activeDisconnectPromise) {
-        inFlightAuditDisconnect = null;
-      }
-    });
-    inFlightAuditDisconnect = activeDisconnectPromise;
-    return activeDisconnectPromise;
   }
 
-  const existingExplicitDisconnect =
-    inFlightExplicitAuditDisconnects.get(explicitClient);
-  if (existingExplicitDisconnect) {
-    return existingExplicitDisconnect;
-  }
-
-  const explicitDisconnectPromise = performAuditClientDisconnect(
-    explicitClient,
-    options.timeoutMs
-  ).finally(() => {
-    if (inFlightExplicitAuditDisconnects.get(explicitClient) === explicitDisconnectPromise) {
-      inFlightExplicitAuditDisconnects.delete(explicitClient);
-    }
-  });
-  inFlightExplicitAuditDisconnects.set(explicitClient, explicitDisconnectPromise);
-  return explicitDisconnectPromise;
+  return disconnectAuditClientOnce(explicitClient, options.timeoutMs);
 }
 
 export interface DatabaseHealthCheckOptions {
