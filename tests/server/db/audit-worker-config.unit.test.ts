@@ -30,6 +30,7 @@ import {
   validateRuntimeStartupPostgresEnvironment,
 } from "../../../src/config/postgres-url";
 import {
+  DatabaseConfigurationError,
   adminPrisma,
   assertAuditWorkerPostgresConfigured,
   authPrisma,
@@ -1144,5 +1145,144 @@ describe("Audit Worker Configuration, Identity Isolation & Pool Budget (TASK 02-
       process.off("unhandledRejection", onUnhandled);
     }
     expect(unhandledRejections).toHaveLength(0);
+  });
+
+  it("rejects reuse of a failed audit PrismaClient before $connect(), preserves sanitized failure state, permits clean reuse and fresh clients (TASK 02-B3-B-R4)", async () => {
+    const validAuditEnv = validProdApiEnv({
+      AUDIT_WORKER_ENABLED: "true",
+      DATABASE_AUDIT_URL: validProdAuditUrl(),
+    });
+    const validIdentity = async () => ({
+      currentUser: "audit_maintenance_login",
+      sessionUser: "audit_maintenance_login",
+      rolsuper: false,
+    });
+
+    const logSpy = vi.spyOn(logger, "error").mockImplementation(() => undefined as never);
+    try {
+      // 1. Connect failedClient cleanly, then fail its teardown with embedded credentials
+      const failedClient = {
+        $connect: vi.fn().mockResolvedValue(undefined),
+        $disconnect: vi
+          .fn()
+          .mockRejectedValueOnce(
+            new Error(
+              `forced disconnect failure postgresql://audit_maintenance_login:${TEST_SECRET}@db.example.com:6543/prod`
+            )
+          ),
+      } as unknown as PrismaClient;
+
+      await connectAuditDatabase(validAuditEnv, {
+        clientFactory: () => failedClient,
+        identityExecutor: validIdentity,
+      });
+      expect(failedClient.$connect).toHaveBeenCalledTimes(1);
+
+      await expect(disconnectAuditDatabase()).rejects.toThrow(
+        /forced disconnect failure postgresql:\/\/\[REDACTED\]@db\.example\.com:6543\/prod/
+      );
+      expect(failedClient.$disconnect).toHaveBeenCalledTimes(1);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(isAuditConnectionInFlight()).toBe(false);
+      expect(isAuditDisconnectInFlight()).toBe(false);
+
+      // 2. Attempting to reuse failedClient must fail with DatabaseConfigurationError BEFORE $connect()
+      let reuseErr: unknown;
+      try {
+        await connectAuditDatabase(validAuditEnv, {
+          clientFactory: () => failedClient,
+          identityExecutor: validIdentity,
+        });
+      } catch (err) {
+        reuseErr = err;
+      }
+
+      expect(reuseErr).toBeInstanceOf(DatabaseConfigurationError);
+      const reuseMsg = (reuseErr as Error).message;
+      expect(reuseMsg).toMatch(/Cannot reuse an audit database client whose previous disconnect failed/);
+      expect(reuseMsg).toMatch(/forced disconnect failure postgresql:\/\/\[REDACTED\]@db\.example\.com:6543\/prod/);
+      expect(reuseMsg).not.toContain(TEST_SECRET);
+      expect(failedClient.$connect).toHaveBeenCalledTimes(1);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(isAuditConnectionInFlight()).toBe(false);
+
+      // 3. Terminal failure state must still be preserved (not cleared/overwritten) on repeated reuse & disconnect calls
+      await expect(
+        connectAuditDatabase(validAuditEnv, {
+          clientFactory: () => failedClient,
+          identityExecutor: validIdentity,
+        })
+      ).rejects.toThrow(/Cannot reuse an audit database client whose previous disconnect failed/);
+      expect(failedClient.$connect).toHaveBeenCalledTimes(1);
+
+      await expect(disconnectAuditDatabase(failedClient)).rejects.toThrow(
+        /forced disconnect failure postgresql:\/\/\[REDACTED\]@db\.example\.com:6543\/prod/
+      );
+      expect(failedClient.$disconnect).toHaveBeenCalledTimes(1);
+
+      // 4. Fresh PrismaClient connects and disconnects cleanly after failedClient settled
+      const freshClient = {
+        $connect: vi.fn().mockResolvedValue(undefined),
+        $disconnect: vi.fn().mockResolvedValue(undefined),
+      } as unknown as PrismaClient;
+
+      const freshConnected = await connectAuditDatabase(validAuditEnv, {
+        clientFactory: () => freshClient,
+        identityExecutor: validIdentity,
+      });
+      expect(freshConnected.auditPrisma).toBe(freshClient);
+      expect(freshClient.$connect).toHaveBeenCalledTimes(1);
+      expect(hasActiveAuditClient()).toBe(true);
+      await disconnectAuditDatabase();
+      expect(freshClient.$disconnect).toHaveBeenCalledTimes(1);
+
+      // 5. Successfully disconnected client retains reuse behavior (and cleans up if aborted on reconnect)
+      const reusableClient = {
+        $connect: vi.fn().mockResolvedValue(undefined),
+        $disconnect: vi.fn().mockResolvedValue(undefined),
+      } as unknown as PrismaClient;
+
+      await connectAuditDatabase(validAuditEnv, {
+        clientFactory: () => reusableClient,
+        identityExecutor: validIdentity,
+      });
+      await disconnectAuditDatabase();
+      expect(reusableClient.$connect).toHaveBeenCalledTimes(1);
+      expect(reusableClient.$disconnect).toHaveBeenCalledTimes(1);
+
+      const secondConnection = await connectAuditDatabase(validAuditEnv, {
+        clientFactory: () => reusableClient,
+        identityExecutor: validIdentity,
+      });
+      expect(secondConnection.auditPrisma).toBe(reusableClient);
+      expect(reusableClient.$connect).toHaveBeenCalledTimes(2);
+      await disconnectAuditDatabase();
+      expect(reusableClient.$disconnect).toHaveBeenCalledTimes(2);
+
+      // 6. Client with pending explicit teardown is also rejected before $connect() if returned by clientFactory
+      let resolvePendingExplicit!: () => void;
+      const pendingExplicitDisconnect = new Promise<void>((resolve) => {
+        resolvePendingExplicit = resolve;
+      });
+      const pendingClient = {
+        $connect: vi.fn().mockResolvedValue(undefined),
+        $disconnect: vi.fn(() => pendingExplicitDisconnect),
+      } as unknown as PrismaClient;
+
+      const teardownPromise = disconnectAuditDatabase(pendingClient);
+      await expect(
+        connectAuditDatabase(validAuditEnv, {
+          clientFactory: () => pendingClient,
+          identityExecutor: validIdentity,
+        })
+      ).rejects.toThrow(/disconnect is currently in progress/);
+      expect(pendingClient.$connect).not.toHaveBeenCalled();
+
+      resolvePendingExplicit();
+      await teardownPromise;
+      expect(pendingClient.$disconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 });

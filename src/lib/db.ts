@@ -731,7 +731,6 @@ export async function connectAuditDatabase(
     const executor = options.identityExecutor ?? queryPostgresRoleIdentity;
 
     auditClient = makeClient(auditUrl);
-    attempt.auditClient = auditClient;
 
     assertNotDefaultSingleton(auditClient, "auditPrisma", "audit maintenance worker");
 
@@ -752,16 +751,29 @@ export async function connectAuditDatabase(
       );
     }
 
-    if (auditClientDisconnectStates.get(auditClient)?.status === "pending") {
+    const clientDisconnectState = auditClientDisconnectStates.get(auditClient);
+    if (clientDisconnectState?.status === "pending") {
       throw new DatabaseConfigurationError(
         "AUDIT DATABASE LIFECYCLE ERROR: Audit database client disconnect is currently in progress."
       );
     }
+    if (clientDisconnectState?.status === "failed") {
+      const sanitizedReason = sanitizeUrlSecrets(clientDisconnectState.error.message);
+      throw new DatabaseConfigurationError(
+        `AUDIT DATABASE LIFECYCLE ERROR: Cannot reuse an audit database client whose previous disconnect failed (${sanitizedReason}). Create a fresh client instance.`
+      );
+    }
+
+    attempt.auditClient = auditClient;
 
     if (attempt.cancelled) {
       throw new DatabaseConfigurationError(
         "AUDIT DATABASE LIFECYCLE ERROR: Audit database connection was aborted by disconnectAuditDatabase()."
       );
+    }
+
+    if (clientDisconnectState?.status === "disconnected") {
+      auditClientDisconnectStates.delete(auditClient);
     }
 
     disconnectAuditOnError = true;
@@ -771,10 +783,6 @@ export async function connectAuditDatabase(
       throw new DatabaseConfigurationError(
         "AUDIT DATABASE LIFECYCLE ERROR: Audit database connection was aborted by disconnectAuditDatabase()."
       );
-    }
-
-    if (auditClientDisconnectStates.get(auditClient)?.status === "disconnected") {
-      auditClientDisconnectStates.delete(auditClient);
     }
 
     const identity = await verifyConnectedRuntimeRoleIdentity(
