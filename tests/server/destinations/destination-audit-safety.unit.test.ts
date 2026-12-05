@@ -21,6 +21,8 @@ import {
   DestinationService,
   MAX_AUDIT_USER_AGENT_LENGTH,
   computeAuditRetentionExpiresAt,
+  isSensitiveAuditSnapshotKey,
+  normalizeAuditSnapshotKey,
   sanitizeAuditContextNotes,
   sanitizeAuditIpAddress,
   sanitizeAuditStateSnapshot,
@@ -236,5 +238,179 @@ describe("Audit Retention & Ingestion Safety (TASK 02-B3-B)", () => {
     } finally {
       logSpy.mockRestore();
     }
+  });
+
+  it("redacts normalized camelCase, snake_case, mixed-case, nested, and array-embedded secret keys while preserving ordinary destination fields (F1)", async () => {
+    expect(normalizeAuditSnapshotKey("Client-Secret_Key")).toBe("clientsecretkey");
+    expect(isSensitiveAuditSnapshotKey("password_hash")).toBe(true);
+    expect(isSensitiveAuditSnapshotKey("publicationStatus")).toBe(false);
+
+    const payload = {
+      // Ordinary non-sensitive destination fields MUST remain intact
+      id: "22222222-2222-4000-8000-000000000001",
+      slug: "adyanpara-cascades",
+      title: "Adyanpara Cascades",
+      shortDescription: "Scenic forest waterfall",
+      primaryCategoryId: "cat-1",
+      publicationStatus: "published",
+      featuredRank: 1,
+      entryFeePolicy: "free",
+      isRestricted: false,
+      keyHighlights: ["waterfall", "trekking"],
+      website: "https://example.com/@traveler",
+      // Sensitive keys across camelCase, snake_case, hyphenated, and UPPER_CASE forms
+      password: "VAL_password_01",
+      passwordHash: "VAL_passwordHash_02",
+      password_hash: "VAL_password_hash_03",
+      PASS_WORD: "VAL_PASS_WORD_04",
+      secret: "VAL_secret_05",
+      secretKey: "VAL_secretKey_06",
+      clientSecret: "VAL_clientSecret_07",
+      client_secret: "VAL_client_secret_08",
+      apiKey: "VAL_apiKey_09",
+      api_key: "VAL_api_key_10",
+      accessToken: "VAL_accessToken_11",
+      access_token: "VAL_access_token_12",
+      refreshToken: "VAL_refreshToken_13",
+      refresh_token: "VAL_refresh_token_14",
+      idToken: "VAL_idToken_15",
+      sessionToken: "VAL_sessionToken_16",
+      privateKey: "VAL_privateKey_17",
+      private_key: "VAL_private_key_18",
+      authorization: "VAL_authorization_19",
+      authorizationToken: "VAL_authorizationToken_20",
+      cookie: "VAL_cookie_21",
+      setCookie: "VAL_setCookie_22",
+      credentials: "VAL_credentials_23",
+      jwtSecret: "VAL_jwtSecret_24",
+      JWT_SECRET: "VAL_JWT_SECRET_25",
+      databaseUrl: "VAL_databaseUrl_26",
+      DATABASE_AUDIT_URL: "VAL_DATABASE_AUDIT_URL_27",
+      redis_url: "VAL_redis_url_28",
+      // Nested object variants
+      nestedConfig: {
+        Mixed_Client_Secret: "VAL_nested_client_secret",
+        Database_Url: "VAL_nested_db_url",
+        RedisUrl: "VAL_nested_redis_url",
+        Set_Cookie: "VAL_nested_set_cookie",
+        locality: "Nilambur",
+      },
+      // Array containing objects + deeper arrays
+      attachments: [
+        {
+          fileName: "map.pdf",
+          private_key: "VAL_array_private_key",
+          Authorization_Token: "VAL_array_auth_token",
+          session_token: "VAL_array_session_token",
+          tags: [{ Id_Token: "VAL_deep_id_token", label: "verified" }],
+        },
+      ],
+    };
+
+    const sanitized = sanitizeAuditStateSnapshot(payload)!;
+    const serialized = JSON.stringify(sanitized);
+
+    // Every single VAL_* secret marker MUST be stripped
+    expect(serialized).not.toContain("VAL_");
+
+    // Verify top-level, nested, and array elements are "[REDACTED]"
+    expect(sanitized.password).toBe("[REDACTED]");
+    expect(sanitized.passwordHash).toBe("[REDACTED]");
+    expect(sanitized.password_hash).toBe("[REDACTED]");
+    expect(sanitized.clientSecret).toBe("[REDACTED]");
+    expect(sanitized.client_secret).toBe("[REDACTED]");
+    expect(sanitized.apiKey).toBe("[REDACTED]");
+    expect(sanitized.api_key).toBe("[REDACTED]");
+    expect(sanitized.accessToken).toBe("[REDACTED]");
+    expect(sanitized.access_token).toBe("[REDACTED]");
+    expect(sanitized.refreshToken).toBe("[REDACTED]");
+    expect(sanitized.refresh_token).toBe("[REDACTED]");
+    expect(sanitized.idToken).toBe("[REDACTED]");
+    expect(sanitized.sessionToken).toBe("[REDACTED]");
+    expect(sanitized.privateKey).toBe("[REDACTED]");
+    expect(sanitized.private_key).toBe("[REDACTED]");
+    expect(sanitized.authorization).toBe("[REDACTED]");
+    expect(sanitized.authorizationToken).toBe("[REDACTED]");
+    expect(sanitized.cookie).toBe("[REDACTED]");
+    expect(sanitized.setCookie).toBe("[REDACTED]");
+    expect(sanitized.credentials).toBe("[REDACTED]");
+    expect(sanitized.jwtSecret).toBe("[REDACTED]");
+    expect(sanitized.JWT_SECRET).toBe("[REDACTED]");
+    expect(sanitized.databaseUrl).toBe("[REDACTED]");
+    expect(sanitized.DATABASE_AUDIT_URL).toBe("[REDACTED]");
+    expect(sanitized.redis_url).toBe("[REDACTED]");
+
+    expect(sanitized.nestedConfig).toEqual({
+      Mixed_Client_Secret: "[REDACTED]",
+      Database_Url: "[REDACTED]",
+      RedisUrl: "[REDACTED]",
+      Set_Cookie: "[REDACTED]",
+      locality: "Nilambur",
+    });
+
+    expect(sanitized.attachments).toEqual([
+      {
+        fileName: "map.pdf",
+        private_key: "[REDACTED]",
+        Authorization_Token: "[REDACTED]",
+        session_token: "[REDACTED]",
+        tags: [{ Id_Token: "[REDACTED]", label: "verified" }],
+      },
+    ]);
+
+    // Verify ordinary non-sensitive destination fields remain intact
+    expect(sanitized.title).toBe("Adyanpara Cascades");
+    expect(sanitized.shortDescription).toBe("Scenic forest waterfall");
+    expect(sanitized.publicationStatus).toBe("published");
+    expect(sanitized.featuredRank).toBe(1);
+    expect(sanitized.entryFeePolicy).toBe("free");
+    expect(sanitized.isRestricted).toBe(false);
+    expect(sanitized.keyHighlights).toEqual(["waterfall", "trekking"]);
+    expect(sanitized.website).toBe("https://example.com/@traveler");
+
+    // Circular objects fail safely without throwing
+    const circular: Record<string, unknown> = { secret_key: "VAL_cyclic_secret" };
+    circular.self = circular;
+    const cyclicSanitized = sanitizeAuditStateSnapshot(circular)!;
+    expect(cyclicSanitized.secret_key).toBe("[REDACTED]");
+    expect(cyclicSanitized.self).toBe("[Circular]");
+
+    // Verify end-to-end recordAuditLog() writes sanitized previous/new state JSON before PostgreSQL insertion
+    const capturedRawCalls: Array<{ values: unknown[] }> = [];
+    const mockTx = {
+      auditLog: {
+        create: vi.fn().mockResolvedValue({
+          id: "33333333-3333-4000-8000-000000000001",
+        }),
+      },
+      $executeRaw: vi.fn(async (_strings: TemplateStringsArray, ...values: unknown[]) => {
+        capturedRawCalls.push({ values });
+        return 1;
+      }),
+    };
+    const mockPrisma = { $transaction: vi.fn() } as unknown as PrismaClient;
+    const service = new DestinationService(mockPrisma);
+    await (service as unknown as {
+      recordAuditLog: (tx: typeof mockTx, params: Record<string, unknown>) => Promise<void>;
+    }).recordAuditLog(mockTx, {
+      actor: TEST_ACTOR,
+      action: "destination.update",
+      entityType: "destination",
+      entityId: "22222222-2222-4000-8000-000000000001",
+      previousState: { title: "Before", client_secret: "RAW_TX_SECRET_A" },
+      newState: {
+        title: "After",
+        nested: [{ password_hash: "RAW_TX_HASH_B", api_key: "RAW_TX_KEY_C" }],
+      },
+    });
+
+    const prevJson = String(capturedRawCalls[0].values[4]);
+    const newJson = String(capturedRawCalls[0].values[5]);
+    expect(prevJson).not.toContain("RAW_TX_SECRET_A");
+    expect(prevJson).toContain("[REDACTED]");
+    expect(prevJson).toContain("Before");
+    expect(newJson).not.toContain("RAW_TX_HASH_B");
+    expect(newJson).not.toContain("RAW_TX_KEY_C");
+    expect(newJson).toContain("After");
   });
 });

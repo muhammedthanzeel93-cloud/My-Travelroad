@@ -41,8 +41,86 @@ import { ErrorCode } from "../errors/error-codes";
 export const MAX_AUDIT_USER_AGENT_LENGTH = 512;
 export const MAX_AUDIT_CONTEXT_NOTES_LENGTH = 2000;
 const MAX_AUDIT_IP_LENGTH = 45;
-const SENSITIVE_AUDIT_SNAPSHOT_KEY_REGEX =
-  /^(?:password|passwordhash|pass|pwd|secret|token|refreshtoken|accesstoken|credentials|authorization|cookie|set-cookie|databaseurl|databaseauthurl|databaseadminurl|databaseauditurl|auditurl|directurl|redisurl|database_url|database_auth_url|database_admin_url|database_audit_url|direct_url|redis_url|jwt_secret)$/i;
+
+const NORMALIZED_SENSITIVE_AUDIT_SNAPSHOT_KEYS = new Set([
+  "password",
+  "passwordhash",
+  "pass",
+  "pwd",
+  "passphrase",
+  "secret",
+  "secretkey",
+  "clientsecret",
+  "jwtsecret",
+  "signingsecret",
+  "apikey",
+  "privatekey",
+  "token",
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "sessiontoken",
+  "authorizationtoken",
+  "csrftoken",
+  "authorization",
+  "authheader",
+  "cookie",
+  "setcookie",
+  "credentials",
+  "credential",
+  "databaseurl",
+  "databaseauthurl",
+  "databaseadminurl",
+  "databaseauditurl",
+  "auditurl",
+  "authurl",
+  "adminurl",
+  "directurl",
+  "redisurl",
+  "connectionstring",
+]);
+
+const SENSITIVE_AUDIT_SNAPSHOT_KEY_SUFFIXES = [
+  "password",
+  "passwordhash",
+  "passphrase",
+  "secret",
+  "secretkey",
+  "apikey",
+  "privatekey",
+  "token",
+  "credentials",
+  "credential",
+  "cookie",
+  "databaseurl",
+  "redisurl",
+  "connectionstring",
+] as const;
+
+/**
+ * Normalizes a snapshot property key by lowercasing and removing non-alphanumeric separators
+ * so camelCase, snake_case, kebab-case, and mixed-case variants match uniformly.
+ */
+export function normalizeAuditSnapshotKey(key: string): string {
+  return key.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+/**
+ * Returns true when a snapshot property name denotes credentials, tokens, secrets,
+ * cookies, authorization headers, or database/Redis connection strings.
+ */
+export function isSensitiveAuditSnapshotKey(key: string): boolean {
+  const normalized = normalizeAuditSnapshotKey(key);
+  if (!normalized) {
+    return false;
+  }
+  if (NORMALIZED_SENSITIVE_AUDIT_SNAPSHOT_KEYS.has(normalized)) {
+    return true;
+  }
+  return SENSITIVE_AUDIT_SNAPSHOT_KEY_SUFFIXES.some((suffix) =>
+    normalized.endsWith(suffix)
+  );
+}
 
 /**
  * Validates an incoming client IP address via Node's `net.isIP()` before PostgreSQL `::inet` casting.
@@ -95,7 +173,11 @@ export function sanitizeAuditContextNotes(rawNotes: unknown): string | null {
   return sanitizeBoundedAuditText(rawNotes, MAX_AUDIT_CONTEXT_NOTES_LENGTH);
 }
 
-function sanitizeSnapshotValue(value: unknown, depth: number): unknown {
+function sanitizeSnapshotValue(
+  value: unknown,
+  depth: number,
+  seen: WeakSet<object>
+): unknown {
   if (depth > 6) {
     return "[Truncated]";
   }
@@ -103,17 +185,30 @@ function sanitizeSnapshotValue(value: unknown, depth: number): unknown {
     return sanitizeUrlSecrets(value);
   }
   if (Array.isArray(value)) {
-    return value.map((item) => sanitizeSnapshotValue(item, depth + 1));
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
+    const sanitizedArray = value.map((item) =>
+      sanitizeSnapshotValue(item, depth + 1, seen)
+    );
+    seen.delete(value);
+    return sanitizedArray;
   }
   if (value && typeof value === "object" && !(value instanceof Date)) {
+    if (seen.has(value)) {
+      return "[Circular]";
+    }
+    seen.add(value);
     const out: Record<string, unknown> = {};
     for (const [key, entryVal] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_AUDIT_SNAPSHOT_KEY_REGEX.test(key)) {
+      if (isSensitiveAuditSnapshotKey(key)) {
         out[key] = "[REDACTED]";
       } else {
-        out[key] = sanitizeSnapshotValue(entryVal, depth + 1);
+        out[key] = sanitizeSnapshotValue(entryVal, depth + 1, seen);
       }
     }
+    seen.delete(value);
     return out;
   }
   return value;
@@ -128,7 +223,10 @@ export function sanitizeAuditStateSnapshot(
   if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
     return null;
   }
-  return sanitizeSnapshotValue(snapshot, 0) as Record<string, unknown>;
+  return sanitizeSnapshotValue(snapshot, 0, new WeakSet<object>()) as Record<
+    string,
+    unknown
+  >;
 }
 
 /**

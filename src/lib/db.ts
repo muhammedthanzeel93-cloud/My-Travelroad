@@ -190,12 +190,22 @@ export interface ConnectAuditDatabaseOptions extends ConnectDatabaseOptions {
 }
 
 let activeAuditClient: ConnectedAuditClient | null = null;
+let isAuditConnectInFlight = false;
+let inFlightAuditDisconnect: Promise<void> | null = null;
+const inFlightExplicitAuditDisconnects = new WeakMap<PrismaClient, Promise<void>>();
 
 /**
  * Returns whether connectAuditDatabase() currently holds an active isolated audit client.
  */
 export function hasActiveAuditClient(): boolean {
   return activeAuditClient !== null;
+}
+
+/**
+ * Returns whether connectAuditDatabase() currently has a connection attempt in progress.
+ */
+export function isAuditConnectionInFlight(): boolean {
+  return isAuditConnectInFlight;
 }
 
 /**
@@ -585,32 +595,50 @@ export async function disconnectDatabase(
 /**
  * Connects and verifies an isolated PrismaClient for the Audit Maintenance Worker
  * (`audit_maintenance_login`), enforcing distinct client identity from app/auth/admin singletons
- * and active runtime pools, verifying server-side `current_user`, `session_user`, and `rolsuper`,
- * and cleaning up deterministically if connection or verification fails.
+ * and active runtime pools, preventing duplicate sequential/concurrent connections, verifying
+ * server-side `current_user`, `session_user`, and `rolsuper`, and cleaning up deterministically
+ * if connection or verification fails without leaving stale in-progress state.
  */
 export async function connectAuditDatabase(
   sourceEnv: Record<string, string | undefined> = process.env,
   options: ConnectAuditDatabaseOptions = {}
 ): Promise<ConnectedAuditClient> {
-  const isProduction = sourceEnv.NODE_ENV === "production";
-  const { prefix, roles } = assertAuditWorkerPostgresConfigured(sourceEnv);
-  const auditPolicy = resolveAuditWorkerPoolPolicy({
-    auditUrl: sourceEnv.DATABASE_AUDIT_URL,
-    pgbouncerMode: sourceEnv.DB_PGBOUNCER_MODE,
-  });
-  const auditUrl = resolveRuntimeDatasourceUrl(
-    sourceEnv.DATABASE_AUDIT_URL!,
-    "DATABASE_AUDIT_URL",
-    auditPolicy.audit,
-    !isProduction
-  );
+  if (activeAuditClient !== null) {
+    throw new DatabaseConfigurationError(
+      "AUDIT DATABASE LIFECYCLE ERROR: An active audit database client is already connected. Disconnect it cleanly before reconnecting."
+    );
+  }
+  if (isAuditConnectInFlight) {
+    throw new DatabaseConfigurationError(
+      "AUDIT DATABASE LIFECYCLE ERROR: An audit database connection attempt is already in progress."
+    );
+  }
+  if (inFlightAuditDisconnect !== null) {
+    throw new DatabaseConfigurationError(
+      "AUDIT DATABASE LIFECYCLE ERROR: An audit database disconnect operation is currently in progress."
+    );
+  }
 
-  const makeClient = options.clientFactory ?? createPrismaClient;
-  const executor = options.identityExecutor ?? queryPostgresRoleIdentity;
-
+  isAuditConnectInFlight = true;
   let auditClient: PrismaClient | null = null;
   let disconnectAuditOnError = false;
   try {
+    const isProduction = sourceEnv.NODE_ENV === "production";
+    const { prefix, roles } = assertAuditWorkerPostgresConfigured(sourceEnv);
+    const auditPolicy = resolveAuditWorkerPoolPolicy({
+      auditUrl: sourceEnv.DATABASE_AUDIT_URL,
+      pgbouncerMode: sourceEnv.DB_PGBOUNCER_MODE,
+    });
+    const auditUrl = resolveRuntimeDatasourceUrl(
+      sourceEnv.DATABASE_AUDIT_URL!,
+      "DATABASE_AUDIT_URL",
+      auditPolicy.audit,
+      !isProduction
+    );
+
+    const makeClient = options.clientFactory ?? createPrismaClient;
+    const executor = options.identityExecutor ?? queryPostgresRoleIdentity;
+
     auditClient = makeClient(auditUrl);
 
     assertNotDefaultSingleton(auditClient, "auditPrisma", "audit maintenance worker");
@@ -664,7 +692,6 @@ export async function connectAuditDatabase(
     activeAuditClient = connected;
     return connected;
   } catch (err) {
-    activeAuditClient = null;
     if (auditClient && disconnectAuditOnError) {
       await disconnectUniqueClients([auditClient]);
     }
@@ -675,33 +702,74 @@ export async function connectAuditDatabase(
     throw new DatabaseConfigurationError(
       `AUDIT DATABASE STARTUP VERIFICATION FAILED: ${sanitizeUrlSecrets(rawMsg)}`
     );
+  } finally {
+    isAuditConnectInFlight = false;
   }
 }
 
-/**
- * Gracefully disconnects an active or explicit Audit Maintenance Worker PrismaClient cleanly.
- */
-export async function disconnectAuditDatabase(
-  explicitClient?: PrismaClient,
-  options: DisconnectDatabaseOptions = {}
+async function performAuditClientDisconnect(
+  target: PrismaClient,
+  timeoutMs?: number
 ): Promise<void> {
-  const target = explicitClient ?? activeAuditClient?.auditPrisma;
-  if (
-    !explicitClient ||
-    (activeAuditClient && Object.is(explicitClient, activeAuditClient.auditPrisma))
-  ) {
-    activeAuditClient = null;
-  }
-  if (!target) {
-    return;
-  }
-
-  const disconnectErrors = await disconnectUniqueClients([target], options.timeoutMs);
+  const disconnectErrors = await disconnectUniqueClients([target], timeoutMs);
   if (disconnectErrors.length > 0) {
     throw new Error(
       `Audit PostgreSQL disconnect failed (${disconnectErrors.length} error(s)): ${disconnectErrors.join("; ")}`
     );
   }
+}
+
+/**
+ * Gracefully disconnects an active or explicit Audit Maintenance Worker PrismaClient strictly once,
+ * coalescing concurrent teardown calls and resetting lifecycle state cleanly.
+ */
+export async function disconnectAuditDatabase(
+  explicitClient?: PrismaClient,
+  options: DisconnectDatabaseOptions = {}
+): Promise<void> {
+  const matchesActive =
+    explicitClient === undefined ||
+    (activeAuditClient !== null &&
+      Object.is(explicitClient, activeAuditClient.auditPrisma));
+
+  if (matchesActive) {
+    if (inFlightAuditDisconnect !== null) {
+      return inFlightAuditDisconnect;
+    }
+    const target = activeAuditClient?.auditPrisma;
+    activeAuditClient = null;
+    if (!target) {
+      return;
+    }
+
+    const activeDisconnectPromise = performAuditClientDisconnect(
+      target,
+      options.timeoutMs
+    ).finally(() => {
+      if (inFlightAuditDisconnect === activeDisconnectPromise) {
+        inFlightAuditDisconnect = null;
+      }
+    });
+    inFlightAuditDisconnect = activeDisconnectPromise;
+    return activeDisconnectPromise;
+  }
+
+  const existingExplicitDisconnect =
+    inFlightExplicitAuditDisconnects.get(explicitClient);
+  if (existingExplicitDisconnect) {
+    return existingExplicitDisconnect;
+  }
+
+  const explicitDisconnectPromise = performAuditClientDisconnect(
+    explicitClient,
+    options.timeoutMs
+  ).finally(() => {
+    if (inFlightExplicitAuditDisconnects.get(explicitClient) === explicitDisconnectPromise) {
+      inFlightExplicitAuditDisconnects.delete(explicitClient);
+    }
+  });
+  inFlightExplicitAuditDisconnects.set(explicitClient, explicitDisconnectPromise);
+  return explicitDisconnectPromise;
 }
 
 export interface DatabaseHealthCheckOptions {

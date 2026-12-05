@@ -35,6 +35,7 @@ import {
   connectAuditDatabase,
   disconnectAuditDatabase,
   hasActiveAuditClient,
+  isAuditConnectionInFlight,
   prisma as defaultPublicSingleton,
 } from "../../../src/lib/db";
 
@@ -402,7 +403,141 @@ describe("Audit Worker Configuration, Identity Isolation & Pool Budget (TASK 02-
 
     expect(noisyFailMock.$disconnect).toHaveBeenCalledTimes(1);
     expect(hasActiveAuditClient()).toBe(false);
+    expect(isAuditConnectionInFlight()).toBe(false);
     expect(thrownMessage).toContain("postgresql://[REDACTED]@db.example.com:6543/prod_travelroad");
     expect(thrownMessage).not.toContain(TEST_SECRET);
+  });
+
+  it("prevents sequential and concurrent duplicate audit database connections, preserves active client on rejected duplicate, and enforces exactly-once disconnect and clean reconnect (F2)", async () => {
+    const validAuditEnv = validProdApiEnv({
+      AUDIT_WORKER_ENABLED: "true",
+      DATABASE_AUDIT_URL: validProdAuditUrl(),
+    });
+    const validIdentity = async () => ({
+      currentUser: "audit_maintenance_login",
+      sessionUser: "audit_maintenance_login",
+      rolsuper: false,
+    });
+
+    // 1. Successful initial connection
+    let clientCounter = 0;
+    const createdMocks: Array<{
+      $connect: ReturnType<typeof vi.fn>;
+      $disconnect: ReturnType<typeof vi.fn>;
+    }> = [];
+    const clientFactory = vi.fn(() => {
+      clientCounter += 1;
+      const mockClient = {
+        id: clientCounter,
+        $connect: vi.fn().mockResolvedValue(undefined),
+        $disconnect: vi.fn().mockResolvedValue(undefined),
+      };
+      createdMocks.push(mockClient);
+      return mockClient as unknown as PrismaClient;
+    });
+
+    const first = await connectAuditDatabase(validAuditEnv, {
+      clientFactory,
+      identityExecutor: validIdentity,
+    });
+    expect(first.auditPrisma).toBe(createdMocks[0]);
+    expect(hasActiveAuditClient()).toBe(true);
+    expect(isAuditConnectionInFlight()).toBe(false);
+    expect(clientFactory).toHaveBeenCalledTimes(1);
+
+    // 2. Sequential second connection attempt while active rejects without creating or disconnecting primary client
+    await expect(
+      connectAuditDatabase(validAuditEnv, {
+        clientFactory,
+        identityExecutor: validIdentity,
+      })
+    ).rejects.toThrow(/already connected/);
+    expect(clientFactory).toHaveBeenCalledTimes(1);
+    expect(createdMocks[0].$disconnect).not.toHaveBeenCalled();
+    expect(hasActiveAuditClient()).toBe(true);
+
+    // 6a. Repeated and concurrent disconnectAuditDatabase() calls execute $disconnect strictly once
+    await Promise.all([
+      disconnectAuditDatabase(),
+      disconnectAuditDatabase(),
+    ]);
+    await disconnectAuditDatabase();
+    expect(createdMocks[0].$disconnect).toHaveBeenCalledTimes(1);
+    expect(hasActiveAuditClient()).toBe(false);
+
+    // 3. Two concurrent connection attempts: first connects cleanly, second rejects without leaking or disconnecting client
+    let resolveConnect!: () => void;
+    const deferredConnect = new Promise<void>((resolve) => {
+      resolveConnect = resolve;
+    });
+    const concurrentFactory = vi.fn(() => {
+      const mockClient = {
+        $connect: vi.fn(() => deferredConnect),
+        $disconnect: vi.fn().mockResolvedValue(undefined),
+      };
+      createdMocks.push(mockClient);
+      return mockClient as unknown as PrismaClient;
+    });
+
+    const p1 = connectAuditDatabase(validAuditEnv, {
+      clientFactory: concurrentFactory,
+      identityExecutor: validIdentity,
+    });
+    expect(isAuditConnectionInFlight()).toBe(true);
+
+    // Second concurrent attempt while p1 is still connecting rejects immediately
+    await expect(
+      connectAuditDatabase(validAuditEnv, {
+        clientFactory: concurrentFactory,
+        identityExecutor: validIdentity,
+      })
+    ).rejects.toThrow(/already in progress/);
+    expect(concurrentFactory).toHaveBeenCalledTimes(1);
+    expect(createdMocks[1].$disconnect).not.toHaveBeenCalled();
+
+    // Let p1 complete and verify primary client connected properly
+    resolveConnect();
+    const concurrentWinner = await p1;
+    expect(concurrentWinner.auditPrisma).toBe(createdMocks[1]);
+    expect(hasActiveAuditClient()).toBe(true);
+    expect(isAuditConnectionInFlight()).toBe(false);
+
+    // 5. Disconnect and reconnect cleanly with a fresh client
+    await disconnectAuditDatabase();
+    expect(createdMocks[1].$disconnect).toHaveBeenCalledTimes(1);
+    expect(hasActiveAuditClient()).toBe(false);
+
+    // 4. Failed identity verification cleans up failed client and resets in-progress state for next reconnect
+    const failingMock = {
+      $connect: vi.fn().mockResolvedValue(undefined),
+      $disconnect: vi.fn().mockResolvedValue(undefined),
+    };
+    await expect(
+      connectAuditDatabase(validAuditEnv, {
+        clientFactory: () => failingMock as unknown as PrismaClient,
+        identityExecutor: async () => ({
+          currentUser: "postgres",
+          sessionUser: "postgres",
+          rolsuper: true,
+        }),
+      })
+    ).rejects.toThrow(/superuser/);
+    expect(failingMock.$disconnect).toHaveBeenCalledTimes(1);
+    expect(isAuditConnectionInFlight()).toBe(false);
+    expect(hasActiveAuditClient()).toBe(false);
+
+    // Subsequent reconnect succeeds cleanly
+    const reconnected = await connectAuditDatabase(validAuditEnv, {
+      clientFactory,
+      identityExecutor: validIdentity,
+    });
+    expect(reconnected.auditPrisma).toBe(createdMocks[2]);
+    expect(hasActiveAuditClient()).toBe(true);
+
+    // Failing $disconnect() still resets lifecycle state cleanly so no client stays wedged
+    createdMocks[2].$disconnect.mockRejectedValueOnce(new Error("forced teardown failure"));
+    await expect(disconnectAuditDatabase()).rejects.toThrow(/forced teardown failure/);
+    expect(hasActiveAuditClient()).toBe(false);
+    expect(isAuditConnectionInFlight()).toBe(false);
   });
 });
