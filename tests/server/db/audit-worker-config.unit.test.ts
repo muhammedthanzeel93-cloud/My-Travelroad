@@ -17,6 +17,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
 import { validateEnv } from "../../../src/config/env";
+import { logger } from "../../../src/config/logger";
 import {
   DEFAULT_AUDIT_CONNECTION_LIMIT,
   MAX_AUDIT_CONNECTION_LIMIT,
@@ -36,6 +37,7 @@ import {
   disconnectAuditDatabase,
   hasActiveAuditClient,
   isAuditConnectionInFlight,
+  isAuditDisconnectInFlight,
   prisma as defaultPublicSingleton,
 } from "../../../src/lib/db";
 
@@ -723,5 +725,424 @@ describe("Audit Worker Configuration, Identity Isolation & Pool Budget (TASK 02-
     await disconnectAuditDatabase(freshClient);
     expect(freshClient.$disconnect).toHaveBeenCalledTimes(1);
     expect(hasActiveAuditClient()).toBe(false);
+  });
+
+  it("preserves per-client disconnect tracking across caller timeouts and settles deterministically on late resolution or rejection (TASK 02-B3-B-R3 F1)", async () => {
+    const validAuditEnv = validProdApiEnv({
+      AUDIT_WORKER_ENABLED: "true",
+      DATABASE_AUDIT_URL: validProdAuditUrl(),
+    });
+    const validIdentity = async () => ({
+      currentUser: "audit_maintenance_login",
+      sessionUser: "audit_maintenance_login",
+      rolsuper: false,
+    });
+
+    const createDeferred = () => {
+      let resolve!: () => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    const logSpy = vi.spyOn(logger, "error").mockImplementation(() => undefined as never);
+    vi.useFakeTimers();
+    try {
+      // 1-4 & 6-7: Caller times out while $disconnect() stays pending -> shared state & blocked reconnect -> late success
+      const deferredDisconnect1 = createDeferred();
+      const client1 = {
+        $connect: vi.fn().mockResolvedValue(undefined),
+        $disconnect: vi.fn(() => deferredDisconnect1.promise),
+      } as unknown as PrismaClient;
+
+      await connectAuditDatabase(validAuditEnv, {
+        clientFactory: () => client1,
+        identityExecutor: validIdentity,
+      });
+
+      const firstDisconnect = disconnectAuditDatabase(undefined, { timeoutMs: 50 });
+      const firstTimeoutAssertion = expect(firstDisconnect).rejects.toThrow(
+        /timed out after 50ms/
+      );
+
+      await vi.advanceTimersByTimeAsync(50);
+      await firstTimeoutAssertion;
+
+      // $disconnect() is still pending after caller timeout
+      expect(client1.$disconnect).toHaveBeenCalledTimes(1);
+      expect(isAuditDisconnectInFlight()).toBe(true);
+      expect(hasActiveAuditClient()).toBe(false);
+
+      // Reconnect remains rejected while old active client teardown is still genuinely running
+      const blockedReconnectFactory = vi.fn();
+      await expect(
+        connectAuditDatabase(validAuditEnv, {
+          clientFactory: blockedReconnectFactory,
+          identityExecutor: validIdentity,
+        })
+      ).rejects.toThrow(/disconnect operation is currently in progress/);
+      expect(blockedReconnectFactory).not.toHaveBeenCalled();
+
+      // Second explicit disconnect AND default disconnect during pending op reuse the same promise (0 extra $disconnect calls)
+      let explicitResolved = false;
+      let defaultResolved = false;
+      const secondExplicit = disconnectAuditDatabase(client1).then(() => {
+        explicitResolved = true;
+      });
+      const thirdDefault = disconnectAuditDatabase().then(() => {
+        defaultResolved = true;
+      });
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client1.$disconnect).toHaveBeenCalledTimes(1);
+      expect(explicitResolved).toBe(false);
+      expect(defaultResolved).toBe(false);
+
+      // Late successful teardown updates state cleanly and releases reconnect gate
+      deferredDisconnect1.resolve();
+      await Promise.all([secondExplicit, thirdDefault]);
+      expect(explicitResolved).toBe(true);
+      expect(defaultResolved).toBe(true);
+      expect(isAuditDisconnectInFlight()).toBe(false);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(isAuditConnectionInFlight()).toBe(false);
+
+      // Already-disconnected client stays marked disconnected (0 extra $disconnect calls)
+      await disconnectAuditDatabase(client1);
+      expect(client1.$disconnect).toHaveBeenCalledTimes(1);
+
+      // Clean reconnect succeeds with a fresh client
+      const deferredDisconnect2 = createDeferred();
+      const client2 = {
+        $connect: vi.fn().mockResolvedValue(undefined),
+        $disconnect: vi.fn(() => deferredDisconnect2.promise),
+      } as unknown as PrismaClient;
+
+      const connected2 = await connectAuditDatabase(validAuditEnv, {
+        clientFactory: () => client2,
+        identityExecutor: validIdentity,
+      });
+      expect(connected2.auditPrisma).toBe(client2);
+
+      // 5: Late rejected teardown suppresses unhandledRejection, logs sanitized failure,
+      // preserves terminal failed state for client2, yet unblocks reconnect for client3
+      const secondTimeoutDisconnect = disconnectAuditDatabase(client2, { timeoutMs: 40 });
+      const secondTimeoutAssertion = expect(secondTimeoutDisconnect).rejects.toThrow(
+        /timed out after 40ms/
+      );
+
+      await vi.advanceTimersByTimeAsync(40);
+      await secondTimeoutAssertion;
+      expect(isAuditDisconnectInFlight()).toBe(true);
+      expect(client2.$disconnect).toHaveBeenCalledTimes(1);
+
+      // Late rejection carrying a fake credential URL after caller timed out
+      deferredDisconnect2.reject(
+        new Error(
+          `late socket failure postgresql://audit_maintenance_login:${TEST_SECRET}@db.example.com:6543/prod`
+        )
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(isAuditDisconnectInFlight()).toBe(false);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(unhandledRejections).toHaveLength(0);
+
+      // Observability preserved via sanitized logger.error
+      expect(logSpy).toHaveBeenCalled();
+      const serializedLog = JSON.stringify(logSpy.mock.calls);
+      expect(serializedLog).not.toContain(TEST_SECRET);
+      expect(serializedLog).toContain("late socket failure");
+
+      // Terminal per-client failure state: subsequent explicit disconnect re-rejects with preserved failure without calling $disconnect again
+      await expect(disconnectAuditDatabase(client2)).rejects.toThrow(
+        /late socket failure postgresql:\/\/\[REDACTED\]@/
+      );
+      expect(client2.$disconnect).toHaveBeenCalledTimes(1);
+
+      // Reconnecting a fresh client succeeds after settled failure of client2
+      const client3 = {
+        $connect: vi.fn().mockResolvedValue(undefined),
+        $disconnect: vi.fn().mockResolvedValue(undefined),
+      } as unknown as PrismaClient;
+      await connectAuditDatabase(validAuditEnv, {
+        clientFactory: () => client3,
+        identityExecutor: validIdentity,
+      });
+      await disconnectAuditDatabase();
+      expect(client3.$disconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      logSpy.mockRestore();
+      process.off("unhandledRejection", onUnhandled);
+    }
+    expect(unhandledRejections).toHaveLength(0);
+  });
+
+  it("bounds shutdown during pending connect or identity verification, guarantees single cleanup on late settlement, and preserves primary startup error on cleanup failure (TASK 02-B3-B-R3 F2)", async () => {
+    const validAuditEnv = validProdApiEnv({
+      AUDIT_WORKER_ENABLED: "true",
+      DATABASE_AUDIT_URL: validProdAuditUrl(),
+    });
+    const validIdentity = async () => ({
+      currentUser: "audit_maintenance_login",
+      sessionUser: "audit_maintenance_login",
+      rolsuper: false,
+    });
+
+    const createDeferred = () => {
+      let resolve!: () => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    const logSpy = vi.spyOn(logger, "error").mockImplementation(() => undefined as never);
+    vi.useFakeTimers();
+    try {
+      // Case A: $connect() hangs beyond configured shutdown deadline -> bounded caller rejection + cancelled attempt + single late cleanup
+      const dConnectHang = createDeferred();
+      const dDisconnectHang = createDeferred();
+      const identitySpyA = vi.fn(validIdentity);
+      const clientA = {
+        $connect: vi.fn(() => dConnectHang.promise),
+        $disconnect: vi.fn(() => dDisconnectHang.promise),
+      } as unknown as PrismaClient;
+
+      const connectPromiseA = connectAuditDatabase(validAuditEnv, {
+        clientFactory: () => clientA,
+        identityExecutor: identitySpyA,
+      });
+      const connectAbortAssertionA = expect(connectPromiseA).rejects.toThrow(
+        /aborted by disconnectAuditDatabase/
+      );
+
+      // Coalesced shutdown calls (60ms and 90ms) while $connect() never resolves
+      const shutdownA1 = disconnectAuditDatabase(undefined, { timeoutMs: 60 });
+      const shutdownA2 = disconnectAuditDatabase(undefined, { timeoutMs: 90 });
+      const shutdownA1Assertion = expect(shutdownA1).rejects.toThrow(
+        /shutdown timed out after 60ms/i
+      );
+      const shutdownA2Assertion = expect(shutdownA2).rejects.toThrow(
+        /shutdown timed out after 90ms/i
+      );
+
+      await vi.advanceTimersByTimeAsync(60);
+      await shutdownA1Assertion;
+      // Honest error message: must not falsely claim Prisma $connect() was already cancelled
+      await expect(shutdownA1).rejects.not.toThrow(/already aborted/i);
+
+      await vi.advanceTimersByTimeAsync(30);
+      await shutdownA2Assertion;
+
+      // Attempt stays marked cancelled & in-flight; reconnect is rejected; $disconnect not yet started
+      expect(isAuditConnectionInFlight()).toBe(true);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(clientA.$disconnect).not.toHaveBeenCalled();
+
+      await expect(
+        connectAuditDatabase(validAuditEnv, {
+          clientFactory: vi.fn(),
+          identityExecutor: validIdentity,
+        })
+      ).rejects.toThrow(/already in progress/);
+
+      // Repeated shutdown after timeout hits same cancelled attempt without creating duplicate cleanup
+      const shutdownA3 = disconnectAuditDatabase();
+      let a3Settled = false;
+      const a3Tracked = shutdownA3.then(() => {
+        a3Settled = true;
+      });
+
+      // Late $connect() resolution: cannot proceed to identity check or publish active client, starts 1 cleanup
+      dConnectHang.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(identitySpyA).not.toHaveBeenCalled();
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(clientA.$disconnect).toHaveBeenCalledTimes(1);
+      // Cleanup is still pending, so attempt remains in-flight and reconnect stays blocked
+      expect(isAuditConnectionInFlight()).toBe(true);
+      expect(a3Settled).toBe(false);
+      await expect(
+        connectAuditDatabase(validAuditEnv, {
+          clientFactory: vi.fn(),
+          identityExecutor: validIdentity,
+        })
+      ).rejects.toThrow(/already in progress/);
+
+      // Cleanup finally settles -> exactly 1 $disconnect(), shutdownA3 & connectPromiseA settle cleanly
+      dDisconnectHang.resolve();
+      await Promise.all([connectAbortAssertionA, a3Tracked]);
+      expect(a3Settled).toBe(true);
+      expect(clientA.$disconnect).toHaveBeenCalledTimes(1);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(isAuditConnectionInFlight()).toBe(false);
+
+      // Case B1: Identity verification never resolves before the configured deadline -> bounded rejection + late single cleanup
+      const dVerifyNeverSettles = createDeferred();
+      const clientVerifyHang = {
+        $connect: vi.fn().mockResolvedValue(undefined),
+        $disconnect: vi.fn().mockResolvedValue(undefined),
+      } as unknown as PrismaClient;
+
+      const connectVerifyHangPromise = connectAuditDatabase(validAuditEnv, {
+        clientFactory: () => clientVerifyHang,
+        identityExecutor: async () => {
+          await dVerifyNeverSettles.promise;
+          return validIdentity();
+        },
+      });
+      const connectVerifyHangAssertion = expect(connectVerifyHangPromise).rejects.toThrow(
+        /aborted by disconnectAuditDatabase/
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(clientVerifyHang.$connect).toHaveBeenCalledTimes(1);
+
+      const shutdownVerifyHang = disconnectAuditDatabase(undefined, { timeoutMs: 75 });
+      const shutdownVerifyHangAssertion = expect(shutdownVerifyHang).rejects.toThrow(
+        /shutdown timed out after 75ms/i
+      );
+
+      await vi.advanceTimersByTimeAsync(75);
+      await shutdownVerifyHangAssertion;
+      expect(isAuditConnectionInFlight()).toBe(true);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(clientVerifyHang.$disconnect).not.toHaveBeenCalled();
+
+      // Reconnect stays blocked while verify is still hanging
+      await expect(
+        connectAuditDatabase(validAuditEnv, {
+          clientFactory: vi.fn(),
+          identityExecutor: validIdentity,
+        })
+      ).rejects.toThrow(/already in progress/);
+
+      // Late identity-verification resolution cannot publish active client and triggers 1 cleanup
+      dVerifyNeverSettles.resolve();
+      await connectVerifyHangAssertion;
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(isAuditConnectionInFlight()).toBe(false);
+      expect(clientVerifyHang.$disconnect).toHaveBeenCalledTimes(1);
+
+      // Case B2: Overall deadline applies to complete lifecycle ($connect() + pending identity verification + $disconnect())
+      const dConnectSlow = createDeferred();
+      const dVerifyHang = createDeferred();
+      const dDisconnectSlow = createDeferred();
+      const clientB = {
+        $connect: vi.fn(() => dConnectSlow.promise),
+        $disconnect: vi.fn(() => dDisconnectSlow.promise),
+      } as unknown as PrismaClient;
+
+      const connectPromiseB = connectAuditDatabase(validAuditEnv, {
+        clientFactory: () => clientB,
+        identityExecutor: async () => {
+          await dVerifyHang.promise;
+          return validIdentity();
+        },
+      });
+      const connectAbortAssertionB = expect(connectPromiseB).rejects.toThrow(
+        /aborted by disconnectAuditDatabase/
+      );
+
+      // Resolve $connect() -> now identity verification is pending
+      dConnectSlow.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Shutdown requested with 100ms total budget during pending identity verification
+      const shutdownB = disconnectAuditDatabase(undefined, { timeoutMs: 100 });
+      const shutdownBAssertion = expect(shutdownB).rejects.toThrow(
+        /shutdown timed out after 100ms/i
+      );
+
+      // Advance 60ms (total 60ms elapsed): verify resolves at 60ms and enters $disconnect(), still leaving only 40ms of the 100ms total budget
+      await vi.advanceTimersByTimeAsync(60);
+      dVerifyHang.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(clientB.$disconnect).toHaveBeenCalledTimes(1);
+
+      // Advance final 40ms (= 100ms total): $disconnect() hasn't resolved, so total deadline expires cleanly at 100ms (not 60 + 100ms)
+      await vi.advanceTimersByTimeAsync(40);
+      await shutdownBAssertion;
+      expect(isAuditConnectionInFlight()).toBe(true);
+
+      // Settle slow disconnect -> reconnect succeeds cleanly with fresh client
+      dDisconnectSlow.resolve();
+      await connectAbortAssertionB;
+      expect(clientB.$disconnect).toHaveBeenCalledTimes(1);
+      expect(isAuditConnectionInFlight()).toBe(false);
+      expect(hasActiveAuditClient()).toBe(false);
+
+      // Reconnection succeeds after settled cancellation/cleanup
+      const freshClient = {
+        $connect: vi.fn().mockResolvedValue(undefined),
+        $disconnect: vi.fn().mockResolvedValue(undefined),
+      } as unknown as PrismaClient;
+      const reconnected = await connectAuditDatabase(validAuditEnv, {
+        clientFactory: () => freshClient,
+        identityExecutor: validIdentity,
+      });
+      expect(reconnected.auditPrisma).toBe(freshClient);
+      await disconnectAuditDatabase();
+      expect(freshClient.$disconnect).toHaveBeenCalledTimes(1);
+
+      // Case C: Cleanup failure is observable via safe error reporting and NEVER masks original startup failure
+      logSpy.mockClear();
+      const failingCleanupClient = {
+        $connect: vi.fn().mockResolvedValue(undefined),
+        $disconnect: vi
+          .fn()
+          .mockRejectedValue(
+            new Error(
+              `cleanup socket reset postgresql://audit_maintenance_login:${TEST_SECRET}@db.example.com/prod`
+            )
+          ),
+      } as unknown as PrismaClient;
+
+      await expect(
+        connectAuditDatabase(validAuditEnv, {
+          clientFactory: () => failingCleanupClient,
+          identityExecutor: async () => ({
+            currentUser: "postgres",
+            sessionUser: "postgres",
+            rolsuper: true,
+          }),
+        })
+      ).rejects.toThrow(/resolved to a PostgreSQL superuser role/);
+
+      expect(failingCleanupClient.$disconnect).toHaveBeenCalledTimes(1);
+      expect(logSpy).toHaveBeenCalled();
+      const cleanupLogSerialized = JSON.stringify(logSpy.mock.calls);
+      expect(cleanupLogSerialized).toContain("audit_connect_cleanup_failed");
+      expect(cleanupLogSerialized).toContain("cleanup socket reset");
+      expect(cleanupLogSerialized).not.toContain(TEST_SECRET);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(isAuditConnectionInFlight()).toBe(false);
+      expect(isAuditDisconnectInFlight()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      logSpy.mockRestore();
+      process.off("unhandledRejection", onUnhandled);
+    }
+    expect(unhandledRejections).toHaveLength(0);
   });
 });
