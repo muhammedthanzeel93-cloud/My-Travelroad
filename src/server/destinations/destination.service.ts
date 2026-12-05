@@ -4,13 +4,21 @@
  * 3-tier coordinate privacy projection, and immutable audit logging.
  */
 
+import net from "node:net";
 import { PrismaClient, Prisma } from "@prisma/client";
 import {
   createBoundingBoxWhereClause,
   validateBoundingBox,
 } from "../../lib/db";
-import { assertValidPrismaClient } from "../../lib/runtime-clients";
-import { logger } from "../../config/logger";
+import {
+  assertValidPrismaClient,
+  DatabaseConfigurationError,
+} from "../../lib/runtime-clients";
+import {
+  env,
+  parseAuditTelemetryRetentionDays,
+} from "../../config/env";
+import { logger, sanitizeUrlSecrets } from "../../config/logger";
 import { AuthenticatedPrincipal } from "../auth/auth.types";
 import {
   CreateDestinationInputDto,
@@ -30,15 +38,141 @@ import {
 } from "../errors/app-error";
 import { ErrorCode } from "../errors/error-codes";
 
+export const MAX_AUDIT_USER_AGENT_LENGTH = 512;
+export const MAX_AUDIT_CONTEXT_NOTES_LENGTH = 2000;
+const MAX_AUDIT_IP_LENGTH = 45;
+const SENSITIVE_AUDIT_SNAPSHOT_KEY_REGEX =
+  /^(?:password|passwordhash|pass|pwd|secret|token|refreshtoken|accesstoken|credentials|authorization|cookie|set-cookie|databaseurl|databaseauthurl|databaseadminurl|databaseauditurl|auditurl|directurl|redisurl|database_url|database_auth_url|database_admin_url|database_audit_url|direct_url|redis_url|jwt_secret)$/i;
+
+/**
+ * Validates an incoming client IP address via Node's `net.isIP()` before PostgreSQL `::inet` casting.
+ * Returns null for missing, malformed, multi-value, zone-suffixed, or control-char inputs.
+ */
+export function sanitizeAuditIpAddress(rawIp: unknown): string | null {
+  if (typeof rawIp !== "string") {
+    return null;
+  }
+  if (/[\u0000-\u001F\u007F-\u009F%]/.test(rawIp)) {
+    return null;
+  }
+  const trimmed = rawIp.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_AUDIT_IP_LENGTH ||
+    /\s/.test(trimmed)
+  ) {
+    return null;
+  }
+  return net.isIP(trimmed) !== 0 ? trimmed : null;
+}
+
+function sanitizeBoundedAuditText(raw: unknown, maxCodePoints: number): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const cleaned = sanitizeUrlSecrets(
+    raw.replace(/[\u0000-\u001F\u007F-\u009F]+/g, " ").replace(/\s+/g, " ").trim()
+  ).trim();
+  if (!cleaned) {
+    return null;
+  }
+  const bounded = Array.from(cleaned).slice(0, maxCodePoints).join("").trim();
+  return bounded.length > 0 ? bounded : null;
+}
+
+/**
+ * Sanitizes incoming User-Agent header text: removes unsafe control characters,
+ * scrubs embedded tokens/credentials, and bounds code-point length to 512.
+ */
+export function sanitizeAuditUserAgent(rawUserAgent: unknown): string | null {
+  return sanitizeBoundedAuditText(rawUserAgent, MAX_AUDIT_USER_AGENT_LENGTH);
+}
+
+/**
+ * Sanitizes free-text audit context notes against control characters, credential URLs, and bloat.
+ */
+export function sanitizeAuditContextNotes(rawNotes: unknown): string | null {
+  return sanitizeBoundedAuditText(rawNotes, MAX_AUDIT_CONTEXT_NOTES_LENGTH);
+}
+
+function sanitizeSnapshotValue(value: unknown, depth: number): unknown {
+  if (depth > 6) {
+    return "[Truncated]";
+  }
+  if (typeof value === "string") {
+    return sanitizeUrlSecrets(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeSnapshotValue(item, depth + 1));
+  }
+  if (value && typeof value === "object" && !(value instanceof Date)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entryVal] of Object.entries(value as Record<string, unknown>)) {
+      if (SENSITIVE_AUDIT_SNAPSHOT_KEY_REGEX.test(key)) {
+        out[key] = "[REDACTED]";
+      } else {
+        out[key] = sanitizeSnapshotValue(entryVal, depth + 1);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Redacts sensitive credential fields and embedded URL/Bearer secrets from audit state snapshots.
+ */
+export function sanitizeAuditStateSnapshot(
+  snapshot: Record<string, unknown> | null | undefined
+): Record<string, unknown> | null {
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+    return null;
+  }
+  return sanitizeSnapshotValue(snapshot, 0) as Record<string, unknown>;
+}
+
+/**
+ * Computes telemetry retention expiration Date from validated retention days.
+ */
+export function computeAuditRetentionExpiresAt(
+  retentionDays: number,
+  nowMs: number = Date.now()
+): Date {
+  const parsed = parseAuditTelemetryRetentionDays(retentionDays);
+  if (parsed.issue) {
+    throw new DatabaseConfigurationError(
+      `AUDIT RETENTION CONFIGURATION ERROR: ${parsed.issue}`
+    );
+  }
+  return new Date(nowMs + parsed.value * 24 * 60 * 60 * 1000);
+}
+
+export interface DestinationServiceOptions {
+  telemetryRetentionDays?: number;
+}
+
 export class DestinationService {
   private readonly prisma: PrismaClient;
+  private readonly telemetryRetentionDays: number;
 
-  constructor(prisma: PrismaClient) {
+  constructor(
+    prisma: PrismaClient,
+    options: DestinationServiceOptions = {}
+  ) {
     this.prisma = assertValidPrismaClient(
       prisma,
       "prismaClient",
       "DestinationService"
     );
+    const rawRetention =
+      options.telemetryRetentionDays ?? env.AUDIT_TELEMETRY_RETENTION_DAYS;
+    const parsedRetention = parseAuditTelemetryRetentionDays(rawRetention);
+    if (parsedRetention.issue) {
+      throw new DatabaseConfigurationError(
+        `AUDIT RETENTION CONFIGURATION ERROR: ${parsedRetention.issue}`
+      );
+    }
+    this.telemetryRetentionDays = parsedRetention.value;
   }
 
   /**
@@ -69,13 +203,14 @@ export class DestinationService {
         },
       });
 
-      const retentionExpiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000); // 1-year retention
-      const rawIp = params.reqContext?.ipAddress;
-      const sanitizedIp =
-        rawIp && typeof rawIp === "string" && rawIp !== "unknown" && rawIp.trim().length > 0
-          ? rawIp.trim()
-          : null;
-      const userAgent = params.reqContext?.userAgent ?? null;
+      const retentionExpiresAt = computeAuditRetentionExpiresAt(
+        this.telemetryRetentionDays
+      );
+      const sanitizedIp = sanitizeAuditIpAddress(params.reqContext?.ipAddress);
+      const userAgent = sanitizeAuditUserAgent(params.reqContext?.userAgent);
+      const sanitizedNotes = sanitizeAuditContextNotes(params.contextNotes);
+      const sanitizedPrevState = sanitizeAuditStateSnapshot(params.previousState);
+      const sanitizedNewState = sanitizeAuditStateSnapshot(params.newState);
 
       await tx.$executeRaw`
         INSERT INTO audit_log_telemetry (
@@ -92,9 +227,9 @@ export class DestinationService {
           ${params.actor.email},
           ${sanitizedIp ? Prisma.sql`${sanitizedIp}::inet` : null},
           ${userAgent},
-          ${params.previousState ? JSON.stringify(params.previousState) : null}::jsonb,
-          ${params.newState ? JSON.stringify(params.newState) : null}::jsonb,
-          ${params.contextNotes ?? null},
+          ${sanitizedPrevState ? JSON.stringify(sanitizedPrevState) : null}::jsonb,
+          ${sanitizedNewState ? JSON.stringify(sanitizedNewState) : null}::jsonb,
+          ${sanitizedNotes},
           ${retentionExpiresAt}
         )
       `;

@@ -1,14 +1,18 @@
 import { PrismaClient, Prisma } from "@prisma/client";
 import { sanitizeUrlSecrets } from "../config/logger";
 import {
+  assertDeploymentPoolBudgetWithinLimit,
   calculateDeploymentPoolBudget,
+  resolveAuditWorkerPoolPolicy,
   resolveExpectedRuntimeRoles,
   resolveRuntimeDatasourceUrl,
   resolveRuntimePoolPolicy,
+  validateAuditWorkerPostgresEnvironment,
   validateProductionPostgresEnvironment,
   validateRuntimeStartupPostgresEnvironment,
   type DeploymentPoolBudgetSummary,
   type ExpectedRuntimeRolesResolution,
+  type ResolvedAuditWorkerPoolPolicy,
   type ResolvedRuntimePoolPolicy,
 } from "../config/postgres-url";
 import {
@@ -171,7 +175,69 @@ export interface PostgresServerRoleIdentity {
   rolsuper: boolean;
 }
 
-export type RuntimeRolePoolKey = "app" | "auth" | "admin";
+export type RuntimeRolePoolKey = "app" | "auth" | "admin" | "audit";
+
+export interface ConnectedAuditClient {
+  auditPrisma: PrismaClient;
+  identity: PostgresServerRoleIdentity;
+}
+
+export interface ConnectAuditDatabaseOptions extends ConnectDatabaseOptions {
+  existingRuntimeClients?: Partial<
+    Pick<ConnectedRuntimeClients, "appPrisma" | "authPrisma" | "adminPrisma">
+  >;
+  existingRuntimeIdentities?: Partial<Record<"app" | "auth" | "admin", string>>;
+}
+
+let activeAuditClient: ConnectedAuditClient | null = null;
+
+/**
+ * Returns whether connectAuditDatabase() currently holds an active isolated audit client.
+ */
+export function hasActiveAuditClient(): boolean {
+  return activeAuditClient !== null;
+}
+
+/**
+ * Validates DATABASE_AUDIT_URL configuration fail-closed for Audit Maintenance Worker usage.
+ * Rejects missing URLs, superusers, migration_owner, NOLOGIN roles, cross-pool logins,
+ * missing TLS, excessive connection limits (> 2), and deployment pool-budget overflows.
+ */
+export function assertAuditWorkerPostgresConfigured(
+  sourceEnv: Record<string, string | undefined> = process.env
+): ExpectedRuntimeRolesResolution {
+  const isProduction = sourceEnv.NODE_ENV === "production";
+  const issues = validateAuditWorkerPostgresEnvironment(
+    {
+      auditUrl: sourceEnv.DATABASE_AUDIT_URL,
+      databaseUrl: sourceEnv.DATABASE_URL,
+      authUrl: sourceEnv.DATABASE_AUTH_URL,
+      adminUrl: sourceEnv.DATABASE_ADMIN_URL,
+      directUrl: sourceEnv.DIRECT_URL,
+      expectedDatabaseName: sourceEnv.DATABASE_NAME,
+      usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
+      poolerTenantId: sourceEnv.DB_POOLER_TENANT_ID,
+      maxCombinedConnections: sourceEnv.DB_MAX_POOL_CONNECTIONS,
+      pgbouncerMode: sourceEnv.DB_PGBOUNCER_MODE,
+      deploymentMaxConnections: sourceEnv.DB_DEPLOYMENT_MAX_CONNECTIONS,
+      maxReplicas: sourceEnv.DB_MAX_REPLICAS,
+    },
+    { requireStrictProductionSecurity: isProduction }
+  );
+
+  if (issues.length > 0) {
+    const label = isProduction
+      ? "PRODUCTION AUDIT DATABASE CONFIGURATION ERROR"
+      : "AUDIT DATABASE CONFIGURATION ERROR";
+    throw new DatabaseConfigurationError(
+      `${label}: ${issues.map((i) => i.message).join(" ")}`
+    );
+  }
+
+  return resolveExpectedRuntimeRoles({
+    usernamePrefix: sourceEnv.DB_USERNAME_PREFIX,
+  });
+}
 
 export type RuntimeIdentityExecutor = (
   client: PrismaClient,
@@ -357,9 +423,12 @@ export async function verifyConnectedRuntimeRoleIdentity(
 }
 
 export {
+  assertDeploymentPoolBudgetWithinLimit,
   calculateDeploymentPoolBudget,
+  resolveAuditWorkerPoolPolicy,
   resolveRuntimePoolPolicy,
   type DeploymentPoolBudgetSummary,
+  type ResolvedAuditWorkerPoolPolicy,
   type ResolvedRuntimePoolPolicy,
 };
 
@@ -509,6 +578,128 @@ export async function disconnectDatabase(
   if (disconnectErrors.length > 0) {
     throw new Error(
       `PostgreSQL disconnect failed (${disconnectErrors.length} error(s)): ${disconnectErrors.join("; ")}`
+    );
+  }
+}
+
+/**
+ * Connects and verifies an isolated PrismaClient for the Audit Maintenance Worker
+ * (`audit_maintenance_login`), enforcing distinct client identity from app/auth/admin singletons
+ * and active runtime pools, verifying server-side `current_user`, `session_user`, and `rolsuper`,
+ * and cleaning up deterministically if connection or verification fails.
+ */
+export async function connectAuditDatabase(
+  sourceEnv: Record<string, string | undefined> = process.env,
+  options: ConnectAuditDatabaseOptions = {}
+): Promise<ConnectedAuditClient> {
+  const isProduction = sourceEnv.NODE_ENV === "production";
+  const { prefix, roles } = assertAuditWorkerPostgresConfigured(sourceEnv);
+  const auditPolicy = resolveAuditWorkerPoolPolicy({
+    auditUrl: sourceEnv.DATABASE_AUDIT_URL,
+    pgbouncerMode: sourceEnv.DB_PGBOUNCER_MODE,
+  });
+  const auditUrl = resolveRuntimeDatasourceUrl(
+    sourceEnv.DATABASE_AUDIT_URL!,
+    "DATABASE_AUDIT_URL",
+    auditPolicy.audit,
+    !isProduction
+  );
+
+  const makeClient = options.clientFactory ?? createPrismaClient;
+  const executor = options.identityExecutor ?? queryPostgresRoleIdentity;
+
+  let auditClient: PrismaClient | null = null;
+  let disconnectAuditOnError = false;
+  try {
+    auditClient = makeClient(auditUrl);
+
+    assertNotDefaultSingleton(auditClient, "auditPrisma", "audit maintenance worker");
+
+    const forbiddenSharedClients: Array<PrismaClient | undefined> = [
+      prisma,
+      authPrisma,
+      adminPrisma,
+      activeRuntimeClients?.appPrisma,
+      activeRuntimeClients?.authPrisma,
+      activeRuntimeClients?.adminPrisma,
+      options.existingRuntimeClients?.appPrisma,
+      options.existingRuntimeClients?.authPrisma,
+      options.existingRuntimeClients?.adminPrisma,
+    ];
+    if (forbiddenSharedClients.some((other) => other && Object.is(auditClient, other))) {
+      throw new DatabaseConfigurationError(
+        "AUDIT DATABASE CONFIGURATION ERROR: Audit Prisma client must be distinct from app, auth, and admin clients."
+      );
+    }
+
+    disconnectAuditOnError = true;
+    await auditClient.$connect();
+    const identity = await verifyConnectedRuntimeRoleIdentity(
+      auditClient,
+      "audit",
+      roles.audit,
+      prefix,
+      executor
+    );
+
+    const siblingIdentities = [
+      activeRuntimeClients?.identities.app.currentUser,
+      activeRuntimeClients?.identities.auth.currentUser,
+      activeRuntimeClients?.identities.admin.currentUser,
+      options.existingRuntimeIdentities?.app,
+      options.existingRuntimeIdentities?.auth,
+      options.existingRuntimeIdentities?.admin,
+    ].filter((name): name is string => Boolean(name));
+
+    if (siblingIdentities.includes(identity.currentUser)) {
+      throw new DatabaseConfigurationError(
+        "DATABASE IDENTITY VERIFICATION FAILED: Audit pool resolved to the same PostgreSQL identity as app, auth, or admin pools."
+      );
+    }
+
+    const connected: ConnectedAuditClient = {
+      auditPrisma: auditClient,
+      identity,
+    };
+    activeAuditClient = connected;
+    return connected;
+  } catch (err) {
+    activeAuditClient = null;
+    if (auditClient && disconnectAuditOnError) {
+      await disconnectUniqueClients([auditClient]);
+    }
+    if (err instanceof DatabaseConfigurationError) {
+      throw new DatabaseConfigurationError(sanitizeUrlSecrets(err.message));
+    }
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    throw new DatabaseConfigurationError(
+      `AUDIT DATABASE STARTUP VERIFICATION FAILED: ${sanitizeUrlSecrets(rawMsg)}`
+    );
+  }
+}
+
+/**
+ * Gracefully disconnects an active or explicit Audit Maintenance Worker PrismaClient cleanly.
+ */
+export async function disconnectAuditDatabase(
+  explicitClient?: PrismaClient,
+  options: DisconnectDatabaseOptions = {}
+): Promise<void> {
+  const target = explicitClient ?? activeAuditClient?.auditPrisma;
+  if (
+    !explicitClient ||
+    (activeAuditClient && Object.is(explicitClient, activeAuditClient.auditPrisma))
+  ) {
+    activeAuditClient = null;
+  }
+  if (!target) {
+    return;
+  }
+
+  const disconnectErrors = await disconnectUniqueClients([target], options.timeoutMs);
+  if (disconnectErrors.length > 0) {
+    throw new Error(
+      `Audit PostgreSQL disconnect failed (${disconnectErrors.length} error(s)): ${disconnectErrors.join("; ")}`
     );
   }
 }

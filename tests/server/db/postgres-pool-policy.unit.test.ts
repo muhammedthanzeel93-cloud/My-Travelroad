@@ -25,6 +25,7 @@ import {
   MIN_COMBINED_RUNTIME_CONNECTIONS,
   MIN_POSTGRES_CONNECTION_LIMIT,
   SUPPORTED_PRISMA_POSTGRES_QUERY_PARAMS,
+  assertDeploymentPoolBudgetWithinLimit,
   calculateDeploymentPoolBudget,
   getUnsupportedPrismaQueryParams,
   inspectPooledEndpointIndicators,
@@ -1064,6 +1065,39 @@ describe("PostgreSQL Connection Pool Limits & PgBouncer Enforcement (TASK 02-B2-
           operationalReserveConnections: 5,
         })
       ).toThrow(/DB_MAX_POOL_CONNECTIONS/);
+
+      // Audit connections default to 1, cap at 2, and assertDeploymentPoolBudgetWithinLimit rejects overflows
+      const defaultAuditBudget = calculateDeploymentPoolBudget({
+        perInstanceMaxConnections: 20,
+        maxReplicas: 2,
+        migrationConnections: 2,
+        operationalReserveConnections: 5,
+        databaseMaxConnections: 50,
+      });
+      expect(defaultAuditBudget.auditMaintenanceConnections).toBe(1);
+      expect(defaultAuditBudget.totalMaxDatabaseConnections).toBe(48);
+      expect(defaultAuditBudget.withinDatabaseLimit).toBe(true);
+
+      expect(() =>
+        calculateDeploymentPoolBudget({
+          perInstanceMaxConnections: 20,
+          maxReplicas: 2,
+          migrationConnections: 2,
+          auditMaintenanceConnections: 3,
+          operationalReserveConnections: 5,
+        })
+      ).toThrow(/auditMaintenanceConnections/);
+
+      expect(() =>
+        assertDeploymentPoolBudgetWithinLimit({
+          perInstanceMaxConnections: 20,
+          maxReplicas: 2,
+          migrationConnections: 2,
+          auditMaintenanceConnections: 2,
+          operationalReserveConnections: 5,
+          databaseMaxConnections: 48,
+        })
+      ).toThrow(/exceeds total databaseMaxConnections/);
     });
   });
 

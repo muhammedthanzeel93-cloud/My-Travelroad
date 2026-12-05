@@ -9,6 +9,7 @@
  *     DATABASE_URL       -> app_user_login
  *     DATABASE_AUTH_URL  -> auth_service_login
  *     DATABASE_ADMIN_URL -> admin_service_login
+ *     DATABASE_AUDIT_URL -> audit_maintenance_login
  *     DIRECT_URL         -> migration_owner
  * - Enforces bounded Prisma connection_limit, timeout bounds (connect_timeout, pool_timeout,
  *   socket_timeout, statement_cache_size), combined replica connection budget, duplicate
@@ -74,18 +75,31 @@ export const MIN_POSTGRES_CONNECTION_LIMIT = 1;
 export const MAX_APP_CONNECTION_LIMIT = 15;
 export const MAX_AUTH_CONNECTION_LIMIT = 10;
 export const MAX_ADMIN_CONNECTION_LIMIT = 10;
+export const DEFAULT_AUDIT_CONNECTION_LIMIT = 1;
+export const MIN_AUDIT_CONNECTION_LIMIT = 0;
+export const MAX_AUDIT_CONNECTION_LIMIT = 2;
 export const MAX_DIRECT_CONNECTION_LIMIT = 5;
 
 export const DEFAULT_ROLE_CONNECTION_LIMITS = {
   DATABASE_URL: 10,
   DATABASE_AUTH_URL: 5,
   DATABASE_ADMIN_URL: 5,
+  DATABASE_AUDIT_URL: DEFAULT_AUDIT_CONNECTION_LIMIT,
+} as const;
+
+export const CANONICAL_CONNECTION_IDENTITIES = {
+  DATABASE_URL: "app_user_login",
+  DATABASE_AUTH_URL: "auth_service_login",
+  DATABASE_ADMIN_URL: "admin_service_login",
+  DATABASE_AUDIT_URL: "audit_maintenance_login",
+  DIRECT_URL: "migration_owner",
 } as const;
 
 export const MAX_ROLE_CONNECTION_LIMITS: Record<PostgresConnectionField, number> = {
   DATABASE_URL: MAX_APP_CONNECTION_LIMIT,
   DATABASE_AUTH_URL: MAX_AUTH_CONNECTION_LIMIT,
   DATABASE_ADMIN_URL: MAX_ADMIN_CONNECTION_LIMIT,
+  DATABASE_AUDIT_URL: MAX_AUDIT_CONNECTION_LIMIT,
   DIRECT_URL: MAX_DIRECT_CONNECTION_LIMIT,
 };
 
@@ -106,13 +120,6 @@ export const MAX_PG_SOCKET_TIMEOUT_SEC = 60;
 
 export const MIN_PG_STATEMENT_CACHE_SIZE = 0;
 export const MAX_PG_STATEMENT_CACHE_SIZE = 1000;
-
-export const CANONICAL_CONNECTION_IDENTITIES = {
-  DATABASE_URL: "app_user_login",
-  DATABASE_AUTH_URL: "auth_service_login",
-  DATABASE_ADMIN_URL: "admin_service_login",
-  DIRECT_URL: "migration_owner",
-} as const;
 
 const NOLOGIN_GROUP_ROLES = new Set([
   "app_user",
@@ -144,7 +151,9 @@ export type PostgresEnvField =
   | "DB_USERNAME_PREFIX"
   | "DB_POOLER_TENANT_ID"
   | "DB_MAX_POOL_CONNECTIONS"
-  | "DB_PGBOUNCER_MODE";
+  | "DB_PGBOUNCER_MODE"
+  | "DB_DEPLOYMENT_MAX_CONNECTIONS"
+  | "DB_MAX_REPLICAS";
 
 export interface ProductionPostgresIssue {
   field: PostgresEnvField;
@@ -155,12 +164,18 @@ export interface ProductionPostgresInputs {
   databaseUrl?: string;
   authUrl?: string;
   adminUrl?: string;
+  auditUrl?: string;
   directUrl?: string;
   expectedDatabaseName?: string;
   usernamePrefix?: string;
   poolerTenantId?: string;
   maxCombinedConnections?: number | string;
   pgbouncerMode?: string;
+  auditWorkerEnabled?: boolean;
+  deploymentMaxConnections?: number | string;
+  maxReplicas?: number | string;
+  migrationConnections?: number | string;
+  operationalReserveConnections?: number | string;
 }
 
 export interface PooledEndpointIndicators {
@@ -406,57 +421,56 @@ export function parsePgBouncerModeSetting(raw?: string): {
   return { value: trimmed as PgBouncerServerMode };
 }
 
-export function parseMaxPoolConnectionsBudget(raw?: number | string): {
-  value: number;
-  issue?: ProductionPostgresIssue;
-} {
+export function parseOptionalBoundedIntegerSetting(
+  raw: number | string | undefined,
+  field: PostgresEnvField,
+  min: number,
+  max: number,
+  defaultValue?: number
+): { value: number | undefined; issue?: ProductionPostgresIssue } {
+  const rangeMessage = `${field} must be an integer between ${min} and ${max}.`;
   if (raw === undefined) {
-    return { value: DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS };
+    return { value: defaultValue };
   }
 
   let parsed: number;
   if (typeof raw === "string") {
     const trimmed = raw.trim();
     if (trimmed === "") {
-      return { value: DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS };
+      return { value: defaultValue };
     }
     if (!/^\d+$/.test(trimmed)) {
-      return {
-        value: DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS,
-        issue: {
-          field: "DB_MAX_POOL_CONNECTIONS",
-          message: `DB_MAX_POOL_CONNECTIONS must be an integer between ${MIN_COMBINED_RUNTIME_CONNECTIONS} and ${HARD_MAX_COMBINED_RUNTIME_CONNECTIONS}.`,
-        },
-      };
+      return { value: defaultValue, issue: { field, message: rangeMessage } };
     }
     parsed = Number.parseInt(trimmed, 10);
   } else if (typeof raw === "number") {
     parsed = raw;
   } else {
-    return {
-      value: DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS,
-      issue: {
-        field: "DB_MAX_POOL_CONNECTIONS",
-        message: `DB_MAX_POOL_CONNECTIONS must be an integer between ${MIN_COMBINED_RUNTIME_CONNECTIONS} and ${HARD_MAX_COMBINED_RUNTIME_CONNECTIONS}.`,
-      },
-    };
+    return { value: defaultValue, issue: { field, message: rangeMessage } };
   }
 
-  if (
-    !Number.isSafeInteger(parsed) ||
-    parsed < MIN_COMBINED_RUNTIME_CONNECTIONS ||
-    parsed > HARD_MAX_COMBINED_RUNTIME_CONNECTIONS
-  ) {
-    return {
-      value: DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS,
-      issue: {
-        field: "DB_MAX_POOL_CONNECTIONS",
-        message: `DB_MAX_POOL_CONNECTIONS must be an integer between ${MIN_COMBINED_RUNTIME_CONNECTIONS} and ${HARD_MAX_COMBINED_RUNTIME_CONNECTIONS}.`,
-      },
-    };
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    return { value: defaultValue, issue: { field, message: rangeMessage } };
   }
 
   return { value: parsed };
+}
+
+export function parseMaxPoolConnectionsBudget(raw?: number | string): {
+  value: number;
+  issue?: ProductionPostgresIssue;
+} {
+  const { value, issue } = parseOptionalBoundedIntegerSetting(
+    raw,
+    "DB_MAX_POOL_CONNECTIONS",
+    MIN_COMBINED_RUNTIME_CONNECTIONS,
+    HARD_MAX_COMBINED_RUNTIME_CONNECTIONS,
+    DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS
+  );
+  return {
+    value: value ?? DEFAULT_MAX_COMBINED_RUNTIME_CONNECTIONS,
+    issue,
+  };
 }
 
 interface BoundedIntegerParamSpec {
@@ -643,6 +657,7 @@ export function validatePostgresUrlPoolAndPgBouncerParams(
 
   if (
     isRuntime &&
+    field !== "DATABASE_AUDIT_URL" &&
     connectionLimit !== undefined &&
     connectionLimit > options.maxCombinedConnections
   ) {
@@ -919,6 +934,7 @@ export interface ExpectedRuntimeRolesResolution {
     app: string;
     auth: string;
     admin: string;
+    audit: string;
   };
   issues: ProductionPostgresIssue[];
 }
@@ -952,6 +968,7 @@ export function resolveExpectedRuntimeRoles(inputs: {
       app: `${validPrefix}${CANONICAL_CONNECTION_IDENTITIES.DATABASE_URL}`,
       auth: `${validPrefix}${CANONICAL_CONNECTION_IDENTITIES.DATABASE_AUTH_URL}`,
       admin: `${validPrefix}${CANONICAL_CONNECTION_IDENTITIES.DATABASE_ADMIN_URL}`,
+      audit: `${validPrefix}${CANONICAL_CONNECTION_IDENTITIES.DATABASE_AUDIT_URL}`,
     },
     issues,
   };
@@ -961,9 +978,11 @@ export interface DeploymentPoolBudgetInputs {
   perInstanceMaxConnections?: number | string;
   maxReplicas: number;
   migrationConnections: number;
-  auditMaintenanceConnections: number;
+  auditMaintenanceConnections?: number;
   operationalReserveConnections: number;
   databaseMaxConnections?: number;
+  /** When true, throws an Error if totalMaxDatabaseConnections exceeds databaseMaxConnections. */
+  enforceDatabaseLimit?: boolean;
 }
 
 export interface DeploymentPoolBudgetSummary {
@@ -988,7 +1007,7 @@ function assertBoundedInt(value: number, label: string, min: number, max: number
 
 /**
  * Calculates deployment-wide PostgreSQL connection consumption across all application replicas
- * plus migration_owner, audit_maintenance_login, and operational/monitoring reserves.
+ * plus migration_owner, audit_maintenance_login (default 1, max 2), and operational/monitoring reserves.
  * Note: DB_MAX_POOL_CONNECTIONS bounds a SINGLE application instance only; deployment-wide safety
  * depends on (maxReplicas * DB_MAX_POOL_CONNECTIONS + reserves) fitting PostgreSQL / PgBouncer capacity.
  */
@@ -1008,10 +1027,10 @@ export function calculateDeploymentPoolBudget(
     50
   );
   const auditMaintenanceConnections = assertBoundedInt(
-    inputs.auditMaintenanceConnections,
+    inputs.auditMaintenanceConnections ?? DEFAULT_AUDIT_CONNECTION_LIMIT,
     "auditMaintenanceConnections",
-    0,
-    50
+    MIN_AUDIT_CONNECTION_LIMIT,
+    MAX_AUDIT_CONNECTION_LIMIT
   );
   const operationalReserveConnections = assertBoundedInt(
     inputs.operationalReserveConnections,
@@ -1035,6 +1054,11 @@ export function calculateDeploymentPoolBudget(
       100_000
     );
     withinDatabaseLimit = totalMaxDatabaseConnections <= databaseMaxConnections;
+    if (inputs.enforceDatabaseLimit && !withinDatabaseLimit) {
+      throw new Error(
+        `Deployment PostgreSQL connection budget (${totalMaxDatabaseConnections}) exceeds total databaseMaxConnections (${databaseMaxConnections}).`
+      );
+    }
   }
 
   return {
@@ -1048,6 +1072,61 @@ export function calculateDeploymentPoolBudget(
     totalMaxDatabaseConnections,
     databaseMaxConnections,
     withinDatabaseLimit,
+  };
+}
+
+/**
+ * Enforces that total deployment PostgreSQL connections (API replicas + migration + audit worker +
+ * operational reserve) do not exceed total PostgreSQL capacity.
+ */
+export function assertDeploymentPoolBudgetWithinLimit(
+  inputs: Omit<DeploymentPoolBudgetInputs, "enforceDatabaseLimit"> & {
+    databaseMaxConnections: number;
+  }
+): DeploymentPoolBudgetSummary {
+  return calculateDeploymentPoolBudget({
+    ...inputs,
+    enforceDatabaseLimit: true,
+  });
+}
+
+function resolveSingleRolePoolPolicy(
+  field: "DATABASE_URL" | "DATABASE_AUTH_URL" | "DATABASE_ADMIN_URL" | "DATABASE_AUDIT_URL",
+  raw: string | undefined,
+  maxCombinedConnections: number,
+  pgbouncerMode?: PgBouncerServerMode
+): ResolvedRolePoolPolicy {
+  const defaultLimit = DEFAULT_ROLE_CONNECTION_LIMITS[field];
+  const parsedUrl = raw && isValidPostgresUrl(raw.trim()) ? parseUrlSafely(raw.trim()) : null;
+  if (!parsedUrl) {
+    return {
+      connectionLimit: defaultLimit,
+      connectTimeout: DEFAULT_PG_CONNECT_TIMEOUT_SEC,
+      poolTimeout: DEFAULT_PG_POOL_TIMEOUT_SEC,
+      connectionLimitSource: "default",
+      connectTimeoutSource: "default",
+      poolTimeoutSource: "default",
+      isPooled: false,
+    };
+  }
+
+  const { parsed } = validatePostgresUrlPoolAndPgBouncerParams(field, parsedUrl, {
+    requireExplicitPoolAndTimeouts: false,
+    maxCombinedConnections,
+    pgbouncerMode,
+  });
+
+  return {
+    connectionLimit: parsed.connectionLimit ?? defaultLimit,
+    connectTimeout: parsed.connectTimeout ?? DEFAULT_PG_CONNECT_TIMEOUT_SEC,
+    poolTimeout: parsed.poolTimeout ?? DEFAULT_PG_POOL_TIMEOUT_SEC,
+    socketTimeout: parsed.socketTimeout,
+    statementCacheSize: parsed.statementCacheSize,
+    connectionLimitSource: parsed.connectionLimit !== undefined ? "explicit" : "default",
+    connectTimeoutSource: parsed.connectTimeout !== undefined ? "explicit" : "default",
+    poolTimeoutSource: parsed.poolTimeout !== undefined ? "explicit" : "default",
+    isPooled: parsed.indicators.isDetectedPoolerEndpoint,
+    poolerIndicators: parsed.indicators,
   };
 }
 
@@ -1066,47 +1145,24 @@ export function resolveRuntimePoolPolicy(
   );
   const { value: pgbouncerMode } = parsePgBouncerModeSetting(inputs.pgbouncerMode);
 
-  const resolveRole = (
-    field: "DATABASE_URL" | "DATABASE_AUTH_URL" | "DATABASE_ADMIN_URL",
-    raw?: string
-  ): ResolvedRolePoolPolicy => {
-    const defaultLimit = DEFAULT_ROLE_CONNECTION_LIMITS[field];
-    const parsedUrl = raw && isValidPostgresUrl(raw.trim()) ? parseUrlSafely(raw.trim()) : null;
-    if (!parsedUrl) {
-      return {
-        connectionLimit: defaultLimit,
-        connectTimeout: DEFAULT_PG_CONNECT_TIMEOUT_SEC,
-        poolTimeout: DEFAULT_PG_POOL_TIMEOUT_SEC,
-        connectionLimitSource: "default",
-        connectTimeoutSource: "default",
-        poolTimeoutSource: "default",
-        isPooled: false,
-      };
-    }
-
-    const { parsed } = validatePostgresUrlPoolAndPgBouncerParams(field, parsedUrl, {
-      requireExplicitPoolAndTimeouts: false,
-      maxCombinedConnections,
-      pgbouncerMode,
-    });
-
-    return {
-      connectionLimit: parsed.connectionLimit ?? defaultLimit,
-      connectTimeout: parsed.connectTimeout ?? DEFAULT_PG_CONNECT_TIMEOUT_SEC,
-      poolTimeout: parsed.poolTimeout ?? DEFAULT_PG_POOL_TIMEOUT_SEC,
-      socketTimeout: parsed.socketTimeout,
-      statementCacheSize: parsed.statementCacheSize,
-      connectionLimitSource: parsed.connectionLimit !== undefined ? "explicit" : "default",
-      connectTimeoutSource: parsed.connectTimeout !== undefined ? "explicit" : "default",
-      poolTimeoutSource: parsed.poolTimeout !== undefined ? "explicit" : "default",
-      isPooled: parsed.indicators.isDetectedPoolerEndpoint,
-      poolerIndicators: parsed.indicators,
-    };
-  };
-
-  const app = resolveRole("DATABASE_URL", inputs.databaseUrl);
-  const auth = resolveRole("DATABASE_AUTH_URL", inputs.authUrl);
-  const admin = resolveRole("DATABASE_ADMIN_URL", inputs.adminUrl);
+  const app = resolveSingleRolePoolPolicy(
+    "DATABASE_URL",
+    inputs.databaseUrl,
+    maxCombinedConnections,
+    pgbouncerMode
+  );
+  const auth = resolveSingleRolePoolPolicy(
+    "DATABASE_AUTH_URL",
+    inputs.authUrl,
+    maxCombinedConnections,
+    pgbouncerMode
+  );
+  const admin = resolveSingleRolePoolPolicy(
+    "DATABASE_ADMIN_URL",
+    inputs.adminUrl,
+    maxCombinedConnections,
+    pgbouncerMode
+  );
 
   return {
     app,
@@ -1117,6 +1173,31 @@ export function resolveRuntimePoolPolicy(
   };
 }
 
+export interface ResolvedAuditWorkerPoolPolicy {
+  audit: ResolvedRolePoolPolicy;
+  maxAuditConnections: number;
+}
+
+/**
+ * Resolves the effective PostgreSQL connection pool policy for the isolated Audit Maintenance Worker
+ * (`DATABASE_AUDIT_URL`), defaulting connection_limit to 1 and bounding to MAX_AUDIT_CONNECTION_LIMIT (2).
+ */
+export function resolveAuditWorkerPoolPolicy(
+  inputs: Pick<ProductionPostgresInputs, "auditUrl" | "pgbouncerMode">
+): ResolvedAuditWorkerPoolPolicy {
+  const { value: pgbouncerMode } = parsePgBouncerModeSetting(inputs.pgbouncerMode);
+  const audit = resolveSingleRolePoolPolicy(
+    "DATABASE_AUDIT_URL",
+    inputs.auditUrl,
+    MAX_AUDIT_CONNECTION_LIMIT,
+    pgbouncerMode
+  );
+  return {
+    audit,
+    maxAuditConnections: MAX_AUDIT_CONNECTION_LIMIT,
+  };
+}
+
 /**
  * Materializes documented connection_limit and timeout defaults onto an ALREADY VALIDATED
  * non-production datasource URL when omitted. Verifies only Prisma-supported parameters are present
@@ -1124,7 +1205,7 @@ export function resolveRuntimePoolPolicy(
  */
 export function resolveRuntimeDatasourceUrl(
   validatedUrl: string,
-  field: "DATABASE_URL" | "DATABASE_AUTH_URL" | "DATABASE_ADMIN_URL",
+  field: "DATABASE_URL" | "DATABASE_AUTH_URL" | "DATABASE_ADMIN_URL" | "DATABASE_AUDIT_URL",
   policy: ResolvedRolePoolPolicy,
   applyDefaultsWhenOmitted: boolean
 ): string {
@@ -1166,7 +1247,7 @@ export function resolveRuntimeDatasourceUrl(
 
 /**
  * Validates pool sizing, timeout bounds, duplicate parameters, Prisma query allowlist, and
- * PgBouncer / unpooled DIRECT_URL rules across all provided PostgreSQL environment variables.
+ * PgBouncer / unpooled DIRECT_URL / audit pool rules across all provided PostgreSQL env variables.
  */
 export function validatePostgresPoolPolicyForEnv(
   inputs: Pick<
@@ -1174,9 +1255,13 @@ export function validatePostgresPoolPolicyForEnv(
     | "databaseUrl"
     | "authUrl"
     | "adminUrl"
+    | "auditUrl"
     | "directUrl"
     | "maxCombinedConnections"
     | "pgbouncerMode"
+    | "auditWorkerEnabled"
+    | "deploymentMaxConnections"
+    | "maxReplicas"
   > & { nodeEnv?: string }
 ): ProductionPostgresIssue[] {
   const issues: ProductionPostgresIssue[] = [];
@@ -1232,6 +1317,30 @@ export function validatePostgresPoolPolicyForEnv(
     });
   }
 
+  let resolvedAuditConnections = inputs.auditWorkerEnabled ? DEFAULT_AUDIT_CONNECTION_LIMIT : 0;
+  let auditLimitValid = true;
+  const auditRaw = inputs.auditUrl?.trim();
+  if (auditRaw) {
+    const auditUrl = isValidPostgresUrl(auditRaw) ? parseUrlSafely(auditRaw) : null;
+    if (auditUrl) {
+      const auditValidation = validatePostgresUrlPoolAndPgBouncerParams(
+        "DATABASE_AUDIT_URL",
+        auditUrl,
+        {
+          requireExplicitPoolAndTimeouts,
+          maxCombinedConnections: MAX_AUDIT_CONNECTION_LIMIT,
+          pgbouncerMode,
+        }
+      );
+      issues.push(...auditValidation.issues);
+      auditLimitValid = !auditValidation.issues.some((i) =>
+        i.message.includes("'connection_limit'")
+      );
+      resolvedAuditConnections =
+        auditValidation.parsed.connectionLimit ?? DEFAULT_AUDIT_CONNECTION_LIMIT;
+    }
+  }
+
   if (inputs.directUrl?.trim()) {
     const directUrl = isValidPostgresUrl(inputs.directUrl.trim())
       ? parseUrlSafely(inputs.directUrl.trim())
@@ -1263,22 +1372,28 @@ export function validatePostgresPoolPolicyForEnv(
     }
   }
 
+  if (auditLimitValid) {
+    validateDeploymentPoolBudgetInputs(
+      inputs,
+      resolvedAuditConnections,
+      maxCombinedConnections,
+      issues
+    );
+  }
+
   return issues;
 }
 
-/**
- * Validates runtime application PostgreSQL URLs (and DIRECT_URL when strict production mode is enabled)
- * for existence, exact canonical identity mapping, distinct role identities, shared target database,
- * TLS, bounded pool/timeout parameters, PgBouncer transaction compatibility, and unpooled migrations
- * without exposing credentials or hosts.
- */
-export function validateRuntimeStartupPostgresEnvironment(
-  inputs: ProductionPostgresInputs,
-  options: RuntimeStartupPostgresOptions = {}
-): ProductionPostgresIssue[] {
-  const requireStrictProd = options.requireStrictProductionSecurity ?? true;
+interface RoleDefinitionSpec {
+  field: PostgresConnectionField;
+  label: string;
+  raw?: string;
+  isRuntime: boolean;
+  missingMessage: string;
+}
+
+function validateSharedPostgresOptions(inputs: ProductionPostgresInputs) {
   const issues: ProductionPostgresIssue[] = [];
-  const expectedDb = inputs.expectedDatabaseName?.trim() || undefined;
   const rawPrefix = inputs.usernamePrefix?.trim() || undefined;
   const rawTenantId = inputs.poolerTenantId?.trim() || undefined;
 
@@ -1313,47 +1428,60 @@ export function validateRuntimeStartupPostgresEnvironment(
     }
   }
 
-  const directRaw = inputs.directUrl?.trim();
-  const definitions: Array<{
-    field: PostgresConnectionField;
-    label: string;
-    raw?: string;
-    isRuntime: boolean;
-  }> = [
-    { field: "DATABASE_URL", label: "public application", raw: inputs.databaseUrl?.trim(), isRuntime: true },
-    { field: "DATABASE_AUTH_URL", label: "authentication", raw: inputs.authUrl?.trim(), isRuntime: true },
-    { field: "DATABASE_ADMIN_URL", label: "administrative", raw: inputs.adminUrl?.trim(), isRuntime: true },
-    ...(requireStrictProd || directRaw
-      ? [{ field: "DIRECT_URL" as const, label: "migration", raw: directRaw, isRuntime: false }]
-      : []),
-  ];
+  return {
+    issues,
+    rawPrefix,
+    rawTenantId,
+    validPrefix,
+    validTenantId,
+    maxCombinedConnections,
+    pgbouncerMode,
+  };
+}
 
+function evaluateRoleUrlEntries(
+  definitions: RoleDefinitionSpec[],
+  config: {
+    requireStrictProd: boolean;
+    maxCombinedConnections: number;
+    pgbouncerMode?: PgBouncerServerMode;
+    expectedDb?: string;
+    rawPrefix?: string;
+    validPrefix: string;
+    rawTenantId?: string;
+    validTenantId?: string;
+  },
+  issues: ProductionPostgresIssue[]
+): ParsedRoleUrlEntry[] {
   const entries: ParsedRoleUrlEntry[] = definitions.map((def) => {
     const parsed = def.raw && isValidPostgresUrl(def.raw) ? parseUrlSafely(def.raw) : null;
     const poolValidation = parsed
       ? validatePostgresUrlPoolAndPgBouncerParams(def.field, parsed, {
-          requireExplicitPoolAndTimeouts: requireStrictProd && def.isRuntime,
-          maxCombinedConnections,
-          pgbouncerMode,
+          requireExplicitPoolAndTimeouts: config.requireStrictProd && def.isRuntime,
+          maxCombinedConnections:
+            def.field === "DATABASE_AUDIT_URL"
+              ? MAX_AUDIT_CONNECTION_LIMIT
+              : config.maxCombinedConnections,
+          pgbouncerMode: config.pgbouncerMode,
         })
       : undefined;
     return {
-      ...def,
+      field: def.field,
+      label: def.label,
+      raw: def.raw,
       parsed,
       poolValidation,
       username: parsed ? extractNormalizedUsername(parsed) : "",
       databaseName: parsed ? extractDatabaseName(parsed) : null,
+      isRuntime: def.isRuntime,
     };
   });
 
-  for (const entry of entries) {
+  entries.forEach((entry, idx) => {
+    const def = definitions[idx];
     if (!entry.raw) {
-      const msg =
-        entry.field === "DIRECT_URL"
-          ? "DIRECT_URL is required in production for unpooled database migrations."
-          : `${entry.field} is required for ${entry.label} role isolation.`;
-      issues.push({ field: entry.field, message: msg });
-      continue;
+      issues.push({ field: entry.field, message: def.missingMessage });
+      return;
     }
 
     if (!entry.parsed || !entry.poolValidation) {
@@ -1361,18 +1489,18 @@ export function validateRuntimeStartupPostgresEnvironment(
         field: entry.field,
         message: `${entry.field} must be a valid postgresql:// or postgres:// URL.`,
       });
-      continue;
+      return;
     }
 
     issues.push(...entry.poolValidation.issues);
 
     const isLocalHost = isLocalHostname(entry.parsed.hostname);
-    if (requireStrictProd && isLocalHost) {
+    if (config.requireStrictProd && isLocalHost) {
       issues.push({
         field: entry.field,
         message: `${entry.field} in production cannot target local loopback hostnames.`,
       });
-      continue;
+      return;
     }
 
     const sslMode = entry.poolValidation.parsed.sslModeValue;
@@ -1392,8 +1520,8 @@ export function validateRuntimeStartupPostgresEnvironment(
         message: `${entry.field} must specify an explicit database login identity.`,
       });
     } else if (
-      (!rawPrefix || validPrefix) &&
-      (!rawTenantId || validTenantId)
+      (!config.rawPrefix || config.validPrefix) &&
+      (!config.rawTenantId || config.validTenantId)
     ) {
       const mismatch = classifyIdentityMismatch(
         entry.field,
@@ -1401,14 +1529,11 @@ export function validateRuntimeStartupPostgresEnvironment(
         entry.username,
         entry.parsed,
         CANONICAL_CONNECTION_IDENTITIES[entry.field],
-        validPrefix,
-        validTenantId
+        config.validPrefix,
+        config.validTenantId
       );
       if (mismatch) {
-        issues.push({
-          field: entry.field,
-          message: mismatch,
-        });
+        issues.push({ field: entry.field, message: mismatch });
       }
     }
 
@@ -1417,22 +1542,198 @@ export function validateRuntimeStartupPostgresEnvironment(
         field: entry.field,
         message: `${entry.field} must specify an explicit target PostgreSQL database name.`,
       });
-    } else if (expectedDb && entry.databaseName !== expectedDb) {
+    } else if (config.expectedDb && entry.databaseName !== config.expectedDb) {
       issues.push({
         field: entry.field,
         message: `${entry.field} does not target the expected PostgreSQL database specified by DATABASE_NAME.`,
       });
     }
+  });
+
+  return entries;
+}
+
+function validateDeploymentPoolBudgetInputs(
+  inputs: ProductionPostgresInputs,
+  auditConnections: number,
+  maxCombinedConnections: number,
+  issues: ProductionPostgresIssue[]
+): void {
+  const deploymentLimit = parseOptionalBoundedIntegerSetting(
+    inputs.deploymentMaxConnections,
+    "DB_DEPLOYMENT_MAX_CONNECTIONS",
+    1,
+    100_000
+  );
+  if (deploymentLimit.issue) {
+    issues.push(deploymentLimit.issue);
   }
+
+  const maxReplicasParsed = parseOptionalBoundedIntegerSetting(
+    inputs.maxReplicas,
+    "DB_MAX_REPLICAS",
+    1,
+    1000,
+    1
+  );
+  if (maxReplicasParsed.issue) {
+    issues.push(maxReplicasParsed.issue);
+  }
+
+  if (deploymentLimit.value === undefined || deploymentLimit.issue || maxReplicasParsed.issue) {
+    return;
+  }
+
+  const migrationConnections =
+    typeof inputs.migrationConnections === "number"
+      ? inputs.migrationConnections
+      : typeof inputs.migrationConnections === "string" &&
+          /^\d+$/.test(inputs.migrationConnections.trim())
+        ? Number.parseInt(inputs.migrationConnections.trim(), 10)
+        : 0;
+  const operationalReserveConnections =
+    typeof inputs.operationalReserveConnections === "number"
+      ? inputs.operationalReserveConnections
+      : typeof inputs.operationalReserveConnections === "string" &&
+          /^\d+$/.test(inputs.operationalReserveConnections.trim())
+        ? Number.parseInt(inputs.operationalReserveConnections.trim(), 10)
+        : 0;
+
+  try {
+    const budget = calculateDeploymentPoolBudget({
+      perInstanceMaxConnections: maxCombinedConnections,
+      maxReplicas: maxReplicasParsed.value ?? 1,
+      migrationConnections,
+      auditMaintenanceConnections: auditConnections,
+      operationalReserveConnections,
+      databaseMaxConnections: deploymentLimit.value,
+    });
+    if (budget.withinDatabaseLimit === false) {
+      issues.push({
+        field: "DB_DEPLOYMENT_MAX_CONNECTIONS",
+        message: `Total deployment PostgreSQL connection budget (${budget.totalMaxDatabaseConnections} = ${budget.maxAppConnections} API + ${budget.auditMaintenanceConnections} audit + ${budget.migrationConnections + budget.operationalReserveConnections} other reserves) exceeds DB_DEPLOYMENT_MAX_CONNECTIONS (${budget.databaseMaxConnections}).`,
+      });
+    }
+  } catch (err) {
+    issues.push({
+      field: "DB_DEPLOYMENT_MAX_CONNECTIONS",
+      message: err instanceof Error ? err.message : "Invalid deployment PostgreSQL connection budget.",
+    });
+  }
+}
+
+function assertDistinctPairwise(
+  entryA: ParsedRoleUrlEntry | undefined,
+  entryB: ParsedRoleUrlEntry | undefined,
+  issues: ProductionPostgresIssue[]
+): void {
+  if (!entryA?.raw || !entryB?.raw) return;
+  if (entryA.raw === entryB.raw) {
+    issues.push({
+      field: entryA.field,
+      message: `${entryA.field} must be distinct from ${entryB.field}.`,
+    });
+  } else if (
+    entryA.username &&
+    entryB.username &&
+    entryA.username.toLowerCase() === entryB.username.toLowerCase()
+  ) {
+    issues.push({
+      field: entryA.field,
+      message: `${entryA.field} and ${entryB.field} must authenticate as distinct database roles.`,
+    });
+  }
+}
+
+/**
+ * Validates runtime application PostgreSQL URLs (plus optional DATABASE_AUDIT_URL, or mandatory
+ * when auditWorkerEnabled is true, and DIRECT_URL when strict production mode is enabled)
+ * without exposing credentials or hosts.
+ */
+export function validateRuntimeStartupPostgresEnvironment(
+  inputs: ProductionPostgresInputs,
+  options: RuntimeStartupPostgresOptions = {}
+): ProductionPostgresIssue[] {
+  const requireStrictProd = options.requireStrictProductionSecurity ?? true;
+  const expectedDb = inputs.expectedDatabaseName?.trim() || undefined;
+  const shared = validateSharedPostgresOptions(inputs);
+  const issues = [...shared.issues];
+
+  const auditRaw = inputs.auditUrl?.trim();
+  const requireAuditUrl = Boolean(inputs.auditWorkerEnabled);
+  const directRaw = inputs.directUrl?.trim();
+
+  const definitions: RoleDefinitionSpec[] = [
+    {
+      field: "DATABASE_URL",
+      label: "public application",
+      raw: inputs.databaseUrl?.trim(),
+      isRuntime: true,
+      missingMessage: "DATABASE_URL is required for public application role isolation.",
+    },
+    {
+      field: "DATABASE_AUTH_URL",
+      label: "authentication",
+      raw: inputs.authUrl?.trim(),
+      isRuntime: true,
+      missingMessage: "DATABASE_AUTH_URL is required for authentication role isolation.",
+    },
+    {
+      field: "DATABASE_ADMIN_URL",
+      label: "administrative",
+      raw: inputs.adminUrl?.trim(),
+      isRuntime: true,
+      missingMessage: "DATABASE_ADMIN_URL is required for administrative role isolation.",
+    },
+    ...(requireAuditUrl || auditRaw
+      ? [
+          {
+            field: "DATABASE_AUDIT_URL" as const,
+            label: "audit maintenance",
+            raw: auditRaw,
+            isRuntime: true,
+            missingMessage:
+              "DATABASE_AUDIT_URL is required when audit worker mode is enabled (no fallback to DATABASE_URL or DIRECT_URL is permitted).",
+          },
+        ]
+      : []),
+    ...(requireStrictProd || directRaw
+      ? [
+          {
+            field: "DIRECT_URL" as const,
+            label: "migration",
+            raw: directRaw,
+            isRuntime: false,
+            missingMessage: "DIRECT_URL is required in production for unpooled database migrations.",
+          },
+        ]
+      : []),
+  ];
+
+  const entries = evaluateRoleUrlEntries(
+    definitions,
+    {
+      requireStrictProd,
+      maxCombinedConnections: shared.maxCombinedConnections,
+      pgbouncerMode: shared.pgbouncerMode,
+      expectedDb,
+      rawPrefix: shared.rawPrefix,
+      validPrefix: shared.validPrefix,
+      rawTenantId: shared.rawTenantId,
+      validTenantId: shared.validTenantId,
+    },
+    issues
+  );
 
   const publicEntry = entries.find((e) => e.field === "DATABASE_URL")!;
   const authEntry = entries.find((e) => e.field === "DATABASE_AUTH_URL")!;
   const adminEntry = entries.find((e) => e.field === "DATABASE_ADMIN_URL")!;
+  const auditEntry = entries.find((e) => e.field === "DATABASE_AUDIT_URL");
   const directEntry = entries.find((e) => e.field === "DIRECT_URL");
 
-  const runtimeEntries = [publicEntry, authEntry, adminEntry];
+  const apiRuntimeEntries = [publicEntry, authEntry, adminEntry];
   if (
-    runtimeEntries.every(
+    apiRuntimeEntries.every(
       (e) =>
         Boolean(e.parsed && e.poolValidation) &&
         !e.poolValidation!.issues.some((i) => i.message.includes("'connection_limit'"))
@@ -1448,39 +1749,40 @@ export function validateRuntimeStartupPostgresEnvironment(
       adminEntry.poolValidation!.parsed.connectionLimit ??
       DEFAULT_ROLE_CONNECTION_LIMITS.DATABASE_ADMIN_URL;
     const combinedSum = appLimit + authLimit + adminLimit;
-    if (combinedSum > maxCombinedConnections) {
+    if (combinedSum > shared.maxCombinedConnections) {
       issues.push({
         field: "DATABASE_URL",
-        message: `Combined PostgreSQL runtime pool connection_limit allocation (${combinedSum}) exceeds the approved per-instance budget (${maxCombinedConnections}).`,
+        message: `Combined PostgreSQL runtime pool connection_limit allocation (${combinedSum}) exceeds the approved per-instance budget (${shared.maxCombinedConnections}).`,
       });
     }
   }
 
-  const runtimePairs: Array<[ParsedRoleUrlEntry, ParsedRoleUrlEntry]> = [
-    [authEntry, publicEntry],
-    [adminEntry, publicEntry],
-    [adminEntry, authEntry],
-  ];
-  for (const [entryA, entryB] of runtimePairs) {
-    if (!entryA.raw || !entryB.raw) continue;
-    if (entryA.raw === entryB.raw) {
-      issues.push({
-        field: entryA.field,
-        message: `${entryA.field} must be distinct from ${entryB.field}.`,
-      });
-    } else if (
-      entryA.username &&
-      entryB.username &&
-      entryA.username.toLowerCase() === entryB.username.toLowerCase()
-    ) {
-      issues.push({
-        field: entryA.field,
-        message: `${entryA.field} and ${entryB.field} must authenticate as distinct database roles.`,
-      });
-    }
+  const auditLimit =
+    auditEntry?.poolValidation?.parsed.connectionLimit ??
+    (requireAuditUrl || auditRaw ? DEFAULT_AUDIT_CONNECTION_LIMIT : 0);
+  if (
+    auditEntry === undefined ||
+    !auditEntry.poolValidation?.issues.some((i) => i.message.includes("'connection_limit'"))
+  ) {
+    validateDeploymentPoolBudgetInputs(
+      inputs,
+      auditLimit,
+      shared.maxCombinedConnections,
+      issues
+    );
   }
 
-  for (const runtimeEntry of runtimeEntries) {
+  assertDistinctPairwise(authEntry, publicEntry, issues);
+  assertDistinctPairwise(adminEntry, publicEntry, issues);
+  assertDistinctPairwise(adminEntry, authEntry, issues);
+  assertDistinctPairwise(auditEntry, publicEntry, issues);
+  assertDistinctPairwise(auditEntry, authEntry, issues);
+  assertDistinctPairwise(auditEntry, adminEntry, issues);
+
+  const allRuntimeEntries = auditEntry
+    ? [...apiRuntimeEntries, auditEntry]
+    : apiRuntimeEntries;
+  for (const runtimeEntry of allRuntimeEntries) {
     if (directEntry?.raw && runtimeEntry.raw) {
       if (
         directEntry.raw === runtimeEntry.raw ||
@@ -1489,7 +1791,7 @@ export function validateRuntimeStartupPostgresEnvironment(
           directEntry.username.toLowerCase() === runtimeEntry.username.toLowerCase())
       ) {
         issues.push({
-          field: "DIRECT_URL",
+          field: runtimeEntry.field === "DATABASE_AUDIT_URL" ? "DATABASE_AUDIT_URL" : "DIRECT_URL",
           message: `DIRECT_URL must use a separate migration identity and distinct database roles from ${runtimeEntry.field} in production.`,
         });
       }
@@ -1519,6 +1821,112 @@ export function validateRuntimeStartupPostgresEnvironment(
       message:
         "DIRECT_URL must target the same PostgreSQL database as DATABASE_URL in production.",
     });
+  }
+
+  return issues;
+}
+
+/**
+ * Validates isolated Audit Maintenance Worker PostgreSQL configuration (`DATABASE_AUDIT_URL`),
+ * requiring canonical `audit_maintenance_login`, TLS, bounded connection_limit (1..2),
+ * PgBouncer compatibility, zero collision with web/admin/auth/direct URLs, and deployment pool budget limits.
+ */
+export function validateAuditWorkerPostgresEnvironment(
+  inputs: Pick<
+    ProductionPostgresInputs,
+    | "auditUrl"
+    | "databaseUrl"
+    | "authUrl"
+    | "adminUrl"
+    | "directUrl"
+    | "expectedDatabaseName"
+    | "usernamePrefix"
+    | "poolerTenantId"
+    | "maxCombinedConnections"
+    | "pgbouncerMode"
+    | "deploymentMaxConnections"
+    | "maxReplicas"
+    | "migrationConnections"
+    | "operationalReserveConnections"
+  >,
+  options: RuntimeStartupPostgresOptions = {}
+): ProductionPostgresIssue[] {
+  const requireStrictProd = options.requireStrictProductionSecurity ?? true;
+  const expectedDb = inputs.expectedDatabaseName?.trim() || undefined;
+  const shared = validateSharedPostgresOptions(inputs);
+  const issues = [...shared.issues];
+
+  const [auditEntry] = evaluateRoleUrlEntries(
+    [
+      {
+        field: "DATABASE_AUDIT_URL",
+        label: "audit maintenance",
+        raw: inputs.auditUrl?.trim(),
+        isRuntime: true,
+        missingMessage:
+          "DATABASE_AUDIT_URL is required when audit worker mode is enabled (no fallback to DATABASE_URL or DIRECT_URL is permitted).",
+      },
+    ],
+    {
+      requireStrictProd,
+      maxCombinedConnections: MAX_AUDIT_CONNECTION_LIMIT,
+      pgbouncerMode: shared.pgbouncerMode,
+      expectedDb,
+      rawPrefix: shared.rawPrefix,
+      validPrefix: shared.validPrefix,
+      rawTenantId: shared.rawTenantId,
+      validTenantId: shared.validTenantId,
+    },
+    issues
+  );
+
+  const siblingDefs: Array<{ field: PostgresConnectionField; raw?: string }> = [
+    { field: "DATABASE_URL", raw: inputs.databaseUrl?.trim() },
+    { field: "DATABASE_AUTH_URL", raw: inputs.authUrl?.trim() },
+    { field: "DATABASE_ADMIN_URL", raw: inputs.adminUrl?.trim() },
+    { field: "DIRECT_URL", raw: inputs.directUrl?.trim() },
+  ];
+
+  for (const sibling of siblingDefs) {
+    if (!sibling.raw || !auditEntry.raw) continue;
+    const parsedSibling = isValidPostgresUrl(sibling.raw) ? parseUrlSafely(sibling.raw) : null;
+    const siblingUsername = parsedSibling ? extractNormalizedUsername(parsedSibling) : "";
+    const siblingDb = parsedSibling ? extractDatabaseName(parsedSibling) : null;
+
+    if (
+      auditEntry.raw === sibling.raw ||
+      (auditEntry.username &&
+        siblingUsername &&
+        auditEntry.username.toLowerCase() === siblingUsername.toLowerCase())
+    ) {
+      issues.push({
+        field: "DATABASE_AUDIT_URL",
+        message: `DATABASE_AUDIT_URL must use a dedicated audit identity distinct from ${sibling.field}.`,
+      });
+    }
+
+    if (
+      sibling.field === "DATABASE_URL" &&
+      siblingDb &&
+      auditEntry.databaseName &&
+      auditEntry.databaseName !== siblingDb
+    ) {
+      issues.push({
+        field: "DATABASE_AUDIT_URL",
+        message: "DATABASE_AUDIT_URL must target the same PostgreSQL database as DATABASE_URL.",
+      });
+    }
+  }
+
+  const auditLimit =
+    auditEntry.poolValidation?.parsed.connectionLimit ?? DEFAULT_AUDIT_CONNECTION_LIMIT;
+  if (!auditEntry.poolValidation?.issues.some((i) => i.message.includes("'connection_limit'"))) {
+    validateDeploymentPoolBudgetInputs(
+      inputs,
+      auditLimit,
+      shared.maxCombinedConnections,
+      issues
+    );
   }
 
   return issues;

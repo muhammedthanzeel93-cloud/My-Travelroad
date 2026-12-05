@@ -19,8 +19,10 @@ import {
   isLocalHostname,
   isValidPostgresUrl,
   parseMaxPoolConnectionsBudget,
+  parseOptionalBoundedIntegerSetting,
   parsePgBouncerModeSetting,
   parseUrlSafely,
+  validateAuditWorkerPostgresEnvironment,
   validatePostgresPoolPolicyForEnv,
   validateProductionPostgresEnvironment,
   type PgBouncerServerMode,
@@ -28,6 +30,58 @@ import {
 
 const READINESS_TIMEOUT_RANGE_MESSAGE = `READINESS_PROBE_TIMEOUT_MS must be an integer between ${MIN_READINESS_PROBE_TIMEOUT_MS} and ${MAX_READINESS_PROBE_TIMEOUT_MS} milliseconds.`;
 const MAX_POOL_CONNECTIONS_RANGE_MESSAGE = `DB_MAX_POOL_CONNECTIONS must be an integer between ${MIN_COMBINED_RUNTIME_CONNECTIONS} and ${HARD_MAX_COMBINED_RUNTIME_CONNECTIONS}.`;
+
+export const MIN_AUDIT_TELEMETRY_RETENTION_DAYS = 1;
+export const DEFAULT_AUDIT_TELEMETRY_RETENTION_DAYS = 90;
+export const MAX_AUDIT_TELEMETRY_RETENTION_DAYS = 365;
+const AUDIT_RETENTION_RANGE_MESSAGE = `AUDIT_TELEMETRY_RETENTION_DAYS must be a positive integer between ${MIN_AUDIT_TELEMETRY_RETENTION_DAYS} and ${MAX_AUDIT_TELEMETRY_RETENTION_DAYS} days.`;
+
+/**
+ * Parses and validates AUDIT_TELEMETRY_RETENTION_DAYS (default 90 days, bounds 1..365 days).
+ */
+export function parseAuditTelemetryRetentionDays(val?: unknown): {
+  value: number;
+  issue?: string;
+} {
+  if (val === undefined) {
+    return { value: DEFAULT_AUDIT_TELEMETRY_RETENTION_DAYS };
+  }
+
+  let parsed: number;
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (trimmed === "") {
+      return { value: DEFAULT_AUDIT_TELEMETRY_RETENTION_DAYS };
+    }
+    if (!/^\d+$/.test(trimmed)) {
+      return {
+        value: DEFAULT_AUDIT_TELEMETRY_RETENTION_DAYS,
+        issue: AUDIT_RETENTION_RANGE_MESSAGE,
+      };
+    }
+    parsed = Number.parseInt(trimmed, 10);
+  } else if (typeof val === "number") {
+    parsed = val;
+  } else {
+    return {
+      value: DEFAULT_AUDIT_TELEMETRY_RETENTION_DAYS,
+      issue: AUDIT_RETENTION_RANGE_MESSAGE,
+    };
+  }
+
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < MIN_AUDIT_TELEMETRY_RETENTION_DAYS ||
+    parsed > MAX_AUDIT_TELEMETRY_RETENTION_DAYS
+  ) {
+    return {
+      value: DEFAULT_AUDIT_TELEMETRY_RETENTION_DAYS,
+      issue: AUDIT_RETENTION_RANGE_MESSAGE,
+    };
+  }
+
+  return { value: parsed };
+}
 
 const TRUST_PROXY_PREDEFINED_RANGES = new Set([
   "loopback",
@@ -200,11 +254,91 @@ export const envSchema = z
       isValidPostgresUrl,
       "postgresql:// or postgres://"
     ),
+    DATABASE_AUDIT_URL: optionalNormalizedUrl(
+      "DATABASE_AUDIT_URL",
+      isValidPostgresUrl,
+      "postgresql:// or postgres://"
+    ),
+    AUDIT_WORKER_ENABLED: z
+      .union([z.boolean(), z.string()])
+      .optional()
+      .transform((val, ctx): boolean => {
+        if (val === undefined) return false;
+        if (typeof val === "boolean") return val;
+        const normalized = val.trim().toLowerCase();
+        if (normalized === "" || normalized === "false") return false;
+        if (normalized === "true") return true;
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "AUDIT_WORKER_ENABLED must be 'true' or 'false'.",
+        });
+        return false;
+      }),
+    AUDIT_TELEMETRY_RETENTION_DAYS: z
+      .unknown()
+      .optional()
+      .transform((val, ctx): number => {
+        const parsed = parseAuditTelemetryRetentionDays(val);
+        if (parsed.issue) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: parsed.issue,
+          });
+        }
+        return parsed.value;
+      }),
     DIRECT_URL: optionalNormalizedUrl(
       "DIRECT_URL",
       isValidPostgresUrl,
       "postgresql:// or postgres://"
     ),
+    DB_DEPLOYMENT_MAX_CONNECTIONS: z
+      .unknown()
+      .optional()
+      .transform((val, ctx): number | undefined => {
+        if (val === undefined) return undefined;
+        if (typeof val !== "string" && typeof val !== "number") {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "DB_DEPLOYMENT_MAX_CONNECTIONS must be an integer between 1 and 100000.",
+          });
+          return undefined;
+        }
+        const parsed = parseOptionalBoundedIntegerSetting(
+          val,
+          "DB_DEPLOYMENT_MAX_CONNECTIONS",
+          1,
+          100_000
+        );
+        if (parsed.issue) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: parsed.issue.message,
+          });
+        }
+        return parsed.value;
+      }),
+    DB_MAX_REPLICAS: z
+      .unknown()
+      .optional()
+      .transform((val, ctx): number | undefined => {
+        if (val === undefined) return undefined;
+        if (typeof val !== "string" && typeof val !== "number") {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: "DB_MAX_REPLICAS must be an integer between 1 and 1000.",
+          });
+          return undefined;
+        }
+        const parsed = parseOptionalBoundedIntegerSetting(val, "DB_MAX_REPLICAS", 1, 1000);
+        if (parsed.issue) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: parsed.issue.message,
+          });
+        }
+        return parsed.value;
+      }),
     DATABASE_NAME: z
       .string()
       .optional()
@@ -436,9 +570,13 @@ export const envSchema = z
         databaseUrl: data.DATABASE_URL,
         authUrl: data.DATABASE_AUTH_URL,
         adminUrl: data.DATABASE_ADMIN_URL,
+        auditUrl: data.DATABASE_AUDIT_URL,
         directUrl: data.DIRECT_URL,
         maxCombinedConnections: data.DB_MAX_POOL_CONNECTIONS,
         pgbouncerMode: data.DB_PGBOUNCER_MODE,
+        auditWorkerEnabled: data.AUDIT_WORKER_ENABLED,
+        deploymentMaxConnections: data.DB_DEPLOYMENT_MAX_CONNECTIONS,
+        maxReplicas: data.DB_MAX_REPLICAS,
         nodeEnv: data.NODE_ENV,
       });
       for (const issue of nonProdPoolIssues) {
@@ -448,6 +586,33 @@ export const envSchema = z
           message: issue.message,
         });
       }
+
+      if (data.AUDIT_WORKER_ENABLED) {
+        const workerIssues = validateAuditWorkerPostgresEnvironment(
+          {
+            auditUrl: data.DATABASE_AUDIT_URL,
+            databaseUrl: data.DATABASE_URL,
+            authUrl: data.DATABASE_AUTH_URL,
+            adminUrl: data.DATABASE_ADMIN_URL,
+            directUrl: data.DIRECT_URL,
+            expectedDatabaseName: data.DATABASE_NAME,
+            usernamePrefix: data.DB_USERNAME_PREFIX,
+            poolerTenantId: data.DB_POOLER_TENANT_ID,
+            maxCombinedConnections: data.DB_MAX_POOL_CONNECTIONS,
+            pgbouncerMode: data.DB_PGBOUNCER_MODE,
+            deploymentMaxConnections: data.DB_DEPLOYMENT_MAX_CONNECTIONS,
+            maxReplicas: data.DB_MAX_REPLICAS,
+          },
+          { requireStrictProductionSecurity: false }
+        );
+        for (const issue of workerIssues) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [issue.field],
+            message: issue.message,
+          });
+        }
+      }
       return;
     }
 
@@ -455,12 +620,16 @@ export const envSchema = z
       databaseUrl: data.DATABASE_URL,
       authUrl: data.DATABASE_AUTH_URL,
       adminUrl: data.DATABASE_ADMIN_URL,
+      auditUrl: data.DATABASE_AUDIT_URL,
+      auditWorkerEnabled: data.AUDIT_WORKER_ENABLED,
       directUrl: data.DIRECT_URL,
       expectedDatabaseName: data.DATABASE_NAME,
       usernamePrefix: data.DB_USERNAME_PREFIX,
       poolerTenantId: data.DB_POOLER_TENANT_ID,
       maxCombinedConnections: data.DB_MAX_POOL_CONNECTIONS,
       pgbouncerMode: data.DB_PGBOUNCER_MODE,
+      deploymentMaxConnections: data.DB_DEPLOYMENT_MAX_CONNECTIONS,
+      maxReplicas: data.DB_MAX_REPLICAS,
     });
     for (const issue of pgIssues) {
       ctx.addIssue({

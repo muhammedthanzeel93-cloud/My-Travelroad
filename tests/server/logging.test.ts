@@ -10,6 +10,7 @@ import { Prisma } from "@prisma/client";
 import { requestIdMiddleware } from "../../src/server/middleware/request-id";
 import { createRequestLoggerMiddleware } from "../../src/server/middleware/request-logger";
 import {
+  LOG_REDACT_PATHS,
   extractSafeErrorMessage,
   sanitizeUrlSecrets,
   sanitizeErrorForLog,
@@ -318,5 +319,47 @@ describe("Pino Sensitive Data Redaction", () => {
     expect(sanitizeErrorForLog(null)).toEqual({ message: "null" });
     expect(sanitizeErrorForLog(undefined)).toEqual({ message: "undefined" });
     expect(sanitizeErrorForLog(BigInt(42))).toEqual({ message: "42" });
+  });
+
+  it("redacts DATABASE_AUDIT_URL, databaseAuditUrl, and auditUrl credentials cleanly via LOG_REDACT_PATHS and sanitizeUrlSecrets", () => {
+    let output = "";
+    const auditLogger = pino(
+      {
+        level: "info",
+        redact: { paths: LOG_REDACT_PATHS, censor: "[REDACTED]" },
+      },
+      {
+        write: (str: string) => {
+          output += str;
+        },
+      }
+    );
+
+    const secretAuditDsn =
+      "postgresql://audit_maintenance_login:SuperSecretAuditPass99@db-pooler.example.com:6543/prod?pgbouncer=true&sslmode=verify-full&connection_limit=1";
+
+    auditLogger.error(
+      {
+        DATABASE_AUDIT_URL: secretAuditDsn,
+        databaseAuditUrl: secretAuditDsn,
+        auditUrl: secretAuditDsn,
+        nested: { DATABASE_AUDIT_URL: secretAuditDsn, auditUrl: secretAuditDsn },
+      },
+      "Audit pool diagnostic"
+    );
+
+    const parsed = JSON.parse(output.trim());
+    expect(parsed.DATABASE_AUDIT_URL).toBe("[REDACTED]");
+    expect(parsed.databaseAuditUrl).toBe("[REDACTED]");
+    expect(parsed.auditUrl).toBe("[REDACTED]");
+    expect(parsed.nested.DATABASE_AUDIT_URL).toBe("[REDACTED]");
+    expect(parsed.nested.auditUrl).toBe("[REDACTED]");
+    expect(output).not.toContain("SuperSecretAuditPass99");
+
+    const sanitizedMsg = sanitizeUrlSecrets(
+      `Connection failed for ${secretAuditDsn}`
+    );
+    expect(sanitizedMsg).toContain("postgresql://[REDACTED]@db-pooler.example.com:6543/prod");
+    expect(sanitizedMsg).not.toContain("SuperSecretAuditPass99");
   });
 });
