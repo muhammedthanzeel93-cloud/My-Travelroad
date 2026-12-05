@@ -237,6 +237,14 @@ describe("Pino Sensitive Data Redaction", () => {
 
   it("extracts and sanitizes hostile objects, non-coercible primitives, and revoked Proxies without throwing", () => {
     const throwingError = new Error("initial");
+    // Materialize/override `stack` before redefining `name` or `message`: on some
+    // V8 builds, redefining `Error.prototype`'s native lazy `stack` accessor reads
+    // `err.name` / `err.message` to format the header before replacing the property.
+    Object.defineProperty(throwingError, "stack", {
+      get() {
+        throw new Error("throwing stack getter");
+      },
+    });
     Object.defineProperty(throwingError, "name", {
       get() {
         throw new Error("throwing name getter");
@@ -250,11 +258,6 @@ describe("Pino Sensitive Data Redaction", () => {
     Object.defineProperty(throwingError, "code", {
       get() {
         throw new Error("throwing code getter");
-      },
-    });
-    Object.defineProperty(throwingError, "stack", {
-      get() {
-        throw new Error("throwing stack getter");
       },
     });
 
