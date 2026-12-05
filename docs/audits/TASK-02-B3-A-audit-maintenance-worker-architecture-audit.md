@@ -1,10 +1,11 @@
 # TASK 02-B3-A — Audit Maintenance Worker Architecture & Security Design Audit
 
-**Document Status:** Architecture & Security Design Audit (Read-Only Assessment — Worker Not Implemented)  
-**Repository:** `muhammedthanzeel93-cloud/My-Travelroad`  
-**Branch:** `feat/task-12-destination-verification`  
-**Baseline Commit:** `bac6c5060eaaa2451252e78a3ccf182dd3f7fc7c`  
-**Audit Roles:** Senior Backend Architect, Database Security Engineer, Independent QA Auditor  
+- **Document Status:** Architecture & Security Design Audit (Read-Only Assessment & Red-Team Remediated — Worker Not Implemented)
+- **Repository:** `muhammedthanzeel93-cloud/My-Travelroad`
+- **Branch:** `feat/task-12-destination-verification`
+- **Baseline Commit (`TASK 02-B3-A`):** `c704a0f2f25894e8a5adc0abfb72716cdd4e626e` *(inspecting commit `bac6c5060eaaa2451252e78a3ccf182dd3f7fc7c`)*
+- **Revision Scope:** `TASK 02-B3-A-R1` — Independent Red-Team Findings Remediation (`F1`, `F2`, `F3`)
+- **Audit Roles:** Senior Backend Architect, Database Security Engineer, Independent QA Auditor
 
 ---
 
@@ -18,25 +19,26 @@
 
 ## 1. Executive Summary
 
-**Production-Readiness Verdict:** **NOT READY FOR PRODUCTION AUTONOMOUS AUDIT RETENTION** *(Database privilege foundation is **Strong / Verified**; runtime worker, configuration wiring, retention alignment, purge indexing, and GDPR erasure execution path are **Missing**)*.
+**Production-Readiness Verdict:** **NOT READY FOR PRODUCTION AUTONOMOUS AUDIT RETENTION** *(Update/delete immutability and non-audit domain table isolation are **Strong / Verified**, but a **Critical** `audit_logs` write-boundary flaw grants `audit_maintenance_role` unrestricted `INSERT ON public.audit_logs`, and runtime worker wiring, legacy retention backfill, purge indexing, and GDPR erasure execution remain **Missing**)*.
 
 ### Summary Posture
-My Travelroad's PostgreSQL schema and role hierarchy already implement an exemplary **Two-Table Immutable Audit Architecture** (`audit_logs` + `audit_log_telemetry` joined via `v_domain_audit_logs`), a database-enforced append-only statement trigger (`trg_audit_logs_immutable`), and an isolated database identity (`audit_maintenance_login` inheriting `audit_maintenance_role`) verified on live PostgreSQL 16 sessions in CI.
+My Travelroad's PostgreSQL schema and role hierarchy implement a **Two-Table Immutable Audit Architecture** (`audit_logs` + `audit_log_telemetry` joined via `v_domain_audit_logs`), a statement trigger (`trg_audit_logs_immutable`) blocking `UPDATE`/`DELETE` mutations, and an isolated maintenance identity (`audit_maintenance_login` inheriting `audit_maintenance_role`) tested on PostgreSQL 16 in CI.
 
-However, this database capability has **zero application-layer runtime wiring**:
-- No `DATABASE_AUDIT_URL` environment variable or `auditPrisma` client exists in configuration or runtime startup validation.
-- No worker process exists to anonymize expired PII in `audit_log_telemetry`, execute GDPR Right-to-Erasure telemetry scrubbing, or bound table growth.
-- Architectural retention targets drift directly between documentation (**90-day** truncation) and code (**365-day** hardcoded expiration in `DestinationService.recordAuditLog()`).
-- Several operational prerequisites—secondary post-anonymization purge indexes, deterministic keyset batching, dual-layer concurrency control safe under PgBouncer transaction pooling, poison-batch quarantine, and E4-R1-R1 fault-isolated logging/shutdown—must be completed in staged follow-up tasks before production launch.
+However, red-team verification (`TASK 02-B3-A-R1`) and architectural inspection identify critical security and runtime gaps before worker rollout:
+- **Unrestricted `INSERT ON audit_logs` Privilege (`AMW-11` / Finding F1 — Critical):** `audit_maintenance_role` holds direct `INSERT ON public.audit_logs`, enabling a compromised worker to inject permanently immutable (`trg_audit_logs_immutable` blocks subsequent `UPDATE`/`DELETE`) forged events attributed to root account `...0001` (`actor_role = 'super_admin'`) or harvested human admin UUIDs (`destination.publish`).
+- **Missing Runtime Wiring:** No `DATABASE_AUDIT_URL` environment variable, `auditPrisma` client, or telemetry anonymization/purge worker exists yet.
+- **Retention Policy Drift & Legacy Data Backfill Gap (`AMW-02` / Finding F2):** Architecture docs specify **90-day** truncation whereas `DestinationService.recordAuditLog()` persists `retention_expires_at` at `+365` days. Updating the code default only governs **future inserts**, leaving historical telemetry pinned at `+365` days unless safely backfilled via `migration_owner`.
+- **PostgreSQL Foreign-Key Clarification (`AMW-04` / Finding F3):** PostgreSQL RI triggers validate `fk_audit_actor REFERENCES accounts(id)` internally without requiring caller `SELECT ON accounts`; denying `SELECT ON accounts` to `audit_maintenance_role` (`42501`) is sound and must remain strictly enforced.
+- **Operational Prerequisites:** Secondary Stage 2 purge indexes, keyset batching, PgBouncer-safe transaction locking, poison-batch quarantine, and `E4-R1-R1` fault-isolated logging/shutdown must be implemented across staged tasks `TASK 02-B3-B` through `TASK 02-B3-E`.
 
 ### Severity Overview
 
 | Severity | Count | Finding IDs | Summary Theme |
 |---|---|---|---|
-| **Critical** | **0** | — | Strong SQL role boundaries (`audit_maintenance_login` + `trg_audit_logs_immutable`) prevent casual runtime ledger tampering. |
-| **High** | **4** | `AMW-01`, `AMW-02`, `AMW-03`, `AMW-04` | Missing `DATABASE_AUDIT_URL`/worker runtime; 90-day vs. 365-day retention mismatch; incomplete PII anonymization scope & unvalidated ingress IP cast crash; autonomous system actor provenance gap (`actor_role='super_admin'` vs. missing `accounts` access). |
+| **Critical** | **1** | `AMW-11` *(F1)* | Unrestricted `INSERT ON public.audit_logs` granted to `audit_maintenance_role` permits permanent ledger fabrication & `actor_role = 'super_admin'` provenance spoofing despite append-only `UPDATE`/`DELETE` triggers. |
+| **High** | **3** | `AMW-01`, `AMW-02` *(F2)*, `AMW-03` | Missing `DATABASE_AUDIT_URL`/worker runtime; 90-day vs. 365-day retention conflict plus un-backfilled legacy persisted `retention_expires_at` rows; incomplete PII anonymization scope & unvalidated ingress `::inet` cast crash. |
 | **Medium** | **4** | `AMW-05`, `AMW-06`, `AMW-07`, `AMW-08` | Missing Stage 2 purge / keyset batch indexes on `audit_log_telemetry`; unbatched lock/bloat & unbounded `audit_logs` growth; PgBouncer advisory-lock & pool-budget isolation risks; disconnected GDPR account erasure workflow. |
-| **Low** | **2** | `AMW-09`, `AMW-10` | `audit.types.ts` taxonomy & `Unsupported("inet")` schema drift; undefined dead-letter / external WORM cold-archival contract and worker health metrics surface. |
+| **Low** | **3** | `AMW-04` *(F3)*, `AMW-09`, `AMW-10` | Bootstrap dependency on seeded root UUID `...0001` (with PostgreSQL FK validation verified clean without `SELECT ON accounts`); `audit.types.ts` taxonomy & `Unsupported("inet")` schema drift; undefined dead-letter / external WORM cold-archival contract. |
 
 ---
 
@@ -120,13 +122,13 @@ sequenceDiagram
 | **`app_user_login`** | `app_user` | **DENIED (`ALL` revoked)** | **DENIED (`ALL` revoked)** | **DENIED (`ALL` revoked)** | `SELECT` public destination tables + `v_public_destination_locations`; `saved_destinations` / `tourist_profiles` CRUD; no `accounts` or `credentials`. |
 | **`auth_service_login`** | `auth_service_role` | **DENIED** | **DENIED** | **DENIED** | Scoped auth read/write on `accounts`, `account_security_credentials`, `tourist_profiles` only. |
 | **`admin_service_login`** | `admin_service_role` | **`SELECT, INSERT` only** (`UPDATE`/`DELETE` blocked by grant + trigger) | **`SELECT, INSERT` only** (`UPDATE`/`DELETE` explicitly denied) | **`SELECT`** | Full CRUD on destination/verification/location tables; `SELECT` + `(role,status,updated_at)` `UPDATE` on `accounts`; denied `account_security_credentials`. |
-| **`audit_maintenance_login`** | `audit_maintenance_role` | **`SELECT, INSERT` only** (sweep ledger provenance; `UPDATE`/`DELETE` denied by grant + trigger) | **`SELECT, UPDATE, DELETE` only** (`INSERT` intentionally denied `42501`) | **`SELECT`** | **DENIED (`42501`) on ALL non-audit tables** (`accounts`, `account_security_credentials`, `destinations`, `destination_locations`, etc.) and all DDL. |
+| **`audit_maintenance_login`** | `audit_maintenance_role` | **`SELECT, INSERT` (`F1` Critical Gap)** — `UPDATE`/`DELETE` denied by grant + trigger, but unconstrained `INSERT` permits ledger forgery (future `REVOKE INSERT` in `TASK 02-B3-C`) | **`SELECT, UPDATE, DELETE` only** (`INSERT` intentionally denied `42501`) | **`SELECT`** | **DENIED (`42501`) on ALL non-audit tables** (`accounts`, `account_security_credentials`, `destinations`, `destination_locations`, etc.) and all DDL; PostgreSQL RI triggers still enforce `fk_audit_actor` without caller `SELECT ON accounts` (`F3`). |
 | **`migration_owner`** | None (`NOINHERIT`, `rolsuper=false`) | Owner (DDL & schema changes via `DIRECT_URL` only) | Owner (DDL & schema changes via `DIRECT_URL` only) | Owner | Owner of all 15 application tables, 2 views, 4 functions, 6 triggers; barred from runtime URLs in `postgres-url.ts`. |
 
 ### Tamper Resistance & Security Boundary Evaluation
-- **Immutability Strengths:** Under all 4 runtime `LOGIN` identities, `audit_logs` is doubly protected by PostgreSQL object grants (no `UPDATE`/`DELETE` grant) **and** the statement-level trigger `trg_audit_logs_immutable`. An attacker compromising `admin_service_login` or `audit_maintenance_login` cannot erase or rewrite historical `audit_logs` records (`42501` / `FATAL`).
+- **Update/Delete Immutability vs. Fraudulent Insertion Exposure (`F1` Critical Gap):** Under all 4 runtime `LOGIN` identities, `audit_logs` blocks retroactive `UPDATE` and `DELETE` via SQL grants and `trg_audit_logs_immutable` (`BEFORE UPDATE OR DELETE`, raising `FATAL`). However, **`trg_audit_logs_immutable` imposes zero `BEFORE INSERT` restrictions**. Because `audit_maintenance_login` inherits both `SELECT` and unconstrained `INSERT ON public.audit_logs` (`000004:L193`, `000005:L418`), a compromised worker or leaked `DATABASE_AUDIT_URL` credential can harvest valid admin `actor_account_id` UUIDs and entity IDs, then inject permanently immutable fabricated events (either as root UUID `...0001` with `actor_role = 'super_admin'` or spoofing human admins executing `destination.publish`) that normal administrators cannot subsequently remove.
 - **Owner/Superuser Boundary Limitation (Documented in `database-architecture.md` & verified):** In PostgreSQL, the relation owner (`migration_owner`) and provider superusers (`postgres`, `rdsadmin`) can bypass triggers (`ALTER TABLE ... DISABLE TRIGGER`). Thus database immutability must be reinforced at infrastructure level with strict `DIRECT_URL` isolation, named bastion access, `pgaudit`, and streaming immutable engine/ledger logs externally (WORM/SIEM).
-- **Telemetry Integrity Trade-Off (`admin_service_login` vs. `audit_maintenance_login`):** Because `audit_maintenance_login` holds `UPDATE, DELETE ON audit_log_telemetry`, a compromised audit worker could prematurely anonymize or delete forensic telemetry (`actor_email`, `ip_address`, JSONB snapshots) **without** altering `audit_logs`. Conversely, because `audit_maintenance_login` holds **zero `INSERT` on `audit_log_telemetry`**, it cannot fabricate fake telemetry payloads for administrative events.
+- **Telemetry Integrity Trade-Off (`admin_service_login` vs. `audit_maintenance_login`):** Because `audit_maintenance_login` holds `UPDATE, DELETE ON audit_log_telemetry`, a compromised audit worker could prematurely anonymize or delete forensic telemetry (`actor_email`, `ip_address`, JSONB snapshots) **without** altering `audit_logs`. Conversely, because `audit_maintenance_login` holds **zero `INSERT` on `audit_log_telemetry`**, it cannot fabricate raw client telemetry headers (`ip_address`, `user_agent`)—though its current `INSERT ON audit_logs` grant undermines top-level ledger provenance until revoked (`AMW-11`).
 
 ### PII, Credentials, Tokens & Retention Compliance Assessment
 1. **Stored PII Columns in `audit_log_telemetry`:**
@@ -134,8 +136,8 @@ sequenceDiagram
    - `ip_address` (`INET`): Explicit network identifier (`PII` under GDPR/India DPDP).
    - `user_agent` (`TEXT`): Fingerprinting / client metadata capable of identifying individuals when correlated (`database-architecture.md:856` explicitly requires nullifying `user_agent` alongside `ip_address`).
    - `previous_state_snapshot` / `new_state_snapshot` (`JSONB`) & `context_notes` (`TEXT`): Currently low-PII for Destination operations, **high PII/credential exposure risk** once future Account Administration / Moderation actions (`audit.types.ts:30-38`) serialize account records, appeal notes, or emails.
-2. **Retention Drift (`90` days vs. `365` days):**
-   - Architecture specification mandates 90-day operational telemetry truncation; current code sets `365` days hardcoded (`destination.service.ts:72`), holding PII `4x` longer than documented.
+2. **Retention Drift (`90` days vs. `365` days) & Persisted Legacy Deadlines (`F2`):**
+   - Architecture specification mandates 90-day operational telemetry truncation; current code persists `retention_expires_at = NOW() + 365 days` into PostgreSQL at write time (`destination.service.ts:72`), holding PII `4x` longer than documented. Updating the application default governs **only new rows**—pre-existing rows retain persisted `+365d` expiries until recalculated by a safe `migration_owner` backfill (`AMW-02`).
 3. **Ingestion Fragility:**
    - `recordAuditLog()` inserts `reqContext.userAgent` raw without size cap or control-character stripping, and casts `sanitizedIp::inet` without prior syntax verification.
 
@@ -146,16 +148,41 @@ sequenceDiagram
 | ID | Category | Threat Scenario | Existing Mitigation | Residual Gap / Target Control Needed |
 |---|---|---|---|---|
 | **T-01** | **Spoofing / Privilege Escalation** | Attacker runs worker with `admin_service_login` or `migration_owner` / `postgres` credentials, exposing `accounts` credentials/coordinates or disabling `trg_audit_logs_immutable`. | Phase 5 SQL split denies `accounts`/`destination_locations` to `audit_maintenance_login`; `postgres-url.ts` rejects `migration_owner` & superusers for app runtime URLs. | Add dedicated `DATABASE_AUDIT_URL` strict validator asserting exact `audit_maintenance_login` server identity (`verifyConnectedRuntimeRoleIdentity`), rejecting `admin_service_login`/`app_user_login`/`auth_service_login`/`migration_owner`/superusers fail-closed. |
-| **T-02** | **Tampering / Ledger Repudiation** | Compromised worker attempts to `DELETE`/`UPDATE audit_logs` or forge `audit_log_telemetry` snapshots for past admin events. | `audit_maintenance_login` lacks `UPDATE`/`DELETE ON audit_logs`, lacks `INSERT ON audit_log_telemetry`, and triggers raise `FATAL`. | Keep privileges minimal; never grant `INSERT ON audit_log_telemetry` or `UPDATE/DELETE ON audit_logs` to worker; stream sweep ledger summaries to external WORM logs if non-repudiation against worker compromise is required. |
-| **T-03** | **Race Condition / Split-Brain Execution** | Two Kubernetes replicas or overlapping cron invocations execute retention sweeps simultaneously, racing telemetry rows, deadlocking (`40P01`), or writing duplicate `audit_logs` sweep entries. | None implemented (worker does not exist). | Dual concurrency barrier: distributed Redis fencing lease + PostgreSQL bounded batch selection using `FOR UPDATE SKIP LOCKED` inside transaction-scoped lock (`pg_try_advisory_xact_lock`). |
+| **T-02** | **Tampering / Ledger Fabrication & Provenance Spoofing (`Critical` — F1)** | Compromised worker uses `audit_maintenance_role`'s unconstrained `INSERT ON public.audit_logs` to fabricate immutable events under root UUID `...0001` (`actor_role = 'super_admin'`) or harvested human admin UUIDs (`destination.publish`); `trg_audit_logs_immutable` locks forged records permanently. | `UPDATE`/`DELETE ON audit_logs` and `INSERT ON audit_log_telemetry` are blocked (`42501`), **but `INSERT ON audit_logs` is currently permitted**. | **Revoke `INSERT ON public.audit_logs`** (and evaluate revoking `SELECT`) from `audit_maintenance_role` in `TASK 02-B3-C`; move worker provenance to dedicated append-only `public.audit_maintenance_runs` (Option A — recommended) or strictly allowlisted `SECURITY DEFINER` function (Option B), plus external WORM streaming. |
+| **T-03** | **Race Condition / Split-Brain Execution** | Two Kubernetes replicas or overlapping cron invocations execute retention sweeps simultaneously, racing telemetry rows, deadlocking (`40P01`), or writing duplicate sweep execution records. | None implemented (worker does not exist). | Dual concurrency barrier: distributed Redis fencing lease + PostgreSQL bounded batch selection using `FOR UPDATE SKIP LOCKED` inside transaction-scoped lock (`pg_try_advisory_xact_lock`). |
 | **T-04** | **Denial of Service (Ingress Cast Crash)** | Malformed client/proxy IP reaches `DestinationService.recordAuditLog()` (`sanitizedIp::inet`) and fails admin requests with `500 AUDIT_LOG_FAILURE` due to PostgreSQL `22P02` syntax error. | `TRUST_PROXY` defaults `false`, mitigating client spoofing; `req.ip` fallback exists. | Validate `net.isIP(trimmedIp)` before `::inet` cast; normalize/redact invalid values cleanly into safe telemetry note rather than crashing valid admin mutations. |
 | **T-05** | **Denial of Service (Lock Contention & Bloat)** | Worker runs an unbatched `UPDATE audit_log_telemetry ... WHERE retention_expires_at < NOW()`, locking pages against concurrent `admin_service_login` inserts and causing autovacuum spikes. | None implemented. | Strictly bounded keyset/CTID/`SKIP LOCKED` micro-batches (`LIMIT 500–1000`), per-batch `SET LOCAL statement_timeout` & `lock_timeout`, inter-batch yield sleep, and partial purge index. |
 | **T-06** | **Information Disclosure (Log / Fallback Secrets)** | Worker exception logs or PostgreSQL errors leak `DATABASE_AUDIT_URL`, `REDIS_URL`, `actor_email`, or `ip_address` in logs or stderr fallback. | `logger.ts` (`sanitizeUrlSecrets`, `sanitizeErrorForLog`, Pino `redact`) + `E4-R1-R1` fallback isolation already exist. | Reuse `E4-R1-R1` logger/fallback isolation in worker; **never** log row-level `actor_email`, `ip_address`, `user_agent`, or JSONB snapshots in worker logs/DLQ—log only UUIDs (`auditLogId`), counts, and SQLSTATEs. |
 | **T-07** | **Compliance Violation (GDPR Erasure Latency)** | Account erased via tombstone pattern in `accounts` keeps `actor_email` and `ip_address` in `audit_log_telemetry` until expiry (up to 365 days). | `idx_telemetry_actor_email` partial index exists in schema; `audit_logs` FK `ON DELETE RESTRICT` prevents accidental orphan delete. | Add explicit GDPR erasure scrub job triggered synchronously via queue/outbox or bounded tombstone reconciler targeting `actor_email` / `audit_logs.actor_account_id` before TTL expiration. |
+| **T-08** | **Compliance / Operational Hazard (Legacy 365d→90d Migration — F2)** | Changing app default to `90` days leaves pre-existing rows pinned to `+365d` in DB; conversely, a naive backfill/delete risks lock storms or premature deletion before backup/cutover review. | `anonymized_at` tracks Stage 1 timing independently of creation timestamp. | Execute bounded `migration_owner` backfill using `LEAST(alt.retention_expires_at, al."timestamp" + INTERVAL '90 days')` after dry-run counts & backup verification, strictly preserving Stage 2 `anonymized_at` grace window (`AMW-02`). |
 
 ---
 
 ## 6. Audit Findings (Classified by Severity)
+
+### Critical Severity Findings
+
+#### `AMW-11` — Core Audit Ledger Integrity: Unrestricted `INSERT ON audit_logs` & `super_admin` Forgery Exposure *(Finding F1)*
+- **Severity:** **Critical**
+- **Verified Evidence:**
+  - [`20261114000003/migration.sql`](../../prisma/migrations/20261114000003_phase3_verification_audit/migration.sql#L133-L168) defines `actor_role VARCHAR(32) NOT NULL`, `action VARCHAR(80) NOT NULL`, and attaches `trg_audit_logs_immutable` exclusively `BEFORE UPDATE OR DELETE` — imposing **zero `BEFORE INSERT` constraints**.
+  - [`20261201000004/migration.sql`](../../prisma/migrations/20261201000004_phase4_role_privacy_hardening/migration.sql#L188-L198) and [`20261201000005/migration.sql`](../../prisma/migrations/20261201000005_phase5_role_login_separation/migration.sql#L414-L420) grant **`SELECT, INSERT ON public.audit_logs TO audit_maintenance_role`** (inherited by `audit_maintenance_login`).
+  - [`tests/sql/roles/role_audit_maintenance.sql`](../../tests/sql/roles/role_audit_maintenance.sql#L17-L19,L69-L73) and [`tests/sql/verification_tests.sql`](../../tests/sql/verification_tests.sql#L259-L260) demonstrate `audit_maintenance_login` directly executing `INSERT INTO public.audit_logs` with `actor_account_id = '00000000-0000-4000-8000-000000000001'` and `actor_role = 'super_admin'`.
+- **Security Impact & Abuse Mechanics:**
+  1. **Arbitrary Event Fabrication:** Because PostgreSQL SQL grants apply at table level (`INSERT ON public.audit_logs`) with no role-to-action or role-to-actor binding, a compromised worker or exposed `DATABASE_AUDIT_URL` can fabricate any domain or administrative event (`destination.publish`, `destination.archive`, `account.role_change`, or synthetic security events). Combined with its `SELECT ON public.audit_logs` / `v_domain_audit_logs` grant, an attacker can harvest valid human administrator UUIDs (`actor_account_id`) and real destination `entity_id` values to forge plausible attribution.
+  2. **Why Append-Only Protection Compounds Damage Instead of Stopping Fraud:** `trg_audit_logs_immutable` enforces `BEFORE UPDATE OR DELETE`, not `BEFORE INSERT`. Append-only immutability therefore locks forged `INSERT` records permanently into the authoritative compliance ledger—preventing normal runtime and admin roles from deleting or correcting falsified forensic history once committed.
+  3. **Why Automated Maintenance Must Be Distinguishable From Human Admin Actions:** Incident response, compliance audits, and SIEM anomaly rules track `actor_role = 'super_admin'` and `audit_logs` write events as authoritative human/admin governance actions. Emitting worker maintenance records with `actor_role = 'super_admin'` blurs human admin accountability with scheduled background jobs and lets malicious entries hide inside automated sweep noise.
+- **Architectural Trade-Off — Separate Ledger vs. Scoped `SECURITY DEFINER` Procedure:**
+  - **Option A (Primary Recommendation — Separate Append-Only Maintenance Execution Ledger `public.audit_maintenance_runs`):**
+    - Revoke `INSERT` (and evaluate revoking `SELECT`, since telemetry `UPDATE`/`DELETE` needs zero `audit_logs` reads) on `public.audit_logs` from `audit_maintenance_role`.
+    - Create `public.audit_maintenance_runs` protected by its own `BEFORE UPDATE OR DELETE` immutability trigger (`migration_owner`), granting `SELECT, INSERT ON audit_maintenance_runs` to `audit_maintenance_role` and `SELECT` to `admin_service_role`.
+    - *Why Safer:* Enforces hard SQL boundary (`42501`) barring compromised worker credentials from writing a single row to `audit_logs`, eliminates runtime coupling to seeded root UUID `...0001`, introduces zero `SECURITY DEFINER` escalation paths, and eliminates `audit_logs` log-flooding DoS risk.
+  - **Option B (Evaluated Alternative — Narrowly Scoped `migration_owner` `SECURITY DEFINER` Procedure):**
+    - Revoke direct `INSERT ON public.audit_logs`, grant `EXECUTE` exclusively on a `migration_owner`-owned `SECURITY DEFINER` function (`SET search_path = pg_catalog, public`) that hardcodes `actor_account_id := '00000000-0000-4000-8000-000000000001'`, enforces dedicated `actor_role := 'audit_maintenance_worker'` (forbidding `'super_admin'`), and validates a strict `action` allowlist (`audit.telemetry_anonymize_batch`, `audit.telemetry_purge_batch`, `audit.erasure_anonymize`).
+    - *Why Secondary:* Preserves single-table ledger queries if strictly required by external consumers, but increases privilege-escalation audit surface (`SECURITY DEFINER` body/owner context) and permits ledger volume flooding into `audit_logs` upon worker compromise.
+- **Recommended Action & Required Negative SQL Controls (Future `TASK 02-B3-C`):** Adopt **Option A (`public.audit_maintenance_runs`)**, revoke `INSERT ON public.audit_logs` from `audit_maintenance_role`, and add mandatory negative SQL integration assertions proving `audit_maintenance_login` raises `42501` when attempting direct `INSERT INTO public.audit_logs` (with root UUID + `actor_role = 'super_admin'` or spoofed human curator UUIDs).
+
+---
 
 ### High Severity Findings
 
@@ -170,14 +197,29 @@ sequenceDiagram
 - **Risk:** Regulatory non-compliance (GDPR / DPDP data-minimization failure) and operational pressure to grant `audit_log_telemetry UPDATE/DELETE` to higher-privilege roles.
 - **Recommended Action:** Introduce strict `DATABASE_AUDIT_URL` validation (mapping exclusively to `audit_maintenance_login`, reusing existing `postgres-url.ts` TLS/pool/timeout bounds), an isolated worker connection helper (`connectAuditWorkerDatabase()`), and a standalone Audit Maintenance Worker implementation in phased follow-up tasks.
 
-#### `AMW-02` — Retention Policy Conflict Between Architecture Specification (90 Days) and Service Code (365 Days)
+#### `AMW-02` — Retention Policy Conflict (90 Days vs. 365 Days) & Legacy Persisted Expiry Backfill Gap *(Expanded for Finding F2)*
 - **Severity:** High
 - **Verified Evidence:**
   - [`docs/architecture/database-architecture.md`](../../docs/architecture/database-architecture.md#L811,L856) explicitly mandates **90-day** telemetry truncation (`"90-day telemetry truncation... When operational telemetry expires after 90 days"`).
-  - [`src/server/destinations/destination.service.ts`](../../src/server/destinations/destination.service.ts#L72) hardcodes `new Date(Date.now() + 365 * 24 * 60 * 60 * 1000)` (`1-year retention`).
-- **Impact:** Every audit telemetry record retains `actor_email`, `ip_address`, `user_agent`, and snapshots 275 days longer than specified by platform privacy architecture.
-- **Risk:** Silent retention policy violation across production audit events and inconsistency when configuring retention SLAs and purge horizons.
-- **Recommended Action:** Replace the hardcoded `365`-day constant with an explicit, bounded env configuration (`AUDIT_TELEMETRY_RETENTION_DAYS`, recommended default `90` days aligned to architecture spec, plus separate `AUDIT_TELEMETRY_PURGE_AFTER_DAYS` for Stage 2 cleanup), retaining explicit operator configurability.
+  - [`src/server/destinations/destination.service.ts`](../../src/server/destinations/destination.service.ts#L72) hardcodes `new Date(Date.now() + 365 * 24 * 60 * 60 * 1000)` (`1-year retention`), persisting that computed `TIMESTAMPTZ` into `audit_log_telemetry.retention_expires_at` at write time.
+- **Impact:**
+  1. Every existing audit telemetry record retains `actor_email`, `ip_address`, `user_agent`, and state snapshots 275 days longer than specified by platform privacy architecture.
+  2. **Why Changing App Default Alone Is Insufficient (`F2`):** Updating `DestinationService.recordAuditLog()` to `90` days applies **strictly to newly inserted rows**. All pre-existing historical rows persist immutable-in-practice `retention_expires_at` values at `timestamp + 365 days` and will evade anonymization for up to ~275 extra days unless explicitly migrated.
+- **Risk:** Ongoing privacy policy non-compliance on pre-existing records—or, conversely, accidental lock exhaustion or premature data loss if a poorly ordered manual backfill runs concurrently with live deletion.
+- **Recommended Action (Two-Part Application + Migration Strategy):**
+  1. **Application Alignment (`TASK 02-B3-B`):** Replace the hardcoded `365`-day constant with configurable `AUDIT_TELEMETRY_RETENTION_DAYS` (default `90`) plus separate `AUDIT_TELEMETRY_PURGE_GRACE_DAYS`, deploying this change **before or atomically with** the backfill so zero new `+365d` rows leak behind the cursor.
+  2. **Safe Legacy Backfill Strategy (`TASK 02-B3-C` via `migration_owner` / `DIRECT_URL`):**
+     - Join `audit_log_telemetry alt` against immutable authoritative `public.audit_logs al ON al.id = alt.audit_log_id` (`al."timestamp"` is the canonical event creation timestamp).
+     - Recalculate deterministically using **shrink-only bounds**:
+       ```sql
+       retention_expires_at = LEAST(
+         alt.retention_expires_at,
+         al."timestamp" + INTERVAL '90 days'
+       )
+       ```
+       (`GREATEST(..., cutover_effective_at + INTERVAL '<notice_days> days')` if operations mandates an explicit transition notice buffer before anonymizing aged legacy rows). Using `LEAST(...)` guarantees shorter/erasure-targeted expirations are **never extended**.
+     - **Anti-Premature-Deletion Guarantee:** Require (a) pre-flight read-only dry-run cohort `COUNT(*)` checks across `<90d`, `90d..180d`, `>180d`, (b) WORM/cold backup verification covering `>90d` historical records, and (c) strict two-stage gating where Stage 2 physical `DELETE` triggers solely on `is_anonymized = TRUE AND anonymized_at IS NOT NULL AND anonymized_at <= NOW() - AUDIT_TELEMETRY_PURGE_GRACE_DAYS`. Because legacy rows carry `anonymized_at IS NULL`, shortening `retention_expires_at` to `90d` schedules **Stage 1 PII anonymization only** (stamping `anonymized_at = NOW()`) and **never** deletes telemetry shells prematurely.
+     - Execute in idempotent chunked micro-batches (`LIMIT 1000` where `is_anonymized = FALSE AND retention_expires_at > al."timestamp" + INTERVAL '90 days'`, bounded `lock_timeout`/`statement_timeout`) under `migration_owner`.
 
 #### `AMW-03` — Incomplete Anonymization Field Scope & Unvalidated `reqContext` Metadata Ingestion
 - **Severity:** High
@@ -187,16 +229,6 @@ sequenceDiagram
 - **Impact:** (a) Expired telemetry retains browser-fingerprinting `user_agent` and potential future PII in `context_notes` / JSONB snapshots; (b) if an upstream proxy or header anomaly sets a non-INET `req.ip` string (e.g., `10.0.0.1:443` or zone-suffixed IPv6), PostgreSQL rejects `::inet` with `22P02` and triggers `500 AUDIT_LOG_FAILURE` on valid admin mutations.
 - **Risk:** Residual PII retention violating erasure obligations, plus functional DoS on admin destination operations.
 - **Recommended Action:** Anonymize `actor_email = NULL`, `ip_address = NULL`, `user_agent = NULL`, and redact `context_notes` + PII/secret JSONB fields (`email`, `phone`, `token`, `ipAddress`, `userAgent`) during Stage 1 anonymization; harden `recordAuditLog()` with `net.isIP()` validation + bounded UTF-8 control-char sanitization on `userAgent` before persistence.
-
-#### `AMW-04` — Autonomous Worker Sweep Provenance & Missing Root-Account Verification Path
-- **Severity:** High
-- **Verified Evidence:**
-  - [`audit_logs`](../../prisma/migrations/20261114000003_phase3_verification_audit/migration.sql#L133-L144) enforces `actor_account_id UUID NOT NULL` with `CONSTRAINT fk_audit_actor REFERENCES accounts(id) ON DELETE RESTRICT`.
-  - [`audit_maintenance_role`](../../prisma/migrations/20261201000005_phase5_role_login_separation/migration.sql#L414-L420) holds **zero `SELECT` privilege on `accounts`** (verified by `42501` in `role_audit_maintenance.sql:93`).
-  - [`tests/sql/roles/role_audit_maintenance.sql`](../../tests/sql/roles/role_audit_maintenance.sql#L17,L72) and [`tests/sql/verification_tests.sql`](../../tests/sql/verification_tests.sql#L259-L260) record sweep rows using `00000000-0000-4000-8000-000000000001` with `actor_role = 'super_admin'`.
-- **Impact:** Because `audit_maintenance_login` cannot query `accounts`, the worker relies unconditionally on the Phase 1 seeded root system UUID existing untouched, and labeling `actor_role = 'super_admin'` conflates autonomous worker ticks with human super-admin actions if queries filter only by `actor_role`.
-- **Risk:** If the root UUID is missing in an improperly bootstrapped DB, every maintenance ledger write fails FK validation (`23503`), potentially failing or masking sweeps if error handling isn't explicit; human vs. automated audit filtering loses clarity.
-- **Recommended Action:** Keep `audit_logs.actor_account_id = '00000000-0000-4000-8000-000000000001'` (`actor_role = 'system'` or dedicated maintenance constant—noting `audit_logs.actor_role` is `VARCHAR(32)` without a `CHECK` constraint blocking `'system'`!—or `'super_admin'` paired with strict `action` namespacing `audit.telemetry_*`), verify system-account FK startup integrity cleanly without granting `SELECT ON accounts` (e.g., startup dry-run/health ledger or explicit FK `23503` fatal alert), and preserve `accounts` isolation.
 
 ---
 
@@ -243,6 +275,21 @@ sequenceDiagram
 
 ### Low Severity Findings
 
+#### `AMW-04` — Bootstrap Root-Account Coupling & Actor-Provenance Technical Correction *(Corrected & Reclassified — Finding F3)*
+- **Severity:** **Low** *(Downgraded from **High**; serious `INSERT` / `actor_role = 'super_admin'` forgery risks separated into **Critical `AMW-11`**)*
+- **Verified Evidence:**
+  - [`audit_logs`](../../prisma/migrations/20261114000003_phase3_verification_audit/migration.sql#L133-L144) enforces `actor_account_id UUID NOT NULL` with `CONSTRAINT fk_audit_actor REFERENCES accounts(id) ON DELETE RESTRICT`.
+  - [`20261114000001_phase1_core_foundation/migration.sql`](../../prisma/migrations/20261114000001_phase1_core_foundation/migration.sql#L36-L217) idempotently seeds root system account `00000000-0000-4000-8000-000000000001` (`system-internal@mytravelroad.local`, `type = 'system'`, `role = 'super_admin'`).
+  - [`tests/sql/roles/role_audit_maintenance.sql`](../../tests/sql/roles/role_audit_maintenance.sql#L69-L73,L93) proves inside the **same live PostgreSQL 16 session** that `audit_maintenance_login` executes `INSERT INTO public.audit_logs` referencing `'00000000-0000-4000-8000-000000000001'` without foreign-key error while `SELECT 1 FROM public.accounts LIMIT 1` immediately fails with **`42501` (`insufficient_privilege`)**.
+- **PostgreSQL Engine Distinction (Retracting Baseline Technical Error):**
+  - The baseline `TASK 02-B3-A` finding erroneously claimed that lacking `SELECT ON public.accounts` prevented verification or created runtime foreign-key friction.
+  - **PostgreSQL Internals:** Declarative `FOREIGN KEY` constraints (`fk_audit_actor`) are validated inside PostgreSQL by internal engine C referential-integrity triggers (`RI_FKey_check_ins`) running with table/engine privilege context, **completely independent of the caller's SQL `SELECT` ACL on `accounts`**. Lacking `SELECT ON accounts` does **not** weaken FK enforcement, impede valid `INSERT`s, or require `SELECT` grants on `accounts`.
+- **Separated Provenance & Remaining Operational Impact:**
+  - **Privilege Boundary (`MUST STAY DENIED`):** `SELECT ON public.accounts` must **never** be granted to `audit_maintenance_role`.
+  - **Actor-Provenance Concern (`actor_role = 'super_admin'`):** The genuine security/forensic hazard—using `INSERT ON audit_logs` with `actor_role = 'super_admin'` or spoofed human UUIDs—belongs under **`AMW-11` (`Critical`)** and is eliminated cleanly when worker sweep logs move to `public.audit_maintenance_runs` (`Option A`).
+  - **Residual Scope (`Low`):** Remaining operational coupling solely reflects whether a target design (if fallback Option B `SECURITY DEFINER` were ever chosen over Option A) relies on Phase 1's idempotently seeded root UUID `...0001` existing in empty scratch environments. Under recommended **Option A (`public.audit_maintenance_runs`)**, even that bootstrap dependency disappears entirely.
+- **Recommended Action:** Preserve **zero `accounts` access (`42501`)** on `audit_maintenance_role`, track `actor_role = 'super_admin'` elimination and `INSERT ON audit_logs` revocation under **`AMW-11` (`Critical`)**, and adopt **`public.audit_maintenance_runs`** (`Option A`) so routine maintenance has zero runtime FK reliance on `accounts`.
+
 #### `AMW-09` — TypeScript Domain Contract & Prisma Client Schema Drift
 - **Severity:** Low
 - **Verified Evidence:**
@@ -269,7 +316,7 @@ sequenceDiagram
 ```mermaid
 flowchart LR
     subgraph "Web / API Replicas (app / auth / admin pools)"
-        API["Express API Server"] -->|"adminPrisma (INSERT only)"| T_LEDGER[("audit_logs (Immutable)")]
+        API["Express API Server"] -->|"adminPrisma (INSERT only)"| T_LEDGER[("audit_logs (Domain Immutable — Worker INSERT Revoked)")]
         API -->|"adminPrisma (INSERT only)"| T_TELE[("audit_log_telemetry")]
     end
 
@@ -278,7 +325,7 @@ flowchart LR
         W -->|"1. Validate Env + Config"| ENV["Strict Audit Startup Guard (no app/auth/admin/direct URLs)"]
         W -->|"2. Acquire Lease (TTL + fencing token)"| REDIS[("Redis Lock Key (Cluster/Sentinel Safe)")]
         W -->|"3. auditPrisma (connection_limit=1..2, pg_try_advisory_xact_lock + SKIP LOCKED)"| T_TELE
-        W -->|"4. Append Batch Provenance (only when >=1 row processed)"| T_LEDGER
+        W -->|"4. Append Sweep Run Record (only when >=1 row processed — Option A)"| T_RUNS[("audit_maintenance_runs (Append-Only Ledger)")]
         W -->|"5. E4-R1-R1 Safe Logging / Scrubbed Stderr Fallback"| LOGS["Pino Sanitized Logs / Metrics / DLQ"]
     end
 ```
@@ -290,8 +337,8 @@ flowchart LR
      - **Stage 1 — Expired Telemetry PII Anonymization:** Select batches where `is_anonymized = FALSE AND retention_expires_at <= NOW()`; set `actor_email = NULL`, `ip_address = NULL`, `user_agent = NULL`, `context_notes = NULL`, `is_anonymized = TRUE`, `anonymized_at = NOW()`, and scrub configured PII keys from `previous_state_snapshot` / `new_state_snapshot` (preserving structural diff audit metadata where non-PII).
      - **Stage 2 — Post-Grace Anonymized Telemetry Purge (Optional / Flag-Gated):** Once `is_anonymized = TRUE AND anonymized_at <= NOW() - purgeGraceInterval` (and archival prerequisite met if enabled), delete expired extension shells from `audit_log_telemetry` without touching `audit_logs`.
      - **Explicit GDPR Erasure Anonymization:** Consume bounded erasure targets (when wired) to scrub matching `audit_log_telemetry` rows immediately ahead of natural TTL expiration.
-     - **Sweep Provenance Recording:** Insert bounded summary entries into `audit_logs` (`entity_type = 'audit_telemetry_batch'`, `action = 'audit.telemetry_anonymize_batch' | 'audit.telemetry_purge_batch' | 'audit.erasure_anonymize'`, `actor_account_id = '00000000-0000-4000-8000-000000000001'`), **strictly only when work was performed** (preventing empty-poll log bloat every tick).
-   - **Explicitly Excluded:** Zero HTTP request serving, zero mutation/deletion of `audit_logs`, zero reads of `accounts` / `credentials` / `destinations`, zero DDL execution, zero fallback onto module singletons (`src/lib/db.ts` `prisma` / `authPrisma` / `adminPrisma`).
+     - **Sweep Provenance Recording (`F1` Remediated Target — Option A Primary):** Insert bounded execution summaries into dedicated append-only **`public.audit_maintenance_runs`** (`run_id`, `worker_instance_id`, `run_type`, `rows_affected`, `status`, `watermark_audit_log_id`), **strictly only when work was performed** (preventing empty-poll log bloat). *(If single-table `audit_logs` reporting is strictly mandated by external compliance tools, Option B routes inserts strictly through a `migration_owner`-owned `SECURITY DEFINER` procedure hardcoding `actor_account_id = '...0001'`, `actor_role = 'audit_maintenance_worker'`, and an explicit `audit.telemetry_*` action allowlist — never direct `INSERT ON audit_logs` or `actor_role = 'super_admin'`.)*
+   - **Explicitly Excluded:** Zero HTTP request serving, **zero direct `INSERT` / `UPDATE` / `DELETE` on `audit_logs`** (following `TASK 02-B3-C` revocation), zero reads of `accounts` / `credentials` / `destinations` (`SELECT ON accounts` remains strictly denied), zero DDL execution, and zero fallback onto module singletons (`src/lib/db.ts` `prisma` / `authPrisma` / `adminPrisma`).
 
 2. **Dedicated Identity & Connection Pool Configuration:**
    - **Environment Variable:** `DATABASE_AUDIT_URL` (strictly optional for web API nodes; **mandatory** when booting the Audit Worker process).
@@ -325,29 +372,32 @@ flowchart LR
 6. **Idempotent Processing & Batch Provenance:**
    - Stage 1 predicate explicitly filters `WHERE is_anonymized = FALSE AND retention_expires_at <= $sweepCutoff` — re-running over already-anonymized rows selects zero rows (`0` updates, no duplicate work).
    - Stage 2 predicate filters `WHERE is_anonymized = TRUE AND anonymized_at <= $purgeCutoff` — deleting is inherently idempotent.
-   - Ledger entry written inside the **same transaction** as the mutated batch (or summarizing committed `auditLogId` counts/min-max range per run without writing `actor_email`/`ip_address` into `audit_logs`!): if the batch rolls back, no false ledger entry commits; if it commits, ledger + telemetry update commit atomically.
+   - Execution summary record written into `public.audit_maintenance_runs` (`Option A` — or via guarded `SECURITY DEFINER` procedure if `Option B` is selected) inside the **same micro-batch transaction** as the mutated telemetry rows (recording counts and watermark `auditLogId` only, with zero `actor_email`/`ip_address`): if the batch rolls back, no false run record commits; if it commits, run log and telemetry updates commit atomically.
 
 ---
 
 ## 8. Database Permission Requirements
 
-### Verification Against Existing Phase 4–6 Grants
+### Verification Against Existing Phase 4–6 Grants & Required Hardening (`F1`, `F2`, `F3`)
 
-No broad permission expansion is required or advisable for Stage 1 & Stage 2 core sweeps:
+While no access to core domain tables (`accounts`, `credentials`, `destinations`) is needed, **`audit_maintenance_role`'s current `INSERT ON public.audit_logs` grant (`000005:L418`) violates least privilege (`AMW-11` / Finding F1)** and **must be revoked** in `TASK 02-B3-C`:
 
-| Relation / Privilege | Current Grant on `audit_maintenance_login` (via `audit_maintenance_role`) | Required by Worker? | Justification & Security Boundary |
+| Relation / Privilege | Current Grant on `audit_maintenance_login` (via `audit_maintenance_role`) | Required by Worker Target (`TASK 02-B3-C+`) | Justification & Security Boundary |
 |---|---|---|---|
-| `audit_logs` (`SELECT`, `INSERT`) | **YES** (Verified `000005:L418`) | **YES** | Appends sweep execution provenance ledger entries; reads recent cursor/stats if needed. |
-| `audit_logs` (`UPDATE`, `DELETE`) | **NO** (`42501` + `trg_audit_logs_immutable`) | **NO — MUST STAY DENIED** | Immutability guarantees forensic history cannot be altered even upon worker compromise. |
-| `audit_log_telemetry` (`SELECT`, `UPDATE`, `DELETE`) | **YES** (Verified `000005:L419`) | **YES** | Selects expired batch IDs, nulls PII columns on anonymization, deletes post-grace purged rows. |
+| `audit_logs` (`INSERT`) | **YES** (Verified `000005:L418` — **Excessive / Critical F1**) | **NO — REVOKE IN `TASK 02-B3-C`** | Eliminates worker ability to forge domain/admin events or spoof `actor_role = 'super_admin'`. Direct inserts must raise `42501`. |
+| `audit_logs` (`SELECT`) | **YES** (Verified `000005:L418`) | **NO / Evaluate Revoking** | Telemetry Stage 1/Stage 2 scans (`is_anonymized`, `retention_expires_at`, `anonymized_at`) need zero `audit_logs` reads; optional legacy backfill runs strictly as `migration_owner`. Revoking minimizes metadata/admin-UUID harvesting. |
+| `audit_logs` (`UPDATE`, `DELETE`) | **NO** (`42501` + `trg_audit_logs_immutable`) | **NO — MUST STAY DENIED** | Immutability guarantees legal domain history cannot be altered even upon worker compromise. |
+| **`audit_maintenance_runs` (`SELECT`, `INSERT`)** *[Option A Target]* | **NOT YET CREATED** | **YES (Primary Design — `TASK 02-B3-C`)** | Dedicated append-only sweep execution ledger (`UPDATE`/`DELETE` blocked by grant + trigger); `admin_service_role` gets `SELECT` only. Zero path into `audit_logs`. |
+| `log_audit_maintenance_event(...)` (`EXECUTE`) *[Option B Alt]* | **NOT PRESENT** | **Conditional Alt Only** | If unified `audit_logs` reporting is strictly mandated, replace direct `INSERT ON audit_logs` with `migration_owner` `SECURITY DEFINER` function (`SET search_path = pg_catalog, public`, `actor_role = 'audit_maintenance_worker'`, strict `action` allowlist). |
+| `audit_log_telemetry` (`SELECT`, `UPDATE`, `DELETE`) | **YES** (Verified `000005:L419`) | **YES (Privacy-Column Narrowing Recommended)** | Selects expired batch IDs, nulls PII columns on anonymization, deletes post-grace purged rows. Narrowing `UPDATE` prevents forwarding `retention_expires_at` (`F2` legacy backfill executes strictly as `migration_owner`). |
 | `audit_log_telemetry` (`INSERT`) | **NO** (`42501` verified) | **NO — MUST STAY DENIED** | Worker must never fabricate raw audit telemetry events. |
-| `v_domain_audit_logs` (`SELECT`) | **YES** (Verified `000005:L420`) | **Optional** | Enables safe composite verification queries in tests/audits without reading core domain tables. |
-| `accounts`, `account_security_credentials`, `destinations`, `destination_locations` | **NO** (`42501` verified) | **NO — MUST STAY DENIED** | Total blast-radius containment: worker never sees passwords, PII on active `accounts`, or restricted coordinates. |
-| Schema `public` `CREATE` / DDL | **NO** (`42501` verified) | **NO — MUST STAY DENIED** | All future schema/index additions (e.g., purge index, JSONB scrub checkpoint or optional batch cursor table) **must** deploy solely via `migration_owner` (`DIRECT_URL`). |
+| `v_domain_audit_logs` (`SELECT`) | **YES** (Verified `000005:L420`) | **Optional / Evaluate Revoking** | Helpful in integration test verification; telemetry anonymization/purge needs zero access to view rows. |
+| `accounts`, `account_security_credentials`, `destinations`, `destination_locations` | **NO** (`42501` verified) | **NO — MUST STAY DENIED (`F3`)** | Total blast-radius containment. PostgreSQL RI triggers enforce `fk_audit_actor` natively without `SELECT ON accounts` (`F3`). |
+| Schema `public` `CREATE` / DDL | **NO** (`42501` verified) | **NO — MUST STAY DENIED** | All future schema/index/ledger/backfill migrations (`audit_maintenance_runs`, purge indexes, F2 retention backfill) **must** deploy solely via `migration_owner` (`DIRECT_URL`). |
 | `pg_try_advisory_xact_lock` / `hashtext` | Default `PUBLIC` execution in `pg_catalog` | **YES** | Built-in lock function needs zero elevated privileges and releases safely at transaction end. |
 
 > [!NOTE]
-> **Future Optional Column-Level Tightening (Low Priority Enhancement):** Currently `audit_maintenance_role` holds table-wide `UPDATE` on `audit_log_telemetry`. A future defense-in-depth hardening migration (`migration_owner`) may narrow `UPDATE` specifically to columns `(actor_email, ip_address, user_agent, previous_state_snapshot, new_state_snapshot, context_notes, is_anonymized, anonymized_at)` so `retention_expires_at` cannot be rewritten forward even under worker compromise.
+> **Column-Level Tightening & Legacy Retention Backfill Isolation (`F2`):** Currently `audit_maintenance_role` holds table-wide `UPDATE` on `audit_log_telemetry`. In `TASK 02-B3-C`, narrowing `UPDATE` explicitly to privacy columns (`actor_email`, `ip_address`, `user_agent`, `previous_state_snapshot`, `new_state_snapshot`, `context_notes`, `is_anonymized`, `anonymized_at`, excluding `retention_expires_at` from routine daemon updates—or gating erasure strictly via safe flags) prevents a compromised worker from extending PII retention, while the one-time 365d→90d legacy `retention_expires_at` backfill runs under `migration_owner` (`DIRECT_URL`).
 
 ---
 
@@ -357,7 +407,7 @@ No broad permission expansion is required or advisable for Stage 1 & Stage 2 cor
 
 ```mermaid
 flowchart TD
-    B["Start Micro-Batch (max 500 rows)"] --> EX["Execute TX: SKIP LOCKED + Anonymize/Purge + Ledger"]
+    B["Start Micro-Batch (max 500 rows)"] --> EX["Execute TX: SKIP LOCKED + Anonymize/Purge + audit_maintenance_runs"]
     EX -->|"Success"| CHECK{"Batch == limit?"}
     EX -->|"Transient SQL / Redis Error (40P01, 55P03, ECONNRESET)"| RB["Auto-Rollback TX cleanly"]
     RB --> RETRY{"Attempt < maxRetries (3)?"}
@@ -372,7 +422,7 @@ flowchart TD
 
 1. **Error Classification & Bounded Retry Policy:**
    - **Retryable Transient Errors:** PostgreSQL deadlock (`40P01`), lock timeout (`55P03`), connection reset/pool timeout (`P1001`, `P1008`, `ECONNRESET`, `ETIMEDOUT`), transient Redis network timeout. Retry max `3` attempts with bounded exponential backoff + full jitter (`min(capMs, baseMs * 2^attempt) * random()`), aborted early on shutdown signal!
-   - **Non-Retryable Fatal Configuration / Auth Errors:** Missing/invalid `DATABASE_AUDIT_URL`, invalid role identity (`verifyConnectedRuntimeRoleIdentity`), permission denied (`42501`), FK missing system actor (`23503`). Fail fast immediately (`exit 1`) without retry storms.
+   - **Non-Retryable Fatal Configuration / Auth Errors:** Missing/invalid `DATABASE_AUDIT_URL`, invalid role identity (`verifyConnectedRuntimeRoleIdentity`), permission denied (`42501`), or FK/missing prerequisite (`23503`, only applicable if Option B `SECURITY DEFINER` fallback referencing `...0001` is ever chosen). Fail fast immediately (`exit 1`) without retry storms.
 2. **Poison-Batch Isolation & Dead-Letter Handling:**
    - If a batch fails with a row-specific data/constraint error (e.g., corrupted JSONB payload or malformed constraint) after rollback, recursive batch bisection (`N -> N/2`) isolates the single offending `auditLogId` so healthy rows in the remaining `N-1` entries commit cleanly rather than blocking GDPR compliance across the entire table.
    - Failing `auditLogId` records are emitted to structured `logger.error` (or persisted if a future `audit_maintenance_dlq` ledger is added) logging **strictly non-PII fields**: `{ auditLogId, phase, errorCode, attemptCount }` — **zero** `actor_email`, `ip_address`, `user_agent`, snapshots, or DB URLs.
@@ -395,15 +445,16 @@ Future implementation tasks (`TASK 02-B3-B` through `E`) must pass all of the fo
 | Test Category | Target Environment | Required Scenarios & Explicit Assertions |
 |---|---|---|
 | **1. Startup Config & Fail-Closed Pool Wiring** | Offline Unit (Vitest) | Reject missing `DATABASE_AUDIT_URL` in worker startup; reject `postgres`, `migration_owner`, `app_user_login`, `auth_service_login`, `admin_service_login` on `DATABASE_AUDIT_URL`; enforce TLS/bounded `connection_limit=1..2`, `connect_timeout`, `pool_timeout`, and `pgbouncer` mode rules; prove `auditPrisma` fails closed if pointed at web singletons (`assertNotDefaultSingleton`); prove HTTP `bootstrap()` remains functional without `DATABASE_AUDIT_URL`. |
-| **2. Authorization & Privilege Boundaries** | Live PG 16 (`TEST_AUDIT_DATABASE_URL` = `audit_maintenance_login` & `TEST_ADMIN_DATABASE_URL`) | Run real worker repository methods connected as `audit_maintenance_login`: verify Stage 1 anonymization `UPDATE`, Stage 2 `DELETE`, and sweep ledger `audit_logs INSERT` succeed; assert **`42501`** denial if worker attempts `audit_log_telemetry INSERT`, `audit_logs UPDATE/DELETE`, or reading `accounts`, `account_security_credentials`, `destinations`, or `destination_locations`; assert server identity `current_user = 'audit_maintenance_login'`, `rolsuper = false`. |
+| **2. Authorization & Negative Ledger Integrity (`F1`, `F3`)** | Live PG 16 (`TEST_AUDIT_DATABASE_URL` = `audit_maintenance_login` & `TEST_ADMIN_DATABASE_URL`) | Run real worker repository methods connected as `audit_maintenance_login`: verify Stage 1 anonymization `UPDATE`, Stage 2 `DELETE`, and Option A **`audit_maintenance_runs INSERT`** succeed; assert **`42501` (`insufficient_privilege`)** if worker attempts **direct `INSERT INTO public.audit_logs`** (including with root UUID `...0001` + `actor_role = 'super_admin'`, or spoofed human admin UUID + `destination.publish`); *(if Option B `SECURITY DEFINER` procedure exists, assert arbitrary `action` / `super_admin` raises exception)*; assert **`42501`** on `audit_log_telemetry INSERT`, `audit_logs`/`audit_maintenance_runs UPDATE/DELETE`, and `SELECT 1 FROM accounts` while verifying telemetry sweeps function normally without `SELECT ON accounts` (`F3`); assert `current_user = 'audit_maintenance_login'`, `rolsuper = false`. |
 | **3. Concurrent Worker Execution & Locking** | Live PG 16 + Live Redis (`TEST_REDIS_DB=15`) | Spawn 2–4 parallel worker invocations (`Promise.all` against overlapping expired telemetry rows): verify Redis lease (`SET NX PX` + Lua token check) grants execution to strictly 1 leader and skips others gracefully; verify DB `pg_try_advisory_xact_lock` + `FOR UPDATE SKIP LOCKED` prevents double-anonymization/deadlock (`40P01`) even when Redis lease is bypassed or disabled (`NOOP`/partition test). |
-| **4. Duplicate Processing & Idempotency** | Live PG 16 | Execute worker twice consecutively on identical dataset: Run 1 anonymizes `N` expired rows and logs `audit.telemetry_anonymize_batch`; Run 2 processes `0` rows, leaves `anonymized_at` untouched on already-anonymized rows, emits **no** redundant sweep ledger entry, and exits cleanly. |
+| **4. Duplicate Processing & Idempotency** | Live PG 16 | Execute worker twice consecutively on identical dataset: Run 1 anonymizes `N` expired rows and records one execution summary in `audit_maintenance_runs`; Run 2 processes `0` rows, leaves `anonymized_at` untouched on already-anonymized rows, emits **no** redundant run entry, and exits cleanly. |
 | **5. Retention Window & Archival/Purge Correctness** | Live PG 16 | Seed 4 telemetry cohorts (unexpired `< 90d`, expired un-anonymized `>= 90d`, anonymized inside purge grace window, anonymized past purge grace window): assert ONLY cohort 2 transitions `is_anonymized = TRUE` (nulling `actor_email`, `ip_address`, `user_agent`, `context_notes`, PII snapshot keys); ONLY cohort 4 deletes from `audit_log_telemetry`; **all 4 rows remain intact in `audit_logs`** and readable cleanly via `v_domain_audit_logs`. |
 | **6. GDPR Erasure Anonymization Correctness** | Live PG 16 | Invoke explicit erasure handler for `actor_email` / target actor before 90-day expiration: verify immediate scrubbing across all matching non-expired telemetry rows without affecting unrelated accounts or mutating `audit_logs`. |
 | **7. Retry, Backoff & Partial Batch / Poison Recovery** | Unit + Fault-Injected PG/Redis Integration | Inject transient `40P01` / `55P03` / `ECONNRESET` failing twice before succeeding on attempt 3 -> verify exponential backoff with jitter & clean completion; inject single poison row inside a 10-row batch -> verify batch bisection isolates poison `auditLogId`, healthy 9 rows commit, cycle proceeds cleanly, and exit/alert flags report partial-failure quarantine accurately. |
 | **8. Sensitive-Data Redaction & E4-R1-R1 Log Isolation** | Unit + Fault-Injection | Seed telemetry with sensitive canary emails (`CanaryEmail_999`), IPs (`203.0.113.77`), User-Agents (`CanaryUA_888`), DB URLs, Redis URLs, and inject throwing/revoked-Proxy `logger.error`/`logger.fatal` during worker failure -> assert **zero** PII, credentials, URLs, or tokens appear in Pino logs, DLQ records, or `process.stderr` fallback, and primary errors remain preserved. |
-| **9. Graceful Startup Rollback & Shutdown Drain** | Unit + Integration | Trigger `SIGTERM`/`SIGINT` mid-cycle during an active micro-batch -> assert in-flight batch completes/commits cleanly (no half-updated batch without ledger), next batch is not started, Redis lease is released atomically via token Lua script, `auditPrisma` + Redis close within bounded timeouts, and process exits cleanly without `unhandledRejection` or orphaned connections. |
+| **9. Graceful Startup Rollback & Shutdown Drain** | Unit + Integration | Trigger `SIGTERM`/`SIGINT` mid-cycle during an active micro-batch -> assert in-flight batch completes/commits cleanly (no half-updated batch without run record), next batch is not started, Redis lease is released atomically via token Lua script, `auditPrisma` + Redis close within bounded timeouts, and process exits cleanly without `unhandledRejection` or orphaned connections. |
 | **10. Ingress Metadata Validation (`DestinationService`)** | Unit + PG Integration | Pass malformed `ipAddress` (`"bad-ip:999"`, `"unknown"`, `""`) and control-char `userAgent` into `recordAuditLog()` -> confirm `net.isIP()` guards prevent `22P02` `::inet` failures from falsely crashing valid admin requests while recording scrubbed/valid IP & sanitized User-Agent cleanly. |
+| **11. Legacy Retention Backfill & Cutover Safety (`F2`)** | Live PG 16 (`migration_owner` + `audit_maintenance_login`) | Seed legacy rows carrying `+365d` expiries (`timestamp` 20d, 95d, and 200d ago), one explicit short-expiry row (`5d` ago, `+10d` expiry), and one already-anonymized row (`is_anonymized = TRUE`): run pre-flight dry-run count check -> run chunked `migration_owner` backfill (`LEAST(alt.retention_expires_at, al."timestamp" + INTERVAL '90 days')`, optional cutover floor) -> assert `20d`/`95d`/`200d` rows shrink to `+90d`, short-expiry & anonymized rows stay untouched (`LEAST`), **zero rows are deleted**, re-running backfill modifies `0` rows (idempotent), and executing worker anonymizes (`Stage 1`, `anonymized_at = NOW()`) aged legacy rows without triggering premature Stage 2 physical deletion before `AUDIT_TELEMETRY_PURGE_GRACE_DAYS` elapses. |
 
 ---
 
@@ -414,41 +465,114 @@ Execute subsequent implementation tasks cleanly in dependency order without weak
 1. **Stage 1 (`TASK 02-B3-B`) — Config, Env Validation, Pool Budget & Ingestion Safety:**
    - Add optional `DATABASE_AUDIT_URL` + `AUDIT_TELEMETRY_RETENTION_DAYS` (default `90`) + `AUDIT_TELEMETRY_PURGE_GRACE_DAYS` in `src/config/postgres-url.ts` and `src/config/env.ts` (strictly keeping `DATABASE_AUDIT_URL` optional for web API nodes so existing web deployments don't break unless configured as worker).
    - Implement strict `validateAuditWorkerPostgresEnvironment()` requiring canonical `audit_maintenance_login`, TLS, bounded `connection_limit` (`1..2`), and rejecting `app`/`auth`/`admin`/`migration_owner`/superusers.
-   - Update `DestinationService.recordAuditLog()` (`destination.service.ts:72-100`) to read configurable `AUDIT_TELEMETRY_RETENTION_DAYS`, validate `net.isIP()` prior to `::inet`, sanitize `userAgent`, and align `src/types/domain/audit.types.ts`.
+   - Update `DestinationService.recordAuditLog()` (`destination.service.ts:72-100`) to read configurable `AUDIT_TELEMETRY_RETENTION_DAYS`, validate `net.isIP()` prior to `::inet`, sanitize `userAgent`, and align `src/types/domain/audit.types.ts` — deployed **before or atomically with Stage 2 backfill** (`F2`) so new `+365d` rows stop entering production.
 
-2. **Stage 2 (`TASK 02-B3-C`) — Schema Index & Optional Column-Grant Hardening Migration (Strictly via `migration_owner` / `DIRECT_URL`):**
-   - Replace/add `idx_telemetry_expiry_batch (retention_expires_at, audit_log_id) WHERE is_anonymized = FALSE` and add `idx_telemetry_anonymized_purge (anonymized_at, audit_log_id) WHERE is_anonymized = TRUE AND anonymized_at IS NOT NULL`.
-   - Evaluate narrowing `audit_maintenance_role` `UPDATE` grant to explicit privacy columns only (preventing extension of `retention_expires_at`), and validate via `test:sql:migrations -- --phase=verify` + `test:sql`.
+2. **Stage 2 (`TASK 02-B3-C`) — Core Ledger Privilege Revocation (`F1`), Indexes & Legacy Retention Backfill (`F2`) (Strictly via `migration_owner` / `DIRECT_URL`):**
+   - **F1 Privilege Hardening:** `REVOKE INSERT ON public.audit_logs FROM audit_maintenance_role` (and evaluate revoking `SELECT ON audit_logs` / `v_domain_audit_logs`), create append-only `public.audit_maintenance_runs` (`migration_owner`-owned + immutability trigger, `SELECT, INSERT` for `audit_maintenance_role`, `SELECT` for `admin_service_role`), and update `tests/sql/roles/role_audit_maintenance.sql` & `tests/sql/verification_tests.sql` to assert `42501` denial on direct `audit_logs INSERT`.
+   - **Index & Privacy-Column Tightening:** Add/replace `idx_telemetry_expiry_batch (retention_expires_at, audit_log_id) WHERE is_anonymized = FALSE` and `idx_telemetry_anonymized_purge (anonymized_at, audit_log_id) WHERE is_anonymized = TRUE AND anonymized_at IS NOT NULL`, and narrow `audit_maintenance_role` `UPDATE` on `audit_log_telemetry` strictly to privacy/anonymization columns.
+   - **F2 Safe Legacy `retention_expires_at` Backfill:** Execute dry-run cohort stratification, confirm external backup/WORM coverage, and run chunked idempotent `migration_owner` recalculation (`LEAST(alt.retention_expires_at, al."timestamp" + INTERVAL '90 days')` with optional cutover notice floor), validating via `test:sql:migrations -- --phase=verify` + `test:sql`.
 
 3. **Stage 3 (`TASK 02-B3-D`) — Core Audit Maintenance Worker & Coordination Implementation:**
-   - Create isolated worker module under `src/workers/audit-maintenance/` (lifecycle controller inheriting `E4-R1-R1` logger isolation & graceful `SIGTERM` drain, repository layer using `auditPrisma` + `verifyConnectedRuntimeRoleIdentity(..., "audit", ...)`, Redis fencing lease Lua scripts reusing existing `src/server/redis/`, Stage 1 anonymization + Stage 2 purge + GDPR erasure handler, exponential backoff + batch bisection DLQ).
+   - Create isolated worker module under `src/workers/audit-maintenance/` (lifecycle controller inheriting `E4-R1-R1` logger isolation & graceful `SIGTERM` drain, repository layer using `auditPrisma` + `verifyConnectedRuntimeRoleIdentity(..., "audit", ...)` recording runs into `audit_maintenance_runs`, Redis fencing lease Lua scripts reusing existing `src/server/redis/`, Stage 1 anonymization + Stage 2 purge + GDPR erasure handler, exponential backoff + batch bisection DLQ).
    - Add `worker:audit` script entrypoint without coupling worker boot into web `src/server/index.ts`.
 
 4. **Stage 4 (`TASK 02-B3-E`) — Full Multi-Role CI Integration Tests & Operational Runbook:**
-   - Implement live PostgreSQL + Redis worker integration suite (`TEST_AUDIT_DATABASE_URL` + `TEST_REDIS_DB=15`) covering concurrency races, idempotency, poison-row recovery, `42501` isolation, PII/secret redaction, and shutdown drain; integrate into `.github/workflows/database-integration.yml` and update `docs/architecture/database-setup.md` runbook.
+   - Implement live PostgreSQL + Redis worker integration suite (`TEST_AUDIT_DATABASE_URL` + `TEST_REDIS_DB=15`) covering negative `42501` `audit_logs INSERT` / `accounts SELECT` assertions (`F1`/`F3`), F2 backfill + Stage 1/2 cohort execution, concurrency races, idempotency, poison-row recovery, PII/secret redaction, and shutdown drain; integrate into `.github/workflows/database-integration.yml` and update `docs/architecture/database-setup.md` runbook.
 
 ---
 
-## 12. Production-Readiness Assessment & Mandatory Restrictions Attestation
+## 12. Independent Red-Team Remediation Record (`TASK 02-B3-A-R1`)
+
+This section records the authoritative corrections applied against parent audit commit `c704a0f2f25894e8a5adc0abfb72716cdd4e626e` following independent red-team review (`TASK 02-B3-A-R1`). No database grants, migrations, application code, or tests were modified during this documentation remediation.
+
+| Finding ID | Mapped Audit Finding | Baseline Assessment | Corrected Severity | Core Remediation Summary |
+|---|---|---|---|---|
+| **F1** | `AMW-11` *(New)* | `0 Critical`; worker writes sweeps via `INSERT ON audit_logs` | **Critical** | Revoke `INSERT ON audit_logs`; adopt separate `audit_maintenance_runs` ledger (`Option A`) or strict `SECURITY DEFINER` (`Option B`) + negative `42501` tests. |
+| **F2** | `AMW-02` *(Expanded)* | Code default change (`365d -> 90d`) without legacy data plan | **High** | Add safe chunked `migration_owner` backfill (`LEAST` formula + dry-run + Stage-2 `anonymized_at` grace protection) & legacy cohort tests. |
+| **F3** | `AMW-04` *(Corrected)* | **High**; blamed missing `SELECT ON accounts` for FK/provenance | **Low** | Retract false FK/SELECT claim; separate PG internal RI trigger validation from caller `SELECT`; elevate `super_admin` forgery into `AMW-11`; keep `accounts` denied. |
+
+---
+
+### 12.1 Finding F1 — Core Audit Ledger Integrity (`AMW-11`)
+
+- **Original Finding:** Baseline `TASK 02-B3-A` reported `0 Critical` findings, credited SQL roles + `trg_audit_logs_immutable` with strong ledger tamper resistance (Sections 1 & 4), and designed the future Audit Maintenance Worker to execute `INSERT INTO public.audit_logs` directly as `audit_maintenance_login` (Sections 7, 8 & 10).
+- **Independent Reviewer Finding:** Granting `audit_maintenance_role` direct `INSERT ON public.audit_logs` creates a critical audit-integrity flaw. Because `role_audit_maintenance.sql` proves the maintenance role can insert events attributed to root account `00000000-0000-4000-8000-000000000001` with `actor_role = 'super_admin'`, a compromised worker could fabricate arbitrary domain/admin events; append-only `UPDATE`/`DELETE` protection does not prevent fraudulent inserts (and instead locks bogus records permanently), automated maintenance must remain distinct from human admin actions, and direct table `INSERT` must be replaced by a safer privilege boundary.
+- **Corrected Severity:** **Critical** (`AMW-11`).
+- **Evidence:**
+  - [`20261114000003_phase3_verification_audit/migration.sql`](../../prisma/migrations/20261114000003_phase3_verification_audit/migration.sql#L133-L168): `trg_audit_logs_immutable` attaches solely `BEFORE UPDATE OR DELETE`; `actor_role VARCHAR(32)` and `action VARCHAR(80)` have no role/action check constraints on `INSERT`.
+  - [`20261201000004_phase4_role_privacy_hardening/migration.sql`](../../prisma/migrations/20261201000004_phase4_role_privacy_hardening/migration.sql#L188-L198) and [`20261201000005_phase5_role_login_separation/migration.sql`](../../prisma/migrations/20261201000005_phase5_role_login_separation/migration.sql#L414-L420): Grant `SELECT, INSERT ON public.audit_logs TO audit_maintenance_role`.
+  - [`tests/sql/roles/role_audit_maintenance.sql`](../../tests/sql/roles/role_audit_maintenance.sql#L17-L19,L69-L73) & [`tests/sql/verification_tests.sql`](../../tests/sql/verification_tests.sql#L259-L260): Execute real `INSERT INTO public.audit_logs` with `actor_account_id = '00000000-0000-4000-8000-000000000001'` and `actor_role = 'super_admin'`.
+- **Revised Architecture Recommendation:**
+  1. **Primary Design — Separate Maintenance Execution Ledger (`public.audit_maintenance_runs`):** In `TASK 02-B3-C`, `REVOKE INSERT` (and evaluate `REVOKE SELECT`) on `public.audit_logs` from `audit_maintenance_role`. Record worker executions solely in dedicated append-only `public.audit_maintenance_runs` (`SELECT, INSERT` for `audit_maintenance_role`; `SELECT` for `admin_service_role`; `UPDATE`/`DELETE` blocked by grant + immutability trigger).
+  2. **Why Option A Is Safer Than a Scoped `SECURITY DEFINER` Procedure (`Option B`):** While a `migration_owner`-owned `SECURITY DEFINER` procedure (`SET search_path = pg_catalog, public`, hardcoded `actor_account_id = '...0001'`, `actor_role = 'audit_maintenance_worker'`, strict `audit.telemetry_*` allowlist) stops `super_admin` and human-event spoofing when single-table querying is mandated, Option A provides stronger zero-trust containment by eliminating all direct/indirect write paths into `audit_logs`, removing `SECURITY DEFINER` escalation surface, decoupling runtime dependency on root UUID `...0001`, and preventing worker-compromise log flooding on `audit_logs`.
+- **Required Future Implementation Tests:**
+  - Live SQL & Vitest negative tests as `audit_maintenance_login` asserting **`42501` (`insufficient_privilege`)** on direct `INSERT INTO public.audit_logs` (testing both `'00000000-0000-4000-8000-000000000001'` + `'super_admin'` and spoofed human admin UUIDs + `'destination.publish'`).
+  - Verify `INSERT`/`SELECT` on `audit_maintenance_runs` succeeds and `UPDATE`/`DELETE` fails (`42501` / trigger).
+  - *(If Option B were selected instead)* Verify `SECURITY DEFINER` wrapper rejects disallowed actions / `'super_admin'` roles and cannot bypass `search_path`.
+- **Outstanding Risks:**
+  - Until `TASK 02-B3-C` migration executes, `audit_maintenance_role` in committed migrations **still holds `SELECT, INSERT ON public.audit_logs`**. Autonomous worker deployment remains blocked (`Gate 1 = PARTIAL — HARDENING REQUIRED`).
+
+---
+
+### 12.2 Finding F2 — Existing Retention Data Migration (`AMW-02`)
+
+- **Original Finding:** `AMW-02` identified the conflict between architecture docs (`90` days) and `DestinationService.recordAuditLog()` (`365` days) and recommended switching the application code configuration to `90` days (`AUDIT_TELEMETRY_RETENTION_DAYS`), omitting legacy persisted rows.
+- **Independent Reviewer Finding:** Because `retention_expires_at` is persisted on each `audit_log_telemetry` row at creation time, updating the application default modifies **newly created rows only**. Pre-existing records continue retaining un-anonymized PII under `+365d` calculations unless safely backfilled without triggering lock contention or premature deletions.
+- **Corrected Severity:** **High** (`AMW-02` — scope expanded to cover persisted legacy records and cutover safety).
+- **Evidence:**
+  - [`src/server/destinations/destination.service.ts`](../../src/server/destinations/destination.service.ts#L72): Computes `retentionExpiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000)` at insert time inside `$transaction`.
+  - [`docs/architecture/database-architecture.md`](../../docs/architecture/database-architecture.md#L811,L856): Requires `90`-day operational telemetry truncation.
+  - [`20261114000003_phase3_verification_audit/migration.sql`](../../prisma/migrations/20261114000003_phase3_verification_audit/migration.sql#L172-L182): Stores concrete `retention_expires_at TIMESTAMPTZ NOT NULL` indexed by `idx_telemetry_expiry`.
+- **Revised Architecture Recommendation:**
+  1. Deploy configurable `AUDIT_TELEMETRY_RETENTION_DAYS=90` (`TASK 02-B3-B`) **before or atomically with** the legacy backfill migration (`TASK 02-B3-C`) so no new `+365d` rows are created behind the backfill cursor.
+  2. Execute a `migration_owner` (`DIRECT_URL`) backfill joining immutable `audit_logs.timestamp`:
+     - Set `retention_expires_at = LEAST(alt.retention_expires_at, al."timestamp" + INTERVAL '90 days')` (plus optional notice guard `GREATEST(..., cutover_effective_at + INTERVAL '<notice_days> days')` if transition notice SLA applies).
+  3. **Premature-Deletion Protections:** Run pre-flight dry-run cohort `COUNT(*)` verification and WORM/external backup checks first; rely on PostgreSQL two-stage gating where shortening `retention_expires_at` enables **Stage 1 anonymization only** while `Stage 2 DELETE` remains gated on freshly stamped `anonymized_at <= NOW() - AUDIT_TELEMETRY_PURGE_GRACE_DAYS`; batch updates in `LIMIT 1000` chunks with bounded `lock_timeout`/`statement_timeout`.
+- **Required Future Implementation Tests:**
+  - Multi-cohort PG 16 migration & integration test (`Category 11`): pre-flight dry-run accuracy, shrinkage of legacy `+365d` cohorts (`20d`/`95d`/`200d`), preservation of shorter/erasure expiries (`LEAST`), immutability of already-anonymized rows, zero premature `DELETE` during or right after backfill, and idempotent `0`-row second run.
+- **Outstanding Risks:**
+  - Existing production/staging rows (if any exist prior to `TASK 02-B3-B/C`) continue expiring at `+365d` until `TASK 02-B3-C` runs; archival/WORM verification must be confirmed operationally before running legacy Stage 1/2 sweeps on `> 90d` historical cohorts.
+
+---
+
+### 12.3 Finding F3 — Corrected `AMW-04` Assessment (`FK Enforcement vs. SELECT ON accounts` & Actor Provenance)
+
+- **Original Finding:** Baseline `AMW-04` (`High`) claimed that because `audit_maintenance_login` lacks `SELECT ON public.accounts`, the worker faces FK / root-account verification risk on `fk_audit_actor REFERENCES accounts(id)`, and mixed that claim with `actor_role = 'super_admin'` sweep labeling.
+- **Independent Reviewer Finding:** `AMW-04` mischaracterized PostgreSQL foreign-key mechanics. In PostgreSQL, foreign-key validation does **not** require the inserting role to hold `SELECT` privilege on the referenced parent table (`accounts`). The technical explanation and severity must be corrected without granting `SELECT ON accounts`, while separately addressing `actor_role = 'super_admin'` actor provenance.
+- **Corrected Severity:** **Low** (`AMW-04` downgraded from `High`; `INSERT` & `actor_role = 'super_admin'` forgery risks relocated to **Critical `AMW-11`**).
+- **Evidence:**
+  - [`tests/sql/roles/role_audit_maintenance.sql`](../../tests/sql/roles/role_audit_maintenance.sql#L69-L73,L93): Within the **identical** `audit_maintenance_login` test transaction, `INSERT INTO public.audit_logs` referencing `'00000000-0000-4000-8000-000000000001'` succeeds cleanly against `fk_audit_actor`, immediately after/alongside `SELECT 1 FROM public.accounts LIMIT 1` raising `42501` (`insufficient_privilege`).
+  - [`20261114000001_phase1_core_foundation/migration.sql`](../../prisma/migrations/20261114000001_phase1_core_foundation/migration.sql#L36-L217): Guarantees seeded system account `...0001` via migration bootstrap.
+- **Revised Architecture Recommendation:**
+  - **PostgreSQL Engine Distinction:** Document explicitly that `fk_audit_actor` runs via internal C engine RI triggers independent of SQL `SELECT` ACLs—**zero `SELECT ON public.accounts` permission is required or permitted (`MUST STAY DENIED`)**.
+  - **Split Concern Resolution:** Eliminate routine worker dependence on `accounts` and `actor_role = 'super_admin'` entirely via **`AMW-11` Option A (`public.audit_maintenance_runs`)**, reducing residual `AMW-04` strictly to a minor bootstrap invariant documentation note.
+- **Required Future Implementation Tests:**
+  - Continue asserting **`42501`** on `SELECT 1 FROM public.accounts` for `audit_maintenance_login` while testing full worker Stage 1, Stage 2, and `audit_maintenance_runs` lifecycle (`Category 2`), plus negative checks blocking `actor_role = 'super_admin'` worker inserts into `audit_logs`.
+- **Outstanding Risks:**
+  - Any interim test script or Option B fallback relying on `...0001` in unseeded scratch databases would still fail `23503` if Phase 1 migrations were bypassed; migrating to Option A (`audit_maintenance_runs`) removes this runtime FK coupling completely.
+
+---
+
+## 13. Production-Readiness Assessment & Mandatory Restrictions Attestation
 
 ### Explicit Production-Readiness Gate Checklist
 | Gate Requirement | Current Status | Blocking Task |
 |---|---|---|
-| Dedicated least-privilege SQL identity (`audit_maintenance_login`) & immutable ledger triggers | **PASS** (Phase 4–6 Verified) | Done |
-| Live SQL role tests verifying `42501` isolation across all 5 `LOGIN` roles in CI | **PASS** | Done |
+| Dedicated least-privilege SQL identity (`audit_maintenance_login`), immutable triggers & `audit_logs` write separation (`F1`) | **PARTIAL — HARDENING REQUIRED** *(update/delete & `accounts` `42501` pass; direct `INSERT ON audit_logs` still granted)* | `TASK 02-B3-C` |
+| Live SQL role tests verifying `42501` isolation across all 5 `LOGIN` roles in CI *(update `audit_logs INSERT` assertion in C)* | **PASS (Current Baseline) — UPDATE REQUIRED** | `TASK 02-B3-C` |
 | Environment & strict role identity validation for `DATABASE_AUDIT_URL` (`auditPrisma`) | **MISSING** | `TASK 02-B3-B` |
 | Alignment of 90-day retention policy & safe `::inet` / `user_agent` ingestion validation | **MISSING** | `TASK 02-B3-B` |
-| Partial batch keyset & anonymized-purge indexes on `audit_log_telemetry` | **MISSING** | `TASK 02-B3-C` |
-| Bounded-batch, PgBouncer-safe concurrency locking & idempotent worker implementation | **MISSING** | `TASK 02-B3-D` |
+| Partial batch keyset & anonymized-purge indexes + safe legacy `retention_expires_at` (`365d->90d`) backfill (`F2`) | **MISSING** | `TASK 02-B3-C` |
+| Bounded-batch, PgBouncer-safe concurrency locking & idempotent worker writing `audit_maintenance_runs` | **MISSING** | `TASK 02-B3-D` |
 | Poison-batch bisection, DLQ telemetry & PII/secret-free observability + shutdown drain | **MISSING** | `TASK 02-B3-D` |
-| Automated Vitest PG + Redis integration & chaos concurrency suite in CI | **MISSING** | `TASK 02-B3-E` |
+| Automated Vitest PG + Redis integration & chaos concurrency suite in CI *(Categories 1–11)* | **MISSING** | `TASK 02-B3-E` |
 
-**Overall Production Verdict:** Keep `audit_maintenance_login` provisioned and isolated in SQL migrations, **do not enable autonomous retention scheduling in production** until Gates 3–8 (`TASK 02-B3-B` through `TASK 02-B3-E`) pass verification in CI.
+**Overall Production Verdict:** Keep `audit_maintenance_login` provisioned in SQL migrations, **do not enable autonomous retention scheduling or treat current `audit_maintenance_role` grants as production-final** until Gates 1–8 (`TASK 02-B3-B` through `TASK 02-B3-E`) including `F1` (`INSERT ON audit_logs` revocation) and `F2` (legacy retention backfill) pass verification in CI.
 
 ### Read-Only Audit Compliance Attestation
-Verified for **TASK 02-B3-A**:
+Verified for both **TASK 02-B3-A** and **TASK 02-B3-A-R1**:
 1. **No database schemas or Prisma migrations** (`prisma/schema.prisma`, `prisma/migrations/**`) were modified.
-2. **No database roles, grants, triggers, views, or ownership rules** were created or altered.
-3. **No hosted PostgreSQL or Redis instances** were accessed, queried, or modified.
-4. **No application source code (`src/**`), tests (`tests/**`), production configs, or `.env` secrets** were modified or exposed.
-5. **Only [`docs/audits/TASK-02-B3-A-audit-maintenance-worker-architecture-audit.md`](./TASK-02-B3-A-audit-maintenance-worker-architecture-audit.md)** was created on branch `feat/task-12-destination-verification`, leaving `main` untouched.
+2. **No database roles, grants, triggers, views, or ownership rules** were created, revoked, or altered.
+3. **No backfill or data mutation** was executed, and **no hosted PostgreSQL or Redis instances** were accessed, queried, or modified.
+4. **No application source code (`src/**`), worker code, tests (`tests/**`), production configs, or `.env` secrets** were modified or exposed.
+5. **Only [`docs/audits/TASK-02-B3-A-audit-maintenance-worker-architecture-audit.md`](./TASK-02-B3-A-audit-maintenance-worker-architecture-audit.md)** was modified on branch `feat/task-12-destination-verification` (building on parent commit `c704a0f2f25894e8a5adc0abfb72716cdd4e626e`), leaving `main` untouched.
