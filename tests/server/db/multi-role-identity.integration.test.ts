@@ -15,7 +15,7 @@ import crypto from "node:crypto";
 import express from "express";
 import request from "supertest";
 import type Redis from "ioredis";
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import { env } from "../../../src/config/env";
 import {
   checkDatabaseHealth,
@@ -1432,32 +1432,55 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
     ).rejects.toThrow(/ck_audit_maint_runs_metadata_safe|ck_audit_maint_runs_metadata_object_bounded|23514|check constraint/i);
   });
 
-  it("13. verifies retention partial index definitions, non-redundancy, planner usability, and read-only dry-run cohort stratification (TASK 02-B3-C2)", async () => {
+  it("13. verifies retention partial index pg_index validity/readiness, planner usability, and provenance-guarded dry-run cohorts (TASK 02-B3-C2 & R1)", async () => {
     expect(auditClient).toBeDefined();
     if (!auditClient) {
       throw new Error("Expected TEST_AUDIT_DATABASE_URL client to be initialized.");
     }
 
-    // 1. Inspect PostgreSQL catalog indexes on public.audit_log_telemetry
-    const telemetryIndexes = await clients.bootstrap.$queryRaw<
-      Array<{ indexname: string; indexdef: string }>
+    // 1. Inspect PostgreSQL pg_index catalog for validity, readiness, table/schema binding & predicates
+    const catalogIndexes = await clients.bootstrap.$queryRaw<
+      Array<{
+        indexname: string;
+        indisvalid: boolean;
+        indisready: boolean;
+        indexdef: string;
+      }>
     >`
-      SELECT indexname, indexdef
-      FROM pg_indexes
-      WHERE schemaname = 'public'
-        AND tablename = 'audit_log_telemetry'
-      ORDER BY indexname ASC
+      SELECT
+        ic.relname AS indexname,
+        idx.indisvalid,
+        idx.indisready,
+        pg_catalog.pg_get_indexdef(idx.indexrelid) AS indexdef
+      FROM pg_catalog.pg_index idx
+      JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
+      JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
+      JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
+      WHERE ns.nspname = 'public'
+        AND tbl.relname = 'audit_log_telemetry'
+      ORDER BY ic.relname ASC
     `;
-    const indexByName = new Map(telemetryIndexes.map((idx) => [idx.indexname, idx.indexdef]));
+    const indexByName = new Map(catalogIndexes.map((idx) => [idx.indexname, idx]));
 
     expect(indexByName.has("idx_telemetry_expiry")).toBe(false);
-    expect(indexByName.get("idx_telemetry_expiry_batch")).toMatch(
+
+    const batchIdx = indexByName.get("idx_telemetry_expiry_batch");
+    expect(batchIdx?.indisvalid).toBe(true);
+    expect(batchIdx?.indisready).toBe(true);
+    expect(batchIdx?.indexdef).toMatch(
       /\(retention_expires_at,\s*audit_log_id\).*WHERE\s+\(?\s*is_anonymized\s*=\s*false\s*\)?/i
     );
-    expect(indexByName.get("idx_telemetry_anonymized_purge")).toMatch(
+
+    const purgeIdx = indexByName.get("idx_telemetry_anonymized_purge");
+    expect(purgeIdx?.indisvalid).toBe(true);
+    expect(purgeIdx?.indisready).toBe(true);
+    expect(purgeIdx?.indexdef).toMatch(
       /\(anonymized_at,\s*audit_log_id\).*WHERE.*is_anonymized\s*=\s*true.*anonymized_at\s+IS\s+NOT\s+NULL/i
     );
-    expect(indexByName.has("idx_telemetry_actor_email")).toBe(true);
+
+    const emailIdx = indexByName.get("idx_telemetry_actor_email");
+    expect(emailIdx?.indisvalid).toBe(true);
+    expect(emailIdx?.indisready).toBe(true);
 
     // Confirm purge policy remains fail-closed
     const policyRows = await clients.bootstrap.$queryRaw<
@@ -1501,13 +1524,14 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
     });
     expect(stage2PlanText).toContain("idx_telemetry_anonymized_purge");
 
-    // 3. Read-only dry-run cohort stratification query over synthetic isolated cohorts (ZERO UPDATE/backfill)
-    const legacyFutureExpiryId = crypto.randomUUID();
-    const legacyAged90dId = crypto.randomUUID();
-    const shortCustomId = crypto.randomUUID();
-    const alreadyExpiredId = crypto.randomUUID();
-    const alreadyAnonymizedId = crypto.randomUUID();
-    const anomalousNullAnonAtId = crypto.randomUUID();
+    // 3. Provenance-guarded read-only dry-run stratification over 7 isolated cohorts (ZERO UPDATE/backfill)
+    const confirmedLegacyId = crypto.randomUUID(); // 120d ago, +364d (before 30d cutoff)
+    const preCutoffCustom180dId = crypto.randomUUID(); // 120d ago, +180d (ambiguous span -> unresolved)
+    const postCutoffCustom365dId = crypto.randomUUID(); // 10d ago, +364d (post-cutoff intentional custom 365d!)
+    const shortCustomId = crypto.randomUUID(); // 10d ago, +15d (< 90d preserved)
+    const alreadyExpiredId = crypto.randomUUID(); // 100d ago, +85d (expired -15d)
+    const alreadyAnonymizedId = crypto.randomUUID(); // 110d ago, is_anonymized = TRUE, anonymized -2d
+    const anomalousNullAnonAtId = crypto.randomUUID(); // 100d ago, is_anonymized = TRUE, anonymized_at = NULL
 
     try {
       const insertParent = async (id: string, daysAgo: number) => {
@@ -1518,7 +1542,7 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
             ${id}::uuid,
             '00000000-0000-4000-8000-000000000001'::uuid,
             'super_admin',
-            'C2_DRYRUN_COHORT',
+            'C2R1_DRYRUN_COHORT',
             'telemetry',
             ${id},
             CURRENT_TIMESTAMP - (${daysAgo}::integer * INTERVAL '1 day')
@@ -1526,8 +1550,9 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
         `;
       };
 
-      await insertParent(legacyFutureExpiryId, 10);
-      await insertParent(legacyAged90dId, 120);
+      await insertParent(confirmedLegacyId, 120);
+      await insertParent(preCutoffCustom180dId, 120);
+      await insertParent(postCutoffCustom365dId, 10);
       await insertParent(shortCustomId, 10);
       await insertParent(alreadyExpiredId, 100);
       await insertParent(alreadyAnonymizedId, 110);
@@ -1537,98 +1562,210 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
         INSERT INTO public.audit_log_telemetry (
           audit_log_id, retention_expires_at, is_anonymized, anonymized_at
         ) VALUES
-          (${legacyFutureExpiryId}::uuid, CURRENT_TIMESTAMP + INTERVAL '354 days', FALSE, NULL),
-          (${legacyAged90dId}::uuid, CURRENT_TIMESTAMP + INTERVAL '244 days', FALSE, NULL),
+          (${confirmedLegacyId}::uuid, CURRENT_TIMESTAMP + INTERVAL '244 days', FALSE, NULL),
+          (${preCutoffCustom180dId}::uuid, CURRENT_TIMESTAMP + INTERVAL '60 days', FALSE, NULL),
+          (${postCutoffCustom365dId}::uuid, CURRENT_TIMESTAMP + INTERVAL '354 days', FALSE, NULL),
           (${shortCustomId}::uuid, CURRENT_TIMESTAMP + INTERVAL '5 days', FALSE, NULL),
           (${alreadyExpiredId}::uuid, CURRENT_TIMESTAMP - INTERVAL '15 days', FALSE, NULL),
           (${alreadyAnonymizedId}::uuid, CURRENT_TIMESTAMP - INTERVAL '25 days', TRUE, CURRENT_TIMESTAMP - INTERVAL '2 days'),
           (${anomalousNullAnonAtId}::uuid, CURRENT_TIMESTAMP - INTERVAL '15 days', TRUE, NULL)
       `;
 
-      const dryRunRows = await clients.bootstrap.$queryRaw<
-        Array<{
-          total_rows: bigint;
-          null_expiry_rows: bigint;
-          already_anonymized_rows: bigint;
-          already_expired_unanonymized_rows: bigint;
-          differs_longer_than_90d_rows: bigint;
-          differs_shorter_than_90d_rows: bigint;
-          potentially_affected_backfill_rows: bigint;
-          would_become_immediately_stage1_eligible_rows: bigint;
-          anomalous_rows: bigint;
-        }>
-      >`
-        SELECT
-          COUNT(*) AS total_rows,
-          COUNT(*) FILTER (WHERE alt.retention_expires_at IS NULL) AS null_expiry_rows,
-          COUNT(*) FILTER (WHERE alt.is_anonymized = TRUE) AS already_anonymized_rows,
-          COUNT(*) FILTER (
-            WHERE alt.is_anonymized = FALSE
-              AND alt.retention_expires_at <= CURRENT_TIMESTAMP
-          ) AS already_expired_unanonymized_rows,
-          COUNT(*) FILTER (
-            WHERE alt.retention_expires_at IS NOT NULL
-              AND al."timestamp" IS NOT NULL
-              AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
-          ) AS differs_longer_than_90d_rows,
-          COUNT(*) FILTER (
-            WHERE alt.retention_expires_at IS NOT NULL
-              AND al."timestamp" IS NOT NULL
-              AND alt.retention_expires_at < (al."timestamp" + INTERVAL '90 days')
-          ) AS differs_shorter_than_90d_rows,
-          COUNT(*) FILTER (
-            WHERE alt.is_anonymized = FALSE
-              AND alt.retention_expires_at IS NOT NULL
-              AND al."timestamp" IS NOT NULL
-              AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
-          ) AS potentially_affected_backfill_rows,
-          COUNT(*) FILTER (
-            WHERE alt.is_anonymized = FALSE
-              AND alt.retention_expires_at IS NOT NULL
-              AND al."timestamp" IS NOT NULL
-              AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
-              AND (al."timestamp" + INTERVAL '90 days') <= CURRENT_TIMESTAMP
-          ) AS would_become_immediately_stage1_eligible_rows,
-          COUNT(*) FILTER (
-            WHERE (alt.is_anonymized = TRUE AND alt.anonymized_at IS NULL)
-               OR (alt.retention_expires_at < al."timestamp")
-               OR (alt.retention_expires_at > al."timestamp" + INTERVAL '365 days')
-               OR (al."timestamp" > CURRENT_TIMESTAMP + INTERVAL '5 minutes')
-          ) AS anomalous_rows
-        FROM public.audit_log_telemetry alt
-        JOIN public.audit_logs al ON al.id = alt.audit_log_id
-        WHERE alt.audit_log_id IN (
-          ${legacyFutureExpiryId}::uuid,
-          ${legacyAged90dId}::uuid,
-          ${shortCustomId}::uuid,
-          ${alreadyExpiredId}::uuid,
-          ${alreadyAnonymizedId}::uuid,
-          ${anomalousNullAnonAtId}::uuid
-        )
-      `;
+      type DryRunReportRow = {
+        total_rows: bigint;
+        null_expiry_rows: bigint;
+        already_anonymized_rows: bigint;
+        already_expired_unanonymized_rows: bigint;
+        already_shortened_or_default_preserved_rows: bigint;
+        confirmed_legacy_365d_eligible_rows: bigint;
+        post_cutoff_custom_retention_excluded_rows: bigint;
+        unresolved_provenance_excluded_rows: bigint;
+        anomalous_rows: bigint;
+      };
 
-      const report = dryRunRows[0];
-      expect(Number(report.total_rows)).toBe(6);
-      expect(Number(report.null_expiry_rows)).toBe(0);
-      expect(Number(report.already_anonymized_rows)).toBe(2);
-      expect(Number(report.already_expired_unanonymized_rows)).toBe(1);
-      expect(Number(report.differs_longer_than_90d_rows)).toBe(2);
-      expect(Number(report.differs_shorter_than_90d_rows)).toBe(4);
-      expect(Number(report.potentially_affected_backfill_rows)).toBe(2);
-      expect(Number(report.would_become_immediately_stage1_eligible_rows)).toBe(1);
-      expect(Number(report.anomalous_rows)).toBe(1);
+      const runDryRunQuery = (cutoffExprSql: Prisma.Sql) =>
+        clients.bootstrap.$queryRaw<Array<DryRunReportRow>>`
+          WITH params AS (
+            SELECT ${cutoffExprSql} AS legacy_writer_cutoff_at
+          )
+          SELECT
+            COUNT(*) AS total_rows,
+            COUNT(*) FILTER (WHERE alt.retention_expires_at IS NULL) AS null_expiry_rows,
+            COUNT(*) FILTER (WHERE alt.is_anonymized = TRUE) AS already_anonymized_rows,
+            COUNT(*) FILTER (
+              WHERE alt.is_anonymized = FALSE
+                AND alt.retention_expires_at <= CURRENT_TIMESTAMP
+            ) AS already_expired_unanonymized_rows,
+            COUNT(*) FILTER (
+              WHERE alt.is_anonymized = FALSE
+                AND alt.retention_expires_at IS NOT NULL
+                AND al."timestamp" IS NOT NULL
+                AND alt.retention_expires_at <= (al."timestamp" + INTERVAL '90 days')
+            ) AS already_shortened_or_default_preserved_rows,
+            COUNT(*) FILTER (
+              WHERE p.legacy_writer_cutoff_at IS NOT NULL
+                AND alt.is_anonymized = FALSE
+                AND alt.retention_expires_at IS NOT NULL
+                AND al."timestamp" IS NOT NULL
+                AND al."timestamp" < p.legacy_writer_cutoff_at
+                AND alt.retention_expires_at >= (al."timestamp" + INTERVAL '364 days')
+                AND alt.retention_expires_at <= (al."timestamp" + INTERVAL '366 days')
+                AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
+            ) AS confirmed_legacy_365d_eligible_rows,
+            COUNT(*) FILTER (
+              WHERE p.legacy_writer_cutoff_at IS NOT NULL
+                AND alt.is_anonymized = FALSE
+                AND alt.retention_expires_at IS NOT NULL
+                AND al."timestamp" IS NOT NULL
+                AND al."timestamp" >= p.legacy_writer_cutoff_at
+                AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
+            ) AS post_cutoff_custom_retention_excluded_rows,
+            COUNT(*) FILTER (
+              WHERE alt.is_anonymized = FALSE
+                AND alt.retention_expires_at IS NOT NULL
+                AND al."timestamp" IS NOT NULL
+                AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
+                AND (
+                  p.legacy_writer_cutoff_at IS NULL
+                  OR (
+                    al."timestamp" < p.legacy_writer_cutoff_at
+                    AND NOT (
+                      alt.retention_expires_at >= (al."timestamp" + INTERVAL '364 days')
+                      AND alt.retention_expires_at <= (al."timestamp" + INTERVAL '366 days')
+                    )
+                  )
+                )
+            ) AS unresolved_provenance_excluded_rows,
+            COUNT(*) FILTER (
+              WHERE (alt.is_anonymized = TRUE AND alt.anonymized_at IS NULL)
+                 OR (alt.retention_expires_at < al."timestamp")
+                 OR (alt.retention_expires_at > al."timestamp" + INTERVAL '366 days')
+                 OR (al."timestamp" > CURRENT_TIMESTAMP + INTERVAL '5 minutes')
+            ) AS anomalous_rows
+          FROM public.audit_log_telemetry alt
+          JOIN public.audit_logs al ON al.id = alt.audit_log_id
+          CROSS JOIN params p
+          WHERE alt.audit_log_id IN (
+            ${confirmedLegacyId}::uuid,
+            ${preCutoffCustom180dId}::uuid,
+            ${postCutoffCustom365dId}::uuid,
+            ${shortCustomId}::uuid,
+            ${alreadyExpiredId}::uuid,
+            ${alreadyAnonymizedId}::uuid,
+            ${anomalousNullAnonAtId}::uuid
+          )
+        `;
+
+      // Case A: Without external deployment cutoff (NULL), ZERO >90d rows may be classified legacy/eligible
+      const noCutoffReport = (await runDryRunQuery(Prisma.sql`NULL::timestamptz`))[0];
+      expect(Number(noCutoffReport.total_rows)).toBe(7);
+      expect(Number(noCutoffReport.null_expiry_rows)).toBe(0);
+      expect(Number(noCutoffReport.already_anonymized_rows)).toBe(2);
+      expect(Number(noCutoffReport.already_expired_unanonymized_rows)).toBe(1);
+      expect(Number(noCutoffReport.already_shortened_or_default_preserved_rows)).toBe(2);
+      expect(Number(noCutoffReport.confirmed_legacy_365d_eligible_rows)).toBe(0);
+      expect(Number(noCutoffReport.post_cutoff_custom_retention_excluded_rows)).toBe(0);
+      expect(Number(noCutoffReport.unresolved_provenance_excluded_rows)).toBe(3);
+      expect(Number(noCutoffReport.anomalous_rows)).toBe(1);
+
+      // Case B: With verified external cutoff (30 days ago), ONLY confirmed pre-cutoff +365d row is eligible;
+      // intentional post-cutoff 365d custom retention & pre-cutoff 180d ambiguous row remain strictly excluded.
+      const withCutoffReport = (
+        await runDryRunQuery(Prisma.sql`CURRENT_TIMESTAMP - INTERVAL '30 days'`)
+      )[0];
+      expect(Number(withCutoffReport.confirmed_legacy_365d_eligible_rows)).toBe(1);
+      expect(Number(withCutoffReport.post_cutoff_custom_retention_excluded_rows)).toBe(1);
+      expect(Number(withCutoffReport.unresolved_provenance_excluded_rows)).toBe(1);
+      expect(Number(withCutoffReport.already_shortened_or_default_preserved_rows)).toBe(2);
+      expect(Number(withCutoffReport.anomalous_rows)).toBe(1);
     } finally {
       await clients.bootstrap.$executeRaw`
         DELETE FROM public.audit_log_telemetry
         WHERE audit_log_id IN (
-          ${legacyFutureExpiryId}::uuid,
-          ${legacyAged90dId}::uuid,
+          ${confirmedLegacyId}::uuid,
+          ${preCutoffCustom180dId}::uuid,
+          ${postCutoffCustom365dId}::uuid,
           ${shortCustomId}::uuid,
           ${alreadyExpiredId}::uuid,
           ${alreadyAnonymizedId}::uuid,
           ${anomalousNullAnonAtId}::uuid
         )
       `;
+    }
+  });
+
+  it("14. proves failed concurrent index build leaves an invalid index that IF NOT EXISTS skips yet 000009 pg_index verification rejects (TASK 02-B3-C2-R1)", async () => {
+    const probeTable = "_r1_invalid_concurrent_idx_probe";
+    const probeIndex = "idx_r1_invalid_probe";
+
+    try {
+      await clients.bootstrap.$executeRawUnsafe(
+        `DROP TABLE IF EXISTS public.${probeTable}`
+      );
+      await clients.bootstrap.$executeRawUnsafe(
+        `CREATE TABLE public.${probeTable} (id INTEGER NOT NULL)`
+      );
+      await clients.bootstrap.$executeRawUnsafe(
+        `INSERT INTO public.${probeTable} (id) VALUES (1), (1)`
+      );
+
+      // A failed concurrent unique index build leaves an INVALID index registered in pg_class/pg_index
+      await expect(
+        clients.bootstrap.$executeRawUnsafe(
+          `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ${probeIndex} ON public.${probeTable} (id)`
+        )
+      ).rejects.toThrow(/23505|could not create unique index|duplicate key/i);
+
+      // Running CREATE INDEX IF NOT EXISTS again silently skips the invalid index without rebuilding it
+      await clients.bootstrap.$executeRawUnsafe(
+        `CREATE INDEX IF NOT EXISTS ${probeIndex} ON public.${probeTable} (id)`
+      );
+
+      const probeCatalog = await clients.bootstrap.$queryRaw<
+        Array<{ indisvalid: boolean; indisready: boolean }>
+      >`
+        SELECT idx.indisvalid, idx.indisready
+        FROM pg_catalog.pg_index idx
+        JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
+        JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
+        JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
+        WHERE ns.nspname = 'public'
+          AND tbl.relname = ${probeTable}
+          AND ic.relname = ${probeIndex}
+      `;
+      expect(probeCatalog).toHaveLength(1);
+      expect(probeCatalog[0].indisvalid).toBe(false);
+
+      // The 000009 pg_index verification block rejects any index with indisvalid = false or indisready = false
+      await expect(
+        clients.bootstrap.$executeRawUnsafe(`
+          DO $$
+          DECLARE
+            v_valid BOOLEAN;
+            v_ready BOOLEAN;
+          BEGIN
+            SELECT idx.indisvalid, idx.indisready
+            INTO v_valid, v_ready
+            FROM pg_catalog.pg_index idx
+            JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
+            JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
+            JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
+            WHERE ns.nspname = 'public'
+              AND tbl.relname = '${probeTable}'
+              AND ic.relname = '${probeIndex}';
+
+            IF NOT FOUND OR v_valid IS NOT TRUE OR v_ready IS NOT TRUE THEN
+              RAISE EXCEPTION 'MIGRATION FAILED [Phase 9]: % invalid or unready (valid=%, ready=%)',
+                '${probeIndex}', v_valid, v_ready;
+            END IF;
+          END;
+          $$;
+        `)
+      ).rejects.toThrow(/MIGRATION FAILED \[Phase 9\]: .*invalid or unready/i);
+    } finally {
+      await clients.bootstrap.$executeRawUnsafe(
+        `DROP TABLE IF EXISTS public.${probeTable}`
+      );
     }
   });
 });

@@ -1,6 +1,6 @@
-# TASK 02-B3-C2 — Audit Telemetry Retention Indexes & Legacy Data Backfill Readiness
+# TASK 02-B3-C2 & R1 — Audit Telemetry Retention Indexes, Provenance Safety & Backfill Readiness
 
-- **Document Status:** Retention Cohort Investigation, Phase 9 Index Record & Legacy Backfill Readiness Assessment (**Zero Backfill Executed**)
+- **Document Status:** Retention Provenance Investigation, Phase 9 Concurrent-Safe Index Record & Legacy Backfill Readiness Assessment (**Zero Backfill Executed**)
 - **Repository:** `muhammedthanzeel93-cloud/My-Travelroad`
 - **Branch:** `feat/task-12-destination-verification`
 - **Migration Applied:** [`prisma/migrations/20261206000009_phase9_telemetry_retention_indexes/migration.sql`](../../prisma/migrations/20261206000009_phase9_telemetry_retention_indexes/migration.sql)
@@ -9,89 +9,96 @@
 ---
 
 > [!IMPORTANT]
-> **Security & Policy Guardrails Preserved**
+> **Security, Provenance & Policy Guardrails Enforced (`TASK 02-B3-C2-R1`)**
 > - **Zero Backfill Executed:** No `UPDATE` or `DELETE` was executed against existing `audit_log_telemetry` data.
-> - **Fail-Closed Purge Policy Preserved:** `public.audit_telemetry_purge_policy` remains `purge_enabled = FALSE, purge_grace_days = NULL`. `AUDIT_TELEMETRY_PURGE_GRACE_DAYS` is **not** invented or enabled.
-> - **Direct `DELETE` Denied (`42501`):** `audit_maintenance_role` / `audit_maintenance_login` still cannot execute direct `DELETE` on `audit_log_telemetry` or `UPDATE` on `retention_expires_at` (`42501`); physical purge remains exclusively routed through `public.purge_eligible_audit_log_telemetry(INTEGER)`.
-> - **Worker & Hosted Access Excluded:** No maintenance worker or scheduler was implemented, and no hosted PostgreSQL or Redis instance was accessed.
+> - **Custom Retention Protection (`F1`):** Because `audit_log_telemetry` stores zero writer-version or configured-retention provenance and no repository deployment cutoff exists, `>90d` non-anonymized records are **not** automatically assumed legacy. Unproven `>90d` records classify as `unresolved_provenance_excluded` and are **strictly excluded** from backfill.
+> - **Fail-Closed Purge Policy Preserved:** `public.audit_telemetry_purge_policy` remains `purge_enabled = FALSE, purge_grace_days = NULL`. Direct `DELETE` remains denied (`42501`).
+> - **Invalid Concurrent Index Guard (`F2`):** Migration `000009` and `Test 3B` verify `pg_catalog.pg_index.indisvalid = TRUE` AND `indisready = TRUE` alongside schema, table, key columns, and partial predicates, refusing any failed prior `CONCURRENTLY` index.
 
 ---
 
-## 1. Phase 1 — Read-Only Schema, Configuration & Cohort Investigation
+## 1. Phase 1 & R1 — Read-Only Provenance, Schema & Cohort Investigation
 
-### 1.1 Schema, Configuration & Retention History (Verified Facts)
-1. **Database Table & Constraints ([`000003/migration.sql`](../../prisma/migrations/20261114000003_phase3_verification_audit/migration.sql#L165-L182)):**
-   - `public.audit_log_telemetry` holds `audit_log_id UUID PRIMARY KEY` (`REFERENCES public.audit_logs(id) ON DELETE CASCADE ON UPDATE CASCADE`), `retention_expires_at TIMESTAMPTZ NOT NULL`, `is_anonymized BOOLEAN NOT NULL DEFAULT FALSE`, and `anonymized_at TIMESTAMPTZ NULL`.
-   - Prior indexes (`000003`): `audit_log_telemetry_pkey`, `idx_telemetry_expiry (retention_expires_at) WHERE is_anonymized = FALSE`, and `idx_telemetry_actor_email (actor_email) WHERE actor_email IS NOT NULL`.
-2. **Application Configuration Drift & Remediation History:**
-   - **Pre-`4c95869` Legacy Assumption:** `DestinationService.recordAuditLog()` previously persisted `retention_expires_at = NOW() + 365 days`, diverging from the `90`-day requirement in [`database-architecture.md`](../architecture/database-architecture.md).
-   - **Post-`4c95869` (`TASK 02-B3-B`):** [`src/config/env.ts`](../../src/config/env.ts#L34-L84) defines `AUDIT_TELEMETRY_RETENTION_DAYS` (`DEFAULT = 90`, `MIN = 1`, `MAX = 365`), and [`DestinationService`](../../src/server/destinations/destination.service.ts#L235-L325) computes `retention_expires_at` from `computeAuditRetentionExpiresAt(this.telemetryRetentionDays)` (`90` days by default) for new writes only.
-3. **Local Dataset Availability Finding:**
-   - **No approved local PostgreSQL database or pre-populated audit telemetry dataset exists in this workspace** (port `5432` has no local server; hosted/production databases are excluded; [`prisma/seed.ts`](../../prisma/seed.ts) provisions only root system account `00000000-0000-4000-8000-000000000001` and destination categories — zero `audit_logs` or `audit_log_telemetry` rows).
-   - **Live record counts are intentionally N/A (not fabricated).** Exact counts must be captured prior to any backfill authorization by running the read-only dry-run SQL below as `migration_owner` (`DIRECT_URL`).
+### 1.1 Historical Writer & Retention Configuration Provenance (Verified Facts)
+1. **Hardcoded `+365d` Legacy Writer (`< commit 4c9586987991b8381725a06a3f36a5a2ec21f7cc`):**
+   - `DestinationService.recordAuditLog()` previously computed `new Date(Date.now() + 365 * 24 * 60 * 60 * 1000)` (`+365` days), conflicting with the `90`-day specification in [`database-architecture.md`](../architecture/database-architecture.md).
+2. **Configurable `1..365`-Day Writer (`>= commit 4c9586987991b8381725a06a3f36a5a2ec21f7cc`, authored `2026-12-05 15:26:47 +0530` on `feat/task-12-destination-verification`):**
+   - `TASK 02-B3-B` introduced `AUDIT_TELEMETRY_RETENTION_DAYS` (`1..365`, default `90`) in [`src/config/env.ts`](../../src/config/env.ts#L34-L84) and updated [`DestinationService.recordAuditLog()`](../../src/server/destinations/destination.service.ts#L304-L333) to persist `computeAuditRetentionExpiresAt(this.telemetryRetentionDays)`.
+   - **Important Clock/Latency Subtlety:** `retentionExpiresAt` is computed in Node.js (`Date.now() + retentionDays * 86400s`) immediately before executing `INSERT INTO audit_log_telemetry`, while `audit_logs."timestamp"` is populated by PostgreSQL `DEFAULT CURRENT_TIMESTAMP`. Stored `retention_expires_at - al."timestamp"` therefore exhibits minor execution latency / container clock-skew variance (milliseconds to seconds).
+3. **Why Stored Rows Lack Reconstructible Writer Provenance (`000003` Schema):**
+   - `public.audit_log_telemetry` and `public.audit_logs` contain **zero** provenance columns (no `retention_days_configured`, `writer_version`, `policy_source`, or `deployment_sha`).
+   - Consequently, a legacy row written by hardcoded `+365d` code is **storage-identical** to a post-`4c95869` row where operations intentionally configured `AUDIT_TELEMETRY_RETENTION_DAYS=365` (or e.g. `180`).
+4. **Why Repository Evidence Cannot Establish a Deployment Cutoff:**
+   - Git history establishes only feature-branch commit time (`4c95869` is not even merged to `main` at `99b117c7c6ee79b0c3778879bc32580d8dde00b8`).
+   - CI/CD release logs, Kubernetes deployment timestamps, and historical runtime `AUDIT_TELEMETRY_RETENTION_DAYS` environment configs do not exist inside the repository.
+   - **Result:** Neither writer provenance nor deployment cutoff can be reconstructed from repository or PostgreSQL row state alone. External operator release evidence supplying a verified `:legacy_writer_cutoff_at TIMESTAMPTZ` (and attesting that pre-cutoff instances ran exclusively the unconfigured hardcoded `+365d` writer) is mandatory before any legacy row can be separated from intentional `>90d` configurations.
+5. **Local Dataset Availability Finding:**
+   - **No approved local PostgreSQL database or pre-populated audit telemetry dataset exists in this workspace** (port `5432` has no server; hosted/production DBs are excluded; [`prisma/seed.ts`](../../prisma/seed.ts) inserts zero `audit_logs` or `audit_log_telemetry` rows). Live record counts are intentionally N/A and never fabricated.
 
-### 1.2 Cohort Taxonomy & Expected Baseline Characteristics
+### 1.2 Provenance-Safe Cohort Taxonomy (`Zero Silent Shortening of Custom Retention`)
 
-| Cohort | Read-Only Condition | Expected Baseline State & Pre-Backfill Classification |
+| Cohort | Read-Only Condition | Classification & Backfill Disposition |
 |---|---|---|
-| **Total Telemetry Rows** | All rows in `public.audit_log_telemetry` joined 1:1 with `public.audit_logs` | Dynamic per target environment; `0` in unseeded greenfield deployments. |
-| **Null Expiry (`retention_expires_at IS NULL`)** | `alt.retention_expires_at IS NULL` | `0` expected because DDL enforces `NOT NULL` (`000003:L173`); checked explicitly in dry-run SQL against schema drift. |
-| **Already Expired** | `alt.is_anonymized = FALSE AND alt.retention_expires_at <= CURRENT_TIMESTAMP` | Pending Stage 1 PII anonymization regardless of legacy vs `90d` calculation. |
-| **Already Anonymized** | `alt.is_anonymized = TRUE` | Excluded from Stage 1 index and excluded from legacy retention backfill. |
-| **Differing From `+90d` Default (Extended / Legacy `+365d`)** | `alt.retention_expires_at > al."timestamp" + INTERVAL '90 days'` | Rows created under hardcoded `+365d` or custom retention overrides `> 90d`; when `is_anonymized = FALSE`, this is the **potentially affected backfill cohort**. |
-| **Differing From `+90d` Default (Shortened `< 90d`)** | `alt.retention_expires_at < al."timestamp" + INTERVAL '90 days'` | Explicit short retention / GDPR-targeted records; **strictly preserved untouched** by `LEAST(...)`. |
-| **Anomalies** | `alt.retention_expires_at < al."timestamp"`, `alt.retention_expires_at > al."timestamp" + INTERVAL '365 days'`, `al."timestamp" > CURRENT_TIMESTAMP`, or `alt.is_anonymized = TRUE AND alt.anonymized_at IS NULL` | Must be inspected before executing any bulk `UPDATE`. |
+| **Confirmed Legacy `+365d` Eligible** | `:legacy_writer_cutoff_at IS NOT NULL` AND `alt.is_anonymized = FALSE` AND `al."timestamp" < :legacy_writer_cutoff_at` AND `alt.retention_expires_at BETWEEN (al."timestamp" + INTERVAL '364 days') AND (al."timestamp" + INTERVAL '366 days')` | **Backfill-eligible only when verified external deployment cutoff is provided** (tolerance `364d..366d` absorbs Node-to-PG clock skew; count = **`0`** whenever cutoff is `NULL`). |
+| **Unresolved Provenance (`> 90d` Excluded)** | `alt.is_anonymized = FALSE` AND `alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')` AND (`:legacy_writer_cutoff_at IS NULL` OR (`al."timestamp" < :legacy_writer_cutoff_at` AND NOT `+364d..+366d`)) | **STRICTLY EXCLUDED** (`unresolved_provenance_excluded`): when no verified cutoff exists, ALL un-anonymized `>90d` rows land here and are protected from automatic shortening. |
+| **Post-Cutoff Intentional Custom Retention (`> 90d` Excluded)** | `:legacy_writer_cutoff_at IS NOT NULL` AND `alt.is_anonymized = FALSE` AND `al."timestamp" >= :legacy_writer_cutoff_at` AND `alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')` | **STRICTLY EXCLUDED** (`post_cutoff_custom_retention_excluded`): legitimately written under `AUDIT_TELEMETRY_RETENTION_DAYS` in `91..365`; never shortened. |
+| **Already Shortened / `<= 90d` Default Preserved** | `alt.is_anonymized = FALSE` AND `alt.retention_expires_at <= (al."timestamp" + INTERVAL '90 days')` | **PRESERVED UNTOUCHED**: GDPR-shortened or default `90d` rows are never extended or modified. |
+| **Already Expired Un-anonymized** | `alt.is_anonymized = FALSE AND alt.retention_expires_at <= CURRENT_TIMESTAMP` | Pending Stage 1 PII anonymization in future `TASK 02-B3-D`. |
+| **Already Anonymized** | `alt.is_anonymized = TRUE` | Excluded from Stage 1 index and excluded from legacy backfill. |
+| **Anomalies (Manual Audit Required)** | `alt.retention_expires_at IS NULL`, `al."timestamp" IS NULL`, `(alt.is_anonymized = TRUE AND alt.anonymized_at IS NULL)`, `alt.retention_expires_at < al."timestamp"`, `alt.retention_expires_at > al."timestamp" + INTERVAL '366 days'`, or `al."timestamp" > CURRENT_TIMESTAMP + INTERVAL '5 minutes'` | Halts any planned backfill until resolved by DBA inspection. |
 
 ---
 
-## 2. Phase 2 — Retention Index Implementation & Non-Redundancy (`000009`)
+## 2. Phase 2 & R1 — Retention Indexes & Concurrent Validity Hardening (`000009`)
 
-### 2.1 Coverage Review vs. Redundancy Elimination
-1. **`idx_telemetry_expiry_batch` vs. `idx_telemetry_expiry`:**
-   - Requested: `(retention_expires_at, audit_log_id) WHERE is_anonymized = FALSE`.
-   - Existing `000003` index `idx_telemetry_expiry (retention_expires_at) WHERE is_anonymized = FALSE` shares the identical relation and partial predicate and is a strict leading-column prefix of `idx_telemetry_expiry_batch`.
-   - Keeping both indexes creates unnecessary write amplification on `INSERT` and Stage 1 `UPDATE` plus redundant VACUUM/storage cost.
-   - **Resolution (`000009`):** Created `idx_telemetry_expiry_batch (retention_expires_at, audit_log_id) WHERE is_anonymized = FALSE` and dropped superseded `public.idx_telemetry_expiry`.
-2. **`idx_telemetry_anonymized_purge`:**
-   - Requested: `(anonymized_at, audit_log_id) WHERE is_anonymized = TRUE AND anonymized_at IS NOT NULL`.
-   - Previously **missing** (`0` existing indexes covered `is_anonymized = TRUE`).
-   - **Resolution (`000009`):** Created `idx_telemetry_anonymized_purge ON public.audit_log_telemetry (anonymized_at, audit_log_id) WHERE is_anonymized = TRUE AND anonymized_at IS NOT NULL`, directly accelerating Stage 2 selection inside `public.purge_eligible_audit_log_telemetry(INTEGER)`.
-3. **`idx_telemetry_actor_email`:**
-   - Existing `(actor_email) WHERE actor_email IS NOT NULL` (`000003`) serves non-overlapping GDPR actor-email lookups and is **preserved unchanged**.
+### 2.1 Index Coverage & Non-Redundancy
+1. **`idx_telemetry_expiry_batch`:** `(retention_expires_at, audit_log_id) WHERE is_anonymized = FALSE` replaces redundant prefix index `idx_telemetry_expiry (retention_expires_at) WHERE is_anonymized = FALSE` (`000003`).
+2. **`idx_telemetry_anonymized_purge`:** `(anonymized_at, audit_log_id) WHERE is_anonymized = TRUE AND anonymized_at IS NOT NULL` accelerates Stage 2 candidate selection inside `public.purge_eligible_audit_log_telemetry(INTEGER)`.
+3. **`idx_telemetry_actor_email`:** `(actor_email) WHERE actor_email IS NOT NULL` is preserved unchanged.
 
-### 2.2 Online vs. Transactional Migration Strategy
-- Prisma Migrate (`prisma migrate deploy`) wraps every `migration.sql` inside an explicit transaction block, inside which PostgreSQL rejects `CREATE INDEX CONCURRENTLY` / `DROP INDEX CONCURRENTLY` (`SQLSTATE 25001`).
-- Migration `000009` uses `CREATE INDEX IF NOT EXISTS ...` and `DROP INDEX IF EXISTS ...` under `migration_owner`:
-  - **Ephemeral CI / Greenfield:** Executes cleanly inside `prisma migrate deploy` as non-superuser `migration_owner`.
-  - **Live Production Maintenance (Large Existing Tables):** Operations can first run `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_telemetry_expiry_batch ...`, `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_telemetry_anonymized_purge ...`, and `DROP INDEX CONCURRENTLY IF EXISTS public.idx_telemetry_expiry` outside a transaction as `migration_owner` (`DIRECT_URL`) with zero write locks against `admin_service_login`, then let `prisma migrate deploy` record `000009` cleanly without lock stalls.
+### 2.2 Safe Concurrent Pre-Creation, Validity Checking & Rollout Sequence
+Because PostgreSQL can leave an `INVALID` index (`pg_index.indisvalid = FALSE`) if `CREATE INDEX CONCURRENTLY` fails mid-build—and `CREATE INDEX IF NOT EXISTS` would silently skip rebuilding an already-named invalid index—both operational rollout and migration `000009` enforce strict `pg_index` catalog validation:
+
+1. **Pre-create replacements concurrently (as `migration_owner`, outside any transaction):**
+   ```sql
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_telemetry_expiry_batch
+       ON public.audit_log_telemetry (retention_expires_at, audit_log_id)
+       WHERE is_anonymized = FALSE;
+
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_telemetry_anonymized_purge
+       ON public.audit_log_telemetry (anonymized_at, audit_log_id)
+       WHERE is_anonymized = TRUE AND anonymized_at IS NOT NULL;
+   ```
+2. **Verify validity & readiness BEFORE dropping `idx_telemetry_expiry`:**
+   ```sql
+   SELECT ic.relname, idx.indisvalid, idx.indisready, pg_get_indexdef(idx.indexrelid)
+   FROM pg_catalog.pg_index idx
+   JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
+   JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
+   JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
+   WHERE ns.nspname = 'public'
+     AND tbl.relname = 'audit_log_telemetry'
+     AND ic.relname IN ('idx_telemetry_expiry_batch', 'idx_telemetry_anonymized_purge', 'idx_telemetry_actor_email');
+   ```
+   - If any index shows `indisvalid = FALSE` or `indisready = FALSE`, drop that broken index with `DROP INDEX CONCURRENTLY IF EXISTS public.<index_name>` and rebuild `CONCURRENTLY` cleanly before proceeding.
+3. **Drop old prefix index concurrently ONLY AFTER confirming `idx_telemetry_expiry_batch` is valid & ready:**
+   ```sql
+   DROP INDEX CONCURRENTLY IF EXISTS public.idx_telemetry_expiry;
+   ```
+4. **Apply Prisma migration `000009` (`npx prisma migrate deploy`):** `000009` itself verifies `idx.indisvalid = TRUE AND idx.indisready = TRUE` + exact schema, table, key columns, and partial predicates **before** dropping `idx_telemetry_expiry` and again at completion—guaranteeing an invalid pre-existing index fails migration verification loudly instead of silently succeeding.
 
 ---
 
-## 3. Phase 3 — Legacy Backfill Readiness Assessment (Not Executed)
+## 3. Phase 3 & R1 — Provenance-Safe Dry-Run SQL & Backfill Readiness (Not Executed)
 
-### 3.1 Evaluation of `LEAST(existing_retention_expires_at, audit_logs.timestamp + INTERVAL '90 days')`
-- **Shrink-Only Safety:** Because `LEAST(a, b)` never returns a timestamp later than existing `retention_expires_at`, shortened/erasure expirations (`< 90d`) cannot be accidentally extended.
-- **Anti-Premature Physical Deletion:** Shortening `retention_expires_at` only makes aged (`> 90d`) un-anonymized rows eligible for **Stage 1 PII anonymization** (`is_anonymized = TRUE, anonymized_at = NOW()`). Physical deletion stays doubly gated by `anonymized_at` + fail-closed `public.audit_telemetry_purge_policy` (`purge_enabled = FALSE, purge_grace_days = NULL`).
-- **Cutover Floor Policy Dependency (Mandatory Operator Approval Before Execution):**
-  - If existing un-anonymized telemetry already spans `90..365` days when backfill runs, shrinking `retention_expires_at` directly to `al."timestamp" + INTERVAL '90 days'` immediately puts that entire `>90d` cohort into `Stage 1` anonymization upon the first worker sweep.
-  - Unless operations explicitly approves immediate Stage 1 anonymization after backup/WORM verification, the backfill formula must apply an approved cutover notice floor:
-    ```sql
-    LEAST(
-        alt.retention_expires_at,
-        GREATEST(
-            al."timestamp" + INTERVAL '90 days',
-            :cutover_floor_at::timestamptz
-        )
-    )
-    ```
-  - **Neither formula may be executed without explicit retention & cutover-floor policy approval.**
-
-### 3.2 Read-Only Dry-Run & Cohort Stratification SQL
+### 3.1 Read-Only Dry-Run & Provenance Stratification SQL
 
 ```sql
--- Execute strictly read-only as migration_owner (DIRECT_URL) or admin_service_login?
--- NOTE: admin_service_login holds SELECT on audit_logs and audit_log_telemetry;
--- migration_owner holds SELECT on both and is required for any future backfill write.
+-- Supply :legacy_writer_cutoff_at::timestamptz ONLY from verified external release records
+-- attesting when pre-4c95869 hardcoded-365d writers were fully drained; pass NULL when unknown.
+WITH params AS (
+    SELECT NULL::timestamptz AS legacy_writer_cutoff_at
+)
 SELECT
     COUNT(*) AS total_telemetry_rows,
     COUNT(*) FILTER (WHERE alt.retention_expires_at IS NULL) AS null_expiry_rows,
@@ -102,82 +109,69 @@ SELECT
           AND alt.retention_expires_at <= CURRENT_TIMESTAMP
     ) AS already_expired_unanonymized_rows,
     COUNT(*) FILTER (
-        WHERE alt.retention_expires_at IS NOT NULL
+        WHERE alt.is_anonymized = FALSE
+          AND alt.retention_expires_at IS NOT NULL
           AND al."timestamp" IS NOT NULL
-          AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
-    ) AS differs_longer_than_90d_rows,
+          AND alt.retention_expires_at <= (al."timestamp" + INTERVAL '90 days')
+    ) AS already_shortened_or_default_preserved_rows,
     COUNT(*) FILTER (
-        WHERE alt.retention_expires_at IS NOT NULL
+        WHERE p.legacy_writer_cutoff_at IS NOT NULL
+          AND alt.is_anonymized = FALSE
+          AND alt.retention_expires_at IS NOT NULL
           AND al."timestamp" IS NOT NULL
-          AND alt.retention_expires_at < (al."timestamp" + INTERVAL '90 days')
-    ) AS differs_shorter_than_90d_rows,
+          AND al."timestamp" < p.legacy_writer_cutoff_at
+          AND alt.retention_expires_at >= (al."timestamp" + INTERVAL '364 days')
+          AND alt.retention_expires_at <= (al."timestamp" + INTERVAL '366 days')
+          AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
+    ) AS confirmed_legacy_365d_eligible_rows,
+    COUNT(*) FILTER (
+        WHERE p.legacy_writer_cutoff_at IS NOT NULL
+          AND alt.is_anonymized = FALSE
+          AND alt.retention_expires_at IS NOT NULL
+          AND al."timestamp" IS NOT NULL
+          AND al."timestamp" >= p.legacy_writer_cutoff_at
+          AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
+    ) AS post_cutoff_custom_retention_excluded_rows,
     COUNT(*) FILTER (
         WHERE alt.is_anonymized = FALSE
           AND alt.retention_expires_at IS NOT NULL
           AND al."timestamp" IS NOT NULL
           AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
-    ) AS potentially_affected_backfill_rows,
-    COUNT(*) FILTER (
-        WHERE alt.is_anonymized = FALSE
-          AND alt.retention_expires_at IS NOT NULL
-          AND al."timestamp" IS NOT NULL
-          AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
-          AND (al."timestamp" + INTERVAL '90 days') <= CURRENT_TIMESTAMP
-    ) AS would_become_immediately_stage1_eligible_rows,
+          AND (
+              p.legacy_writer_cutoff_at IS NULL
+              OR (
+                  al."timestamp" < p.legacy_writer_cutoff_at
+                  AND NOT (
+                      alt.retention_expires_at >= (al."timestamp" + INTERVAL '364 days')
+                      AND alt.retention_expires_at <= (al."timestamp" + INTERVAL '366 days')
+                  )
+              )
+          )
+    ) AS unresolved_provenance_excluded_rows,
     COUNT(*) FILTER (
         WHERE (alt.is_anonymized = TRUE AND alt.anonymized_at IS NULL)
            OR (alt.retention_expires_at < al."timestamp")
-           OR (alt.retention_expires_at > al."timestamp" + INTERVAL '365 days')
+           OR (alt.retention_expires_at > al."timestamp" + INTERVAL '366 days')
            OR (al."timestamp" > CURRENT_TIMESTAMP + INTERVAL '5 minutes')
     ) AS anomalous_rows
 FROM public.audit_log_telemetry alt
-JOIN public.audit_logs al ON al.id = alt.audit_log_id;
+JOIN public.audit_logs al ON al.id = alt.audit_log_id
+CROSS JOIN params p;
 ```
 
-### 3.3 Exact Eligibility Rules, Null/Anomaly Handling, & Idempotence
-- **Eligibility Predicate (Without Floor):**
+### 3.2 Provenance-Guarded Eligibility, Idempotence, Timeouts & Rollback
+- **Required Backfill Eligibility Predicate (Never Executed Without Verified Cutoff + Floor Approval):**
   ```sql
-  WHERE alt.is_anonymized = FALSE
+  WHERE :legacy_writer_cutoff_at IS NOT NULL
+    AND alt.is_anonymized = FALSE
     AND alt.retention_expires_at IS NOT NULL
     AND al."timestamp" IS NOT NULL
     AND alt.retention_expires_at >= al."timestamp"
+    AND al."timestamp" < :legacy_writer_cutoff_at
+    AND alt.retention_expires_at >= (al."timestamp" + INTERVAL '364 days')
+    AND alt.retention_expires_at <= (al."timestamp" + INTERVAL '366 days')
     AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
   ```
-- **Why Explicit `NOT NULL` and `>= al."timestamp"` Guards Matter:**
-  - In PostgreSQL, `LEAST(NULL, x)` returns `x` (silently filling nulls), while `NULL > x` returns `NULL` (skipping). Any `null_expiry_rows > 0` or `anomalous_rows > 0` in the dry-run query halts backfill execution for manual DBA audit before any row update.
-- **Idempotence Proof:**
-  - Setting `retention_expires_at = LEAST(alt.retention_expires_at, al."timestamp" + INTERVAL '90 days')` (where `> al."timestamp" + INTERVAL '90 days'`) ensures every updated row satisfies `retention_expires_at = al."timestamp" + INTERVAL '90 days'`, which fails `>` on any repeat execution (`0` rows touched on re-run).
-
-### 3.4 Chunked Batch Execution, Timeouts & `migration_owner` Enforcement
-- **`migration_owner` Execution Requirement:** Phase 7 (`000007`) permanently revoked `UPDATE(retention_expires_at)` from `audit_maintenance_role` (`42501`) and revoked `SELECT ON public.audit_logs`. Runtime pools (`app`, `auth`, `admin`) also hold zero `UPDATE ON audit_log_telemetry`. Therefore, the backfill **must execute strictly as non-superuser `migration_owner` via unpooled `DIRECT_URL`**.
-- **Bounded Batch & Lock Strategy (Max 1,000 Rows/Tx):**
-  ```sql
-  SET LOCAL lock_timeout = '1000ms';
-  SET LOCAL statement_timeout = '5000ms';
-
-  WITH batch AS (
-      SELECT
-          alt.audit_log_id,
-          LEAST(alt.retention_expires_at, al."timestamp" + INTERVAL '90 days') AS next_expires_at
-      FROM public.audit_log_telemetry alt
-      JOIN public.audit_logs al ON al.id = alt.audit_log_id
-      WHERE alt.is_anonymized = FALSE
-        AND alt.retention_expires_at IS NOT NULL
-        AND al."timestamp" IS NOT NULL
-        AND alt.retention_expires_at >= al."timestamp"
-        AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
-      ORDER BY alt.audit_log_id ASC
-      LIMIT 1000
-      FOR UPDATE OF alt SKIP LOCKED
-  )
-  UPDATE public.audit_log_telemetry alt
-  SET retention_expires_at = b.next_expires_at
-  FROM batch b
-  WHERE alt.audit_log_id = b.audit_log_id;
-  ```
-  - Loop in client script outside transaction with `50–100ms` inter-batch yield (`VACUUM` / `admin_service_login` write protection) and bounded retry on transient `55P03` (`lock_not_available`) or `40P01` (`deadlock_detected`) until updated row count = `0`.
-
-### 3.5 Pre-Execution Backup & Rollback Requirements
-1. **Mandatory Pre-Backfill Snapshot:** Before running any `UPDATE`, export `(audit_log_id, retention_expires_at)` for affected rows to an encrypted point-in-time staging snapshot / logical dump (`audit_log_telemetry_retention_backup_YYYYMMDD`) and verify full PostgreSQL PITR/snapshot availability.
-2. **External WORM Verification:** Confirm any telemetry cohorts matching `would_become_immediately_stage1_eligible_rows` are already captured in WORM/cold archival backups if compliance requires offline copies prior to Stage 1 PII anonymization (`AMW-10`).
-3. **Deterministic Rollback Procedure:** Should the retention adjustment need reversal before Stage 1 anonymization consumes those rows, `migration_owner` restores exact prior `retention_expires_at` values in `LIMIT 1000` batches joined against the exported pre-backfill `(audit_log_id, prior_retention_expires_at)` snapshot (`WHERE alt.is_anonymized = FALSE`).
+- **Cutover Floor Policy & `LEAST` Preservation:** Applying `LEAST(alt.retention_expires_at, GREATEST(al."timestamp" + INTERVAL '90 days', :cutover_floor_at))` (when a notice floor is approved) preserves `<=90d` rows untouched (`LEAST` + `>`), prevents modifying post-cutoff custom `>90d` rows (`al."timestamp" < :legacy_writer_cutoff_at`), and refuses execution when `:legacy_writer_cutoff_at IS NULL` or dry-run anomaly checks are non-zero.
+- **Idempotence, Chunking (`<= 1,000`), Timeouts, & Identity:** Every chunked update runs strictly as non-superuser `migration_owner` (`DIRECT_URL`, since `audit_maintenance_login` holds `42501` on `UPDATE(retention_expires_at)` and `SELECT ON audit_logs`) with `SET LOCAL lock_timeout = '1000ms'`, `SET LOCAL statement_timeout = '5000ms'`, `ORDER BY alt.audit_log_id ASC LIMIT 1000 FOR UPDATE OF alt SKIP LOCKED`, and `50–100ms` inter-batch sleep; updated rows converge to `<= 90d` (plus optional cutover floor) so re-runs touch `0` rows.
+- **Backup & Rollback:** Mandatory encrypted pre-backfill `(audit_log_id, retention_expires_at)` snapshot + PITR verification + WORM archival check for aged cohorts before any mutation; `audit_telemetry_purge_policy` remains fail-closed (`purge_enabled = FALSE, purge_grace_days = NULL`) throughout.

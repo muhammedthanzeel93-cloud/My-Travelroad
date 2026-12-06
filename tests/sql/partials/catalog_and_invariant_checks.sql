@@ -118,58 +118,91 @@ $$;
 
 -- ------------------------------------------------------------------------------
 -- Test 3B: Verify Audit Telemetry Retention & Stage 2 Purge Partial Indexes
+--          (Includes pg_index.indisvalid & indisready checks — TASK 02-B3-C2-R1)
 -- ------------------------------------------------------------------------------
 DO $$
 DECLARE
+    v_batch_valid BOOLEAN;
+    v_batch_ready BOOLEAN;
     v_batch_def TEXT;
+    v_purge_valid BOOLEAN;
+    v_purge_ready BOOLEAN;
     v_purge_def TEXT;
-    v_email_def TEXT;
+    v_email_valid BOOLEAN;
+    v_email_ready BOOLEAN;
 BEGIN
     IF EXISTS (
-        SELECT 1 FROM pg_indexes
-        WHERE schemaname = 'public'
-          AND tablename = 'audit_log_telemetry'
-          AND indexname = 'idx_telemetry_expiry'
+        SELECT 1
+        FROM pg_catalog.pg_class ic
+        JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
+        WHERE ns.nspname = 'public'
+          AND ic.relname = 'idx_telemetry_expiry'
+          AND ic.relkind = 'i'
     ) THEN
         RAISE EXCEPTION 'TEST 3B FAILED: Redundant prefix index idx_telemetry_expiry must not coexist with idx_telemetry_expiry_batch!';
     END IF;
 
-    SELECT indexdef INTO v_batch_def
-    FROM pg_indexes
-    WHERE schemaname = 'public'
-      AND tablename = 'audit_log_telemetry'
-      AND indexname = 'idx_telemetry_expiry_batch';
+    SELECT
+        idx.indisvalid,
+        idx.indisready,
+        pg_catalog.pg_get_indexdef(idx.indexrelid)
+    INTO v_batch_valid, v_batch_ready, v_batch_def
+    FROM pg_catalog.pg_index idx
+    JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
+    JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
+    JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
+    WHERE ns.nspname = 'public'
+      AND tbl.relname = 'audit_log_telemetry'
+      AND ic.relname = 'idx_telemetry_expiry_batch';
 
-    IF v_batch_def IS NULL
+    IF NOT FOUND
+       OR v_batch_valid IS NOT TRUE
+       OR v_batch_ready IS NOT TRUE
        OR v_batch_def !~ '\(retention_expires_at,\s*audit_log_id\)'
        OR v_batch_def !~* 'WHERE\s+\(?\s*is_anonymized\s*=\s*false\s*\)?' THEN
-        RAISE EXCEPTION 'TEST 3B FAILED: idx_telemetry_expiry_batch missing or definition invalid: %', COALESCE(v_batch_def, '<NULL>');
+        RAISE EXCEPTION 'TEST 3B FAILED: idx_telemetry_expiry_batch missing, invalid, unready, or definition mismatch (valid=%, ready=%, def=%).',
+            v_batch_valid, v_batch_ready, COALESCE(v_batch_def, '<NULL>');
     END IF;
 
-    SELECT indexdef INTO v_purge_def
-    FROM pg_indexes
-    WHERE schemaname = 'public'
-      AND tablename = 'audit_log_telemetry'
-      AND indexname = 'idx_telemetry_anonymized_purge';
+    SELECT
+        idx.indisvalid,
+        idx.indisready,
+        pg_catalog.pg_get_indexdef(idx.indexrelid)
+    INTO v_purge_valid, v_purge_ready, v_purge_def
+    FROM pg_catalog.pg_index idx
+    JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
+    JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
+    JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
+    WHERE ns.nspname = 'public'
+      AND tbl.relname = 'audit_log_telemetry'
+      AND ic.relname = 'idx_telemetry_anonymized_purge';
 
-    IF v_purge_def IS NULL
+    IF NOT FOUND
+       OR v_purge_valid IS NOT TRUE
+       OR v_purge_ready IS NOT TRUE
        OR v_purge_def !~ '\(anonymized_at,\s*audit_log_id\)'
        OR v_purge_def !~* 'is_anonymized\s*=\s*true'
        OR v_purge_def !~* 'anonymized_at\s+IS\s+NOT\s+NULL' THEN
-        RAISE EXCEPTION 'TEST 3B FAILED: idx_telemetry_anonymized_purge missing or definition invalid: %', COALESCE(v_purge_def, '<NULL>');
+        RAISE EXCEPTION 'TEST 3B FAILED: idx_telemetry_anonymized_purge missing, invalid, unready, or definition mismatch (valid=%, ready=%, def=%).',
+            v_purge_valid, v_purge_ready, COALESCE(v_purge_def, '<NULL>');
     END IF;
 
-    SELECT indexdef INTO v_email_def
-    FROM pg_indexes
-    WHERE schemaname = 'public'
-      AND tablename = 'audit_log_telemetry'
-      AND indexname = 'idx_telemetry_actor_email';
+    SELECT idx.indisvalid, idx.indisready
+    INTO v_email_valid, v_email_ready
+    FROM pg_catalog.pg_index idx
+    JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
+    JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
+    JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
+    WHERE ns.nspname = 'public'
+      AND tbl.relname = 'audit_log_telemetry'
+      AND ic.relname = 'idx_telemetry_actor_email';
 
-    IF v_email_def IS NULL THEN
-        RAISE EXCEPTION 'TEST 3B FAILED: idx_telemetry_actor_email missing on public.audit_log_telemetry!';
+    IF NOT FOUND OR v_email_valid IS NOT TRUE OR v_email_ready IS NOT TRUE THEN
+        RAISE EXCEPTION 'TEST 3B FAILED: idx_telemetry_actor_email missing, invalid, or unready (valid=%, ready=%).',
+            v_email_valid, v_email_ready;
     END IF;
 
-    RAISE NOTICE 'Test 3B PASSED: Telemetry partial indexes verified (idx_telemetry_expiry_batch, idx_telemetry_anonymized_purge, idx_telemetry_actor_email; zero redundant idx_telemetry_expiry).';
+    RAISE NOTICE 'Test 3B PASSED: Telemetry partial indexes verified via pg_index (indisvalid=true, indisready=true, zero redundant idx_telemetry_expiry).';
 END;
 $$;
 
