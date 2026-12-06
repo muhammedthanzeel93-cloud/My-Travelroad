@@ -118,93 +118,171 @@ $$;
 
 -- ------------------------------------------------------------------------------
 -- Test 3B: Verify Audit Telemetry Retention & Stage 2 Purge Partial Indexes
---          (Includes pg_index.indisvalid & indisready checks — TASK 02-B3-C2-R1)
+--          (Exact pg_catalog structural & pg_index validity checks — TASK 02-B3-C2-R2)
 -- ------------------------------------------------------------------------------
+-- BEGIN_TEST_3B_INDEX_CATALOG_VERIFICATION
 DO $$
 DECLARE
-    v_batch_valid BOOLEAN;
-    v_batch_ready BOOLEAN;
-    v_batch_def TEXT;
-    v_purge_valid BOOLEAN;
-    v_purge_ready BOOLEAN;
-    v_purge_def TEXT;
-    v_email_valid BOOLEAN;
-    v_email_ready BOOLEAN;
+    v_target_schema CONSTANT TEXT := 'public';
+    v_target_table CONSTANT TEXT := 'audit_log_telemetry';
+    v_spec RECORD;
+    v_valid BOOLEAN;
+    v_ready BOOLEAN;
+    v_live BOOLEAN;
+    v_unique BOOLEAN;
+    v_natts SMALLINT;
+    v_nkeyatts SMALLINT;
+    v_has_exprs BOOLEAN;
+    v_has_pred BOOLEAN;
+    v_amname TEXT;
+    v_pred_expr TEXT;
+    v_index_def TEXT;
+    v_key_cols TEXT[];
+    v_key_asc_flags BOOLEAN[];
+    v_key_nulls_first_flags BOOLEAN[];
+    v_expected_asc BOOLEAN[];
+    v_expected_nulls_first BOOLEAN[];
 BEGIN
     IF EXISTS (
         SELECT 1
         FROM pg_catalog.pg_class ic
         JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
-        WHERE ns.nspname = 'public'
+        WHERE ns.nspname = v_target_schema
           AND ic.relname = 'idx_telemetry_expiry'
           AND ic.relkind = 'i'
     ) THEN
-        RAISE EXCEPTION 'TEST 3B FAILED: Redundant prefix index idx_telemetry_expiry must not coexist with idx_telemetry_expiry_batch!';
+        RAISE EXCEPTION 'TEST 3B FAILED: Redundant prefix index %.idx_telemetry_expiry must not coexist with idx_telemetry_expiry_batch!',
+            v_target_schema;
     END IF;
 
-    SELECT
-        idx.indisvalid,
-        idx.indisready,
-        pg_catalog.pg_get_indexdef(idx.indexrelid)
-    INTO v_batch_valid, v_batch_ready, v_batch_def
-    FROM pg_catalog.pg_index idx
-    JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
-    JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
-    JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
-    WHERE ns.nspname = 'public'
-      AND tbl.relname = 'audit_log_telemetry'
-      AND ic.relname = 'idx_telemetry_expiry_batch';
+    FOR v_spec IN
+        SELECT *
+        FROM (
+            VALUES
+                (
+                    'idx_telemetry_expiry_batch'::text,
+                    'btree'::text,
+                    ARRAY['retention_expires_at', 'audit_log_id']::text[],
+                    '(is_anonymized = false)'::text
+                ),
+                (
+                    'idx_telemetry_anonymized_purge'::text,
+                    'btree'::text,
+                    ARRAY['anonymized_at', 'audit_log_id']::text[],
+                    '((is_anonymized = true) AND (anonymized_at IS NOT NULL))'::text
+                ),
+                (
+                    'idx_telemetry_actor_email'::text,
+                    'btree'::text,
+                    ARRAY['actor_email']::text[],
+                    '(actor_email IS NOT NULL)'::text
+                )
+        ) AS specs(index_name, expected_am, expected_cols, expected_pred)
+    LOOP
+        v_expected_asc := array_fill(TRUE, ARRAY[cardinality(v_spec.expected_cols)]);
+        v_expected_nulls_first := array_fill(FALSE, ARRAY[cardinality(v_spec.expected_cols)]);
 
-    IF NOT FOUND
-       OR v_batch_valid IS NOT TRUE
-       OR v_batch_ready IS NOT TRUE
-       OR v_batch_def !~ '\(retention_expires_at,\s*audit_log_id\)'
-       OR v_batch_def !~* 'WHERE\s+\(?\s*is_anonymized\s*=\s*false\s*\)?' THEN
-        RAISE EXCEPTION 'TEST 3B FAILED: idx_telemetry_expiry_batch missing, invalid, unready, or definition mismatch (valid=%, ready=%, def=%).',
-            v_batch_valid, v_batch_ready, COALESCE(v_batch_def, '<NULL>');
-    END IF;
+        SELECT
+            idx.indisvalid,
+            idx.indisready,
+            idx.indislive,
+            idx.indisunique,
+            idx.indnatts,
+            idx.indnkeyatts,
+            (idx.indexprs IS NOT NULL),
+            (idx.indpred IS NOT NULL),
+            am.amname::text,
+            pg_catalog.pg_get_expr(idx.indpred, idx.indrelid)::text,
+            pg_catalog.pg_get_indexdef(idx.indexrelid)::text,
+            ARRAY(
+                SELECT a.attname::text
+                FROM unnest(idx.indkey) WITH ORDINALITY AS k(attnum, ord)
+                JOIN pg_catalog.pg_attribute a
+                  ON a.attrelid = idx.indrelid
+                 AND a.attnum = k.attnum
+                 AND NOT a.attisdropped
+                WHERE k.ord <= idx.indnkeyatts
+                ORDER BY k.ord ASC
+            ),
+            ARRAY(
+                SELECT pg_catalog.pg_index_column_has_property(idx.indexrelid, k.ord::integer, 'asc')
+                FROM unnest(idx.indkey) WITH ORDINALITY AS k(attnum, ord)
+                WHERE k.ord <= idx.indnkeyatts
+                ORDER BY k.ord ASC
+            ),
+            ARRAY(
+                SELECT pg_catalog.pg_index_column_has_property(idx.indexrelid, k.ord::integer, 'nulls_first')
+                FROM unnest(idx.indkey) WITH ORDINALITY AS k(attnum, ord)
+                WHERE k.ord <= idx.indnkeyatts
+                ORDER BY k.ord ASC
+            )
+        INTO
+            v_valid,
+            v_ready,
+            v_live,
+            v_unique,
+            v_natts,
+            v_nkeyatts,
+            v_has_exprs,
+            v_has_pred,
+            v_amname,
+            v_pred_expr,
+            v_index_def,
+            v_key_cols,
+            v_key_asc_flags,
+            v_key_nulls_first_flags
+        FROM pg_catalog.pg_index idx
+        JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
+        JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
+        JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+        JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
+        JOIN pg_catalog.pg_namespace tblns ON tblns.oid = tbl.relnamespace
+        WHERE ns.nspname = v_target_schema
+          AND tblns.nspname = v_target_schema
+          AND tbl.relname = v_target_table
+          AND ic.relkind = 'i'
+          AND ic.relname = v_spec.index_name;
 
-    SELECT
-        idx.indisvalid,
-        idx.indisready,
-        pg_catalog.pg_get_indexdef(idx.indexrelid)
-    INTO v_purge_valid, v_purge_ready, v_purge_def
-    FROM pg_catalog.pg_index idx
-    JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
-    JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
-    JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
-    WHERE ns.nspname = 'public'
-      AND tbl.relname = 'audit_log_telemetry'
-      AND ic.relname = 'idx_telemetry_anonymized_purge';
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'TEST 3B FAILED: Required index % missing on %.%!',
+                v_spec.index_name, v_target_schema, v_target_table;
+        END IF;
 
-    IF NOT FOUND
-       OR v_purge_valid IS NOT TRUE
-       OR v_purge_ready IS NOT TRUE
-       OR v_purge_def !~ '\(anonymized_at,\s*audit_log_id\)'
-       OR v_purge_def !~* 'is_anonymized\s*=\s*true'
-       OR v_purge_def !~* 'anonymized_at\s+IS\s+NOT\s+NULL' THEN
-        RAISE EXCEPTION 'TEST 3B FAILED: idx_telemetry_anonymized_purge missing, invalid, unready, or definition mismatch (valid=%, ready=%, def=%).',
-            v_purge_valid, v_purge_ready, COALESCE(v_purge_def, '<NULL>');
-    END IF;
+        IF v_valid IS NOT TRUE
+           OR v_ready IS NOT TRUE
+           OR v_live IS NOT TRUE
+           OR v_unique IS NOT FALSE
+           OR v_amname IS DISTINCT FROM v_spec.expected_am
+           OR v_has_exprs IS TRUE
+           OR v_has_pred IS NOT TRUE
+           OR v_nkeyatts IS DISTINCT FROM cardinality(v_spec.expected_cols)
+           OR v_natts IS DISTINCT FROM cardinality(v_spec.expected_cols)
+           OR v_key_cols IS DISTINCT FROM v_spec.expected_cols
+           OR v_key_asc_flags IS DISTINCT FROM v_expected_asc
+           OR v_key_nulls_first_flags IS DISTINCT FROM v_expected_nulls_first
+           OR v_pred_expr IS DISTINCT FROM v_spec.expected_pred THEN
+            RAISE EXCEPTION 'TEST 3B FAILED: % invalid, unready, or structural mismatch (valid=%, ready=%, live=%, unique=%, am=%, exprs=%, natts=%, nkeyatts=%, cols=%, asc=%, nulls_first=%, pred=%, def=%).',
+                v_spec.index_name,
+                v_valid,
+                v_ready,
+                v_live,
+                v_unique,
+                COALESCE(v_amname, '<NULL>'),
+                v_has_exprs,
+                v_natts,
+                v_nkeyatts,
+                COALESCE(v_key_cols::text, '<NULL>'),
+                COALESCE(v_key_asc_flags::text, '<NULL>'),
+                COALESCE(v_key_nulls_first_flags::text, '<NULL>'),
+                COALESCE(v_pred_expr, '<NULL>'),
+                COALESCE(v_index_def, '<NULL>');
+        END IF;
+    END LOOP;
 
-    SELECT idx.indisvalid, idx.indisready
-    INTO v_email_valid, v_email_ready
-    FROM pg_catalog.pg_index idx
-    JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
-    JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
-    JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
-    WHERE ns.nspname = 'public'
-      AND tbl.relname = 'audit_log_telemetry'
-      AND ic.relname = 'idx_telemetry_actor_email';
-
-    IF NOT FOUND OR v_email_valid IS NOT TRUE OR v_email_ready IS NOT TRUE THEN
-        RAISE EXCEPTION 'TEST 3B FAILED: idx_telemetry_actor_email missing, invalid, or unready (valid=%, ready=%).',
-            v_email_valid, v_email_ready;
-    END IF;
-
-    RAISE NOTICE 'Test 3B PASSED: Telemetry partial indexes verified via pg_index (indisvalid=true, indisready=true, zero redundant idx_telemetry_expiry).';
+    RAISE NOTICE 'Test 3B PASSED: Telemetry partial indexes verified via exact pg_catalog structure & pg_index validity/readiness (zero redundant idx_telemetry_expiry).';
 END;
 $$;
+-- END_TEST_3B_INDEX_CATALOG_VERIFICATION
 
 -- ------------------------------------------------------------------------------
 -- Test 4: Root System Account Immutability & Anti-Deletion

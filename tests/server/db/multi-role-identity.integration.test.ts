@@ -12,6 +12,8 @@
 
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from "vitest";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import express from "express";
 import request from "supertest";
 import type Redis from "ioredis";
@@ -1438,49 +1440,130 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       throw new Error("Expected TEST_AUDIT_DATABASE_URL client to be initialized.");
     }
 
-    // 1. Inspect PostgreSQL pg_index catalog for validity, readiness, table/schema binding & predicates
+    // 1. Inspect PostgreSQL system catalogs for exact structural equivalence, validity, & readiness
     const catalogIndexes = await clients.bootstrap.$queryRaw<
       Array<{
         indexname: string;
+        schema_name: string;
+        table_name: string;
+        amname: string;
         indisvalid: boolean;
         indisready: boolean;
-        indexdef: string;
+        indislive: boolean;
+        indisunique: boolean;
+        has_exprs: boolean;
+        indnatts: number;
+        indnkeyatts: number;
+        key_cols: string[];
+        key_asc_flags: boolean[];
+        key_nulls_first_flags: boolean[];
+        pred_expr: string | null;
       }>
     >`
       SELECT
-        ic.relname AS indexname,
+        ic.relname::text AS indexname,
+        ns.nspname::text AS schema_name,
+        tbl.relname::text AS table_name,
+        am.amname::text AS amname,
         idx.indisvalid,
         idx.indisready,
-        pg_catalog.pg_get_indexdef(idx.indexrelid) AS indexdef
+        idx.indislive,
+        idx.indisunique,
+        (idx.indexprs IS NOT NULL) AS has_exprs,
+        idx.indnatts::integer AS indnatts,
+        idx.indnkeyatts::integer AS indnkeyatts,
+        ARRAY(
+          SELECT a.attname::text
+          FROM unnest(idx.indkey) WITH ORDINALITY AS k(attnum, ord)
+          JOIN pg_catalog.pg_attribute a
+            ON a.attrelid = idx.indrelid
+           AND a.attnum = k.attnum
+           AND NOT a.attisdropped
+          WHERE k.ord <= idx.indnkeyatts
+          ORDER BY k.ord ASC
+        ) AS key_cols,
+        ARRAY(
+          SELECT pg_catalog.pg_index_column_has_property(idx.indexrelid, k.ord::integer, 'asc')
+          FROM unnest(idx.indkey) WITH ORDINALITY AS k(attnum, ord)
+          WHERE k.ord <= idx.indnkeyatts
+          ORDER BY k.ord ASC
+        ) AS key_asc_flags,
+        ARRAY(
+          SELECT pg_catalog.pg_index_column_has_property(idx.indexrelid, k.ord::integer, 'nulls_first')
+          FROM unnest(idx.indkey) WITH ORDINALITY AS k(attnum, ord)
+          WHERE k.ord <= idx.indnkeyatts
+          ORDER BY k.ord ASC
+        ) AS key_nulls_first_flags,
+        pg_catalog.pg_get_expr(idx.indpred, idx.indrelid)::text AS pred_expr
       FROM pg_catalog.pg_index idx
       JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
       JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
+      JOIN pg_catalog.pg_am am ON am.oid = ic.relam
       JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
+      JOIN pg_catalog.pg_namespace tblns ON tblns.oid = tbl.relnamespace
       WHERE ns.nspname = 'public'
+        AND tblns.nspname = 'public'
         AND tbl.relname = 'audit_log_telemetry'
+        AND ic.relkind = 'i'
       ORDER BY ic.relname ASC
     `;
     const indexByName = new Map(catalogIndexes.map((idx) => [idx.indexname, idx]));
 
     expect(indexByName.has("idx_telemetry_expiry")).toBe(false);
 
-    const batchIdx = indexByName.get("idx_telemetry_expiry_batch");
-    expect(batchIdx?.indisvalid).toBe(true);
-    expect(batchIdx?.indisready).toBe(true);
-    expect(batchIdx?.indexdef).toMatch(
-      /\(retention_expires_at,\s*audit_log_id\).*WHERE\s+\(?\s*is_anonymized\s*=\s*false\s*\)?/i
-    );
+    expect(indexByName.get("idx_telemetry_expiry_batch")).toEqual({
+      indexname: "idx_telemetry_expiry_batch",
+      schema_name: "public",
+      table_name: "audit_log_telemetry",
+      amname: "btree",
+      indisvalid: true,
+      indisready: true,
+      indislive: true,
+      indisunique: false,
+      has_exprs: false,
+      indnatts: 2,
+      indnkeyatts: 2,
+      key_cols: ["retention_expires_at", "audit_log_id"],
+      key_asc_flags: [true, true],
+      key_nulls_first_flags: [false, false],
+      pred_expr: "(is_anonymized = false)",
+    });
 
-    const purgeIdx = indexByName.get("idx_telemetry_anonymized_purge");
-    expect(purgeIdx?.indisvalid).toBe(true);
-    expect(purgeIdx?.indisready).toBe(true);
-    expect(purgeIdx?.indexdef).toMatch(
-      /\(anonymized_at,\s*audit_log_id\).*WHERE.*is_anonymized\s*=\s*true.*anonymized_at\s+IS\s+NOT\s+NULL/i
-    );
+    expect(indexByName.get("idx_telemetry_anonymized_purge")).toEqual({
+      indexname: "idx_telemetry_anonymized_purge",
+      schema_name: "public",
+      table_name: "audit_log_telemetry",
+      amname: "btree",
+      indisvalid: true,
+      indisready: true,
+      indislive: true,
+      indisunique: false,
+      has_exprs: false,
+      indnatts: 2,
+      indnkeyatts: 2,
+      key_cols: ["anonymized_at", "audit_log_id"],
+      key_asc_flags: [true, true],
+      key_nulls_first_flags: [false, false],
+      pred_expr: "((is_anonymized = true) AND (anonymized_at IS NOT NULL))",
+    });
 
-    const emailIdx = indexByName.get("idx_telemetry_actor_email");
-    expect(emailIdx?.indisvalid).toBe(true);
-    expect(emailIdx?.indisready).toBe(true);
+    expect(indexByName.get("idx_telemetry_actor_email")).toEqual({
+      indexname: "idx_telemetry_actor_email",
+      schema_name: "public",
+      table_name: "audit_log_telemetry",
+      amname: "btree",
+      indisvalid: true,
+      indisready: true,
+      indislive: true,
+      indisunique: false,
+      has_exprs: false,
+      indnatts: 1,
+      indnkeyatts: 1,
+      key_cols: ["actor_email"],
+      key_asc_flags: [true],
+      key_nulls_first_flags: [false],
+      pred_expr: "(actor_email IS NOT NULL)",
+    });
 
     // Confirm purge policy remains fail-closed
     const policyRows = await clients.bootstrap.$queryRaw<
@@ -1766,6 +1849,197 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       await clients.bootstrap.$executeRawUnsafe(
         `DROP TABLE IF EXISTS public.${probeTable}`
       );
+    }
+  });
+
+  it("15. rejects malformed same-name telemetry indexes across predicates, columns, order, access method & table in isolated schema while accepting exact definitions (TASK 02-B3-C2-R2)", async () => {
+    const repoRoot = path.resolve(__dirname, "../../..");
+    const migrationPath = path.join(
+      repoRoot,
+      "prisma/migrations/20261206000009_phase9_telemetry_retention_indexes/migration.sql"
+    );
+    const catalogChecksPath = path.join(
+      repoRoot,
+      "tests/sql/partials/catalog_and_invariant_checks.sql"
+    );
+
+    const migrationSqlRaw = fs.readFileSync(migrationPath, "utf8");
+    const catalogChecksRaw = fs.readFileSync(catalogChecksPath, "utf8");
+
+    const extractTargetSql = (raw: string, beginMarker: string, endMarker: string, schema: string): string => {
+      const start = raw.indexOf(beginMarker);
+      const end = raw.indexOf(endMarker);
+      if (start === -1 || end === -1 || end <= start) {
+        throw new Error(`Missing SQL verifier markers ${beginMarker}..${endMarker}`);
+      }
+      const block = raw.slice(start + beginMarker.length, end).trim();
+      expect(block).not.toMatch(/!~/);
+      return block.replace(
+        "v_target_schema CONSTANT TEXT := 'public';",
+        `v_target_schema CONSTANT TEXT := '${schema}';`
+      );
+    };
+
+    // Assert neither Phase 9 nor Test 3B relies on regex substring checks for index definitions
+    expect(migrationSqlRaw).not.toMatch(/!~\*?.*WHERE|!~\*?.*retention_expires_at|!~\*?.*anonymized_at/);
+
+    const probeSchema = "_r2_idx_probe";
+    const phase9CheckSql = extractTargetSql(
+      migrationSqlRaw,
+      "-- BEGIN_PHASE9_INDEX_CATALOG_VERIFICATION",
+      "-- END_PHASE9_INDEX_CATALOG_VERIFICATION",
+      probeSchema
+    );
+    const test3bCheckSql = extractTargetSql(
+      catalogChecksRaw,
+      "-- BEGIN_TEST_3B_INDEX_CATALOG_VERIFICATION",
+      "-- END_TEST_3B_INDEX_CATALOG_VERIFICATION",
+      probeSchema
+    );
+
+    const createValidBatch = `CREATE INDEX idx_telemetry_expiry_batch ON ${probeSchema}.audit_log_telemetry (retention_expires_at, audit_log_id) WHERE is_anonymized = FALSE`;
+    const createValidPurge = `CREATE INDEX idx_telemetry_anonymized_purge ON ${probeSchema}.audit_log_telemetry (anonymized_at, audit_log_id) WHERE is_anonymized = TRUE AND anonymized_at IS NOT NULL`;
+    const createValidEmail = `CREATE INDEX idx_telemetry_actor_email ON ${probeSchema}.audit_log_telemetry (actor_email) WHERE actor_email IS NOT NULL`;
+
+    try {
+      await clients.bootstrap.$executeRawUnsafe(`DROP SCHEMA IF EXISTS ${probeSchema} CASCADE`);
+      await clients.bootstrap.$executeRawUnsafe(`CREATE SCHEMA ${probeSchema}`);
+      await clients.bootstrap.$executeRawUnsafe(`
+        CREATE TABLE ${probeSchema}.audit_log_telemetry (
+          audit_log_id UUID PRIMARY KEY,
+          actor_email VARCHAR(255) NULL,
+          retention_expires_at TIMESTAMPTZ NOT NULL,
+          is_anonymized BOOLEAN NOT NULL DEFAULT FALSE,
+          anonymized_at TIMESTAMPTZ NULL
+        )
+      `);
+      await clients.bootstrap.$executeRawUnsafe(`
+        CREATE TABLE ${probeSchema}.audit_log_telemetry_other (
+          audit_log_id UUID PRIMARY KEY,
+          actor_email VARCHAR(255) NULL,
+          retention_expires_at TIMESTAMPTZ NOT NULL,
+          is_anonymized BOOLEAN NOT NULL DEFAULT FALSE,
+          anonymized_at TIMESTAMPTZ NULL
+        )
+      `);
+
+      await clients.bootstrap.$executeRawUnsafe(createValidBatch);
+      await clients.bootstrap.$executeRawUnsafe(createValidPurge);
+      await clients.bootstrap.$executeRawUnsafe(createValidEmail);
+
+      // Baseline valid same-name indexes must pass both exact catalog verifiers
+      await clients.bootstrap.$executeRawUnsafe(phase9CheckSql);
+      await clients.bootstrap.$executeRawUnsafe(test3bCheckSql);
+
+      const negativeCases: Array<{
+        label: string;
+        indexName: string;
+        badCreateSql: string;
+        restoreSql: string;
+      }> = [
+        {
+          label: "additional restrictive predicate on idx_telemetry_expiry_batch",
+          indexName: "idx_telemetry_expiry_batch",
+          badCreateSql: `CREATE INDEX idx_telemetry_expiry_batch ON ${probeSchema}.audit_log_telemetry (retention_expires_at, audit_log_id) WHERE is_anonymized = FALSE AND actor_email IS NULL`,
+          restoreSql: createValidBatch,
+        },
+        {
+          label: "incomplete predicate on idx_telemetry_anonymized_purge",
+          indexName: "idx_telemetry_anonymized_purge",
+          badCreateSql: `CREATE INDEX idx_telemetry_anonymized_purge ON ${probeSchema}.audit_log_telemetry (anonymized_at, audit_log_id) WHERE is_anonymized = TRUE`,
+          restoreSql: createValidPurge,
+        },
+        {
+          label: "additional restrictive predicate on idx_telemetry_actor_email",
+          indexName: "idx_telemetry_actor_email",
+          badCreateSql: `CREATE INDEX idx_telemetry_actor_email ON ${probeSchema}.audit_log_telemetry (actor_email) WHERE actor_email IS NOT NULL AND is_anonymized = FALSE`,
+          restoreSql: createValidEmail,
+        },
+        {
+          label: "unexpected additional key column on idx_telemetry_expiry_batch",
+          indexName: "idx_telemetry_expiry_batch",
+          badCreateSql: `CREATE INDEX idx_telemetry_expiry_batch ON ${probeSchema}.audit_log_telemetry (retention_expires_at, audit_log_id, actor_email) WHERE is_anonymized = FALSE`,
+          restoreSql: createValidBatch,
+        },
+        {
+          label: "unexpected INCLUDE non-key column on idx_telemetry_expiry_batch",
+          indexName: "idx_telemetry_expiry_batch",
+          badCreateSql: `CREATE INDEX idx_telemetry_expiry_batch ON ${probeSchema}.audit_log_telemetry (retention_expires_at, audit_log_id) INCLUDE (actor_email) WHERE is_anonymized = FALSE`,
+          restoreSql: createValidBatch,
+        },
+        {
+          label: "incorrect key-column order on idx_telemetry_expiry_batch",
+          indexName: "idx_telemetry_expiry_batch",
+          badCreateSql: `CREATE INDEX idx_telemetry_expiry_batch ON ${probeSchema}.audit_log_telemetry (audit_log_id, retention_expires_at) WHERE is_anonymized = FALSE`,
+          restoreSql: createValidBatch,
+        },
+        {
+          label: "incorrect key-column order on idx_telemetry_anonymized_purge",
+          indexName: "idx_telemetry_anonymized_purge",
+          badCreateSql: `CREATE INDEX idx_telemetry_anonymized_purge ON ${probeSchema}.audit_log_telemetry (audit_log_id, anonymized_at) WHERE is_anonymized = TRUE AND anonymized_at IS NOT NULL`,
+          restoreSql: createValidPurge,
+        },
+        {
+          label: "DESC key ordering on idx_telemetry_expiry_batch",
+          indexName: "idx_telemetry_expiry_batch",
+          badCreateSql: `CREATE INDEX idx_telemetry_expiry_batch ON ${probeSchema}.audit_log_telemetry (retention_expires_at DESC, audit_log_id) WHERE is_anonymized = FALSE`,
+          restoreSql: createValidBatch,
+        },
+        {
+          label: "incompatible access method (brin) on idx_telemetry_expiry_batch",
+          indexName: "idx_telemetry_expiry_batch",
+          badCreateSql: `CREATE INDEX idx_telemetry_expiry_batch ON ${probeSchema}.audit_log_telemetry USING brin (retention_expires_at, audit_log_id) WHERE is_anonymized = FALSE`,
+          restoreSql: createValidBatch,
+        },
+        {
+          label: "incompatible access method (hash) on idx_telemetry_actor_email",
+          indexName: "idx_telemetry_actor_email",
+          badCreateSql: `CREATE INDEX idx_telemetry_actor_email ON ${probeSchema}.audit_log_telemetry USING hash (actor_email) WHERE actor_email IS NOT NULL`,
+          restoreSql: createValidEmail,
+        },
+        {
+          label: "unexpected UNIQUE property on idx_telemetry_actor_email",
+          indexName: "idx_telemetry_actor_email",
+          badCreateSql: `CREATE UNIQUE INDEX idx_telemetry_actor_email ON ${probeSchema}.audit_log_telemetry (actor_email) WHERE actor_email IS NOT NULL`,
+          restoreSql: createValidEmail,
+        },
+        {
+          label: "wrong target table for idx_telemetry_expiry_batch",
+          indexName: "idx_telemetry_expiry_batch",
+          badCreateSql: `CREATE INDEX idx_telemetry_expiry_batch ON ${probeSchema}.audit_log_telemetry_other (retention_expires_at, audit_log_id) WHERE is_anonymized = FALSE`,
+          restoreSql: createValidBatch,
+        },
+      ];
+
+      for (const tc of negativeCases) {
+        try {
+          await clients.bootstrap.$executeRawUnsafe(
+            `DROP INDEX IF EXISTS ${probeSchema}.${tc.indexName}`
+          );
+          await clients.bootstrap.$executeRawUnsafe(tc.badCreateSql);
+
+          await expect(
+            clients.bootstrap.$executeRawUnsafe(phase9CheckSql),
+            `Expected 000009 verifier to reject: ${tc.label}`
+          ).rejects.toThrow(/MIGRATION FAILED \[Phase 9\]:/i);
+
+          await expect(
+            clients.bootstrap.$executeRawUnsafe(test3bCheckSql),
+            `Expected Test 3B verifier to reject: ${tc.label}`
+          ).rejects.toThrow(/TEST 3B FAILED:/i);
+        } finally {
+          await clients.bootstrap.$executeRawUnsafe(
+            `DROP INDEX IF EXISTS ${probeSchema}.${tc.indexName}`
+          );
+          await clients.bootstrap.$executeRawUnsafe(tc.restoreSql);
+        }
+      }
+
+      // Restored exact same-name indexes must pass cleanly again
+      await clients.bootstrap.$executeRawUnsafe(phase9CheckSql);
+      await clients.bootstrap.$executeRawUnsafe(test3bCheckSql);
+    } finally {
+      await clients.bootstrap.$executeRawUnsafe(`DROP SCHEMA IF EXISTS ${probeSchema} CASCADE`);
     }
   });
 });

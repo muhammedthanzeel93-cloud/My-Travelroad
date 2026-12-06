@@ -1,6 +1,6 @@
 # TASK 02-B3-C2 & R1 — Audit Telemetry Retention Indexes, Provenance Safety & Backfill Readiness
 
-- **Document Status:** Retention Provenance Investigation, Phase 9 Concurrent-Safe Index Record & Legacy Backfill Readiness Assessment (**Zero Backfill Executed**)
+- **Document Status:** Retention Provenance Investigation, Phase 9 Exact Structural Catalog Verification & Legacy Backfill Readiness Assessment (**Zero Backfill Executed**)
 - **Repository:** `muhammedthanzeel93-cloud/My-Travelroad`
 - **Branch:** `feat/task-12-destination-verification`
 - **Migration Applied:** [`prisma/migrations/20261206000009_phase9_telemetry_retention_indexes/migration.sql`](../../prisma/migrations/20261206000009_phase9_telemetry_retention_indexes/migration.sql)
@@ -13,7 +13,7 @@
 > - **Zero Backfill Executed:** No `UPDATE` or `DELETE` was executed against existing `audit_log_telemetry` data.
 > - **Custom Retention Protection (`F1`):** Because `audit_log_telemetry` stores zero writer-version or configured-retention provenance and no repository deployment cutoff exists, `>90d` non-anonymized records are **not** automatically assumed legacy. Unproven `>90d` records classify as `unresolved_provenance_excluded` and are **strictly excluded** from backfill.
 > - **Fail-Closed Purge Policy Preserved:** `public.audit_telemetry_purge_policy` remains `purge_enabled = FALSE, purge_grace_days = NULL`. Direct `DELETE` remains denied (`42501`).
-> - **Invalid Concurrent Index Guard (`F2`):** Migration `000009` and `Test 3B` verify `pg_catalog.pg_index.indisvalid = TRUE` AND `indisready = TRUE` alongside schema, table, key columns, and partial predicates, refusing any failed prior `CONCURRENTLY` index.
+> - **Invalid Concurrent & Exact Structural Index Guard (`F2` & `TASK 02-B3-C2-R2`):** Migration `000009`, `Test 3B`, and integration tests enforce `pg_catalog.pg_index` (`indisvalid = TRUE`, `indisready = TRUE`, `indislive = TRUE`, `indisunique = FALSE`), `pg_am.amname = 'btree'`, exact `indnkeyatts`/`indnatts`, exact ordered `indkey` column names & ascending `ASC NULLS LAST` properties, and exact `pg_catalog.pg_get_expr(idx.indpred, idx.indrelid)` predicates across all three telemetry partial indexes (`idx_telemetry_expiry_batch`, `idx_telemetry_anonymized_purge`, and `idx_telemetry_actor_email`), eliminating fragile regex substring checks.
 
 ---
 
@@ -69,23 +69,45 @@ Because PostgreSQL can leave an `INVALID` index (`pg_index.indisvalid = FALSE`) 
        ON public.audit_log_telemetry (anonymized_at, audit_log_id)
        WHERE is_anonymized = TRUE AND anonymized_at IS NOT NULL;
    ```
-2. **Verify validity & readiness BEFORE dropping `idx_telemetry_expiry`:**
+2. **Verify validity, readiness & exact catalog structure BEFORE dropping `idx_telemetry_expiry` (`R2`):**
    ```sql
-   SELECT ic.relname, idx.indisvalid, idx.indisready, pg_get_indexdef(idx.indexrelid)
+   SELECT
+       ic.relname AS index_name,
+       am.amname AS access_method,
+       idx.indisvalid,
+       idx.indisready,
+       idx.indisunique,
+       idx.indnatts,
+       idx.indnkeyatts,
+       ARRAY(
+           SELECT a.attname::text
+           FROM unnest(idx.indkey) WITH ORDINALITY AS k(attnum, ord)
+           JOIN pg_catalog.pg_attribute a
+             ON a.attrelid = idx.indrelid
+            AND a.attnum = k.attnum
+            AND NOT a.attisdropped
+           WHERE k.ord <= idx.indnkeyatts
+           ORDER BY k.ord ASC
+       ) AS key_columns,
+       pg_catalog.pg_get_expr(idx.indpred, idx.indrelid) AS partial_predicate
    FROM pg_catalog.pg_index idx
    JOIN pg_catalog.pg_class ic ON ic.oid = idx.indexrelid
    JOIN pg_catalog.pg_namespace ns ON ns.oid = ic.relnamespace
+   JOIN pg_catalog.pg_am am ON am.oid = ic.relam
    JOIN pg_catalog.pg_class tbl ON tbl.oid = idx.indrelid
+   JOIN pg_catalog.pg_namespace tblns ON tblns.oid = tbl.relnamespace
    WHERE ns.nspname = 'public'
+     AND tblns.nspname = 'public'
      AND tbl.relname = 'audit_log_telemetry'
+     AND ic.relkind = 'i'
      AND ic.relname IN ('idx_telemetry_expiry_batch', 'idx_telemetry_anonymized_purge', 'idx_telemetry_actor_email');
    ```
-   - If any index shows `indisvalid = FALSE` or `indisready = FALSE`, drop that broken index with `DROP INDEX CONCURRENTLY IF EXISTS public.<index_name>` and rebuild `CONCURRENTLY` cleanly before proceeding.
-3. **Drop old prefix index concurrently ONLY AFTER confirming `idx_telemetry_expiry_batch` is valid & ready:**
+   - Confirm `indisvalid = TRUE`, `indisready = TRUE`, `indisunique = FALSE`, `amname = 'btree'`, exact key columns/order (`indnatts = indnkeyatts`), and exact `partial_predicate` matches before proceeding. If any index is invalid or structurally mismatched, drop that index with `DROP INDEX CONCURRENTLY IF EXISTS public.<index_name>` and rebuild `CONCURRENTLY` cleanly before continuing.
+3. **Drop old prefix index concurrently ONLY AFTER confirming `idx_telemetry_expiry_batch` is valid, ready & exact:**
    ```sql
    DROP INDEX CONCURRENTLY IF EXISTS public.idx_telemetry_expiry;
    ```
-4. **Apply Prisma migration `000009` (`npx prisma migrate deploy`):** `000009` itself verifies `idx.indisvalid = TRUE AND idx.indisready = TRUE` + exact schema, table, key columns, and partial predicates **before** dropping `idx_telemetry_expiry` and again at completion—guaranteeing an invalid pre-existing index fails migration verification loudly instead of silently succeeding.
+4. **Apply Prisma migration `000009` (`npx prisma migrate deploy`):** `000009` itself verifies `idx.indisvalid = TRUE`, `idx.indisready = TRUE`, `idx.indislive = TRUE`, `idx.indisunique = FALSE`, `amname = 'btree'`, `indexprs IS NULL`, `indnatts = indnkeyatts`, exact ordered key columns + `ASC NULLS LAST` properties, and exact `pg_get_expr(idx.indpred, idx.indrelid)` predicates across all three telemetry partial indexes **before** dropping `idx_telemetry_expiry` and again at completion—failing loudly on any invalid or mismatched pre-existing index.
 
 ---
 
