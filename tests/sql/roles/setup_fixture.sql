@@ -113,4 +113,50 @@ INSERT INTO public.destination_locations (
     '{"type":"bus_terminal","name":"Hidden Stop"}'::jsonb
 );
 
+INSERT INTO public.accounts (
+    id,
+    email,
+    email_verified,
+    status,
+    type,
+    role
+) VALUES (
+    '22222222-2222-4222-8222-222222222201'::uuid,
+    'r5_human_admin@mytravelroad.local',
+    TRUE,
+    'active',
+    'individual',
+    'super_admin'
+)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO public.audit_maintenance_runs (
+    id,
+    event_type,
+    execution_status,
+    worker_instance_id,
+    started_at,
+    completed_at,
+    batches_processed,
+    rows_scanned,
+    rows_anonymized,
+    rows_purged,
+    poison_rows_skipped,
+    operational_metadata
+) VALUES (
+    '11111111-1111-4111-8111-111111111104'::uuid,
+    'audit.maintenance_heartbeat',
+    'succeeded',
+    'fixture-worker-01',
+    CURRENT_TIMESTAMP - INTERVAL '2 minutes',
+    CURRENT_TIMESTAMP - INTERVAL '1 minute',
+    0,
+    0,
+    0,
+    0,
+    0,
+    '{"fixture": true}'::jsonb
+)
+ON CONFLICT (id) DO NOTHING;
+
 COMMIT;

@@ -4,7 +4,7 @@
 
 **My Travelroad** utilizes **PostgreSQL 16** with the **PostGIS 3.4** spatial extension as its primary relational and geospatial datastore. The database layer strictly implements the Stage A domain model and database architecture approved in [`docs/architecture/database-architecture.md`](./database-architecture.md) and [`docs/architecture/domain-model.md`](./domain-model.md).
 
-### Stage A Schema Scope (15 Tables)
+### Stage A + Audit Ledger Hardening Schema Scope (16 Tables)
 1. `accounts` — Central identity registry decoupled from public profiles.
 2. `account_security_credentials` — Isolated 1:1 authentication secrets and security lockouts.
 3. `tourist_profiles` — Public and private user profile attributes and travel preferences.
@@ -17,9 +17,10 @@
 10. `verification_evidence` — Physical or documentary evidence (gazettes, circulars, GPS tracks, photos) supporting fact claims.
 11. `verification_records` — Granular historical fact audit stamps per field (`location_coordinates`, `opening_hours`, etc.).
 12. `saved_destinations` — Traveler bookmarks and trip staging (strictly one bookmark per account/destination).
-13. `audit_logs` — Strictly append-only, immutable regulatory and administrative event ledger.
-14. `audit_log_telemetry` — Auxiliary privacy-protected audit telemetry (actor email, IP address, user agent, state snapshots).
+13. `audit_logs` — Strictly append-only, immutable regulatory and administrative event ledger (writable by `admin_service_role` only; revoked from `audit_maintenance_role`).
+14. `audit_log_telemetry` — Auxiliary privacy-protected audit telemetry (actor email, IP address, user agent, state snapshots; column-scoped anonymization `UPDATE` + `SELECT`/`DELETE` for `audit_maintenance_role` excluding `retention_expires_at` and `audit_log_id`).
 15. `destination_secondary_categories` — Many-to-many junction table supporting secondary cross-cutting category tags.
+16. `audit_maintenance_runs` — Strictly append-only operational execution ledger for automated maintenance runs (`SELECT, INSERT` for `audit_maintenance_role`, `SELECT` for `admin_service_role`).
 
 ---
 
@@ -142,8 +143,9 @@ Every unique constraint, composite unique constraint, and foreign key relationsh
 | `trg_guard_no_system_bookmarks` | Trigger | Cross-table trigger preventing any `type = 'system'` account from saving destinations |
 | `trg_guard_system_type_transition` | Trigger | Prevents non-system accounts from transitioning to `system` if child records exist |
 | `trg_audit_logs_immutable` | Trigger | Enforces append-only immutability on `audit_logs` (blocks `UPDATE` and `DELETE`) |
+| `trg_audit_maintenance_runs_immutable` | Trigger | Enforces append-only immutability on `audit_maintenance_runs` (blocks `UPDATE` and `DELETE`) |
 | `v_public_destination_locations` | View | Projects sanitized 3-Tier public coordinates and masked locality names |
-| `v_domain_audit_logs` | View | Reconstructs composite domain audit log model with decrypted telemetry |
+| `v_domain_audit_logs` | View | Reconstructs composite domain audit log model with telemetry (`admin_service_role` read only post-Phase 7) |
 | `app_user`, `auth_service_role`, `admin_service_role`, `audit_maintenance_role` | Group Roles (`NOLOGIN`, `NOINHERIT`) | Least-privilege capability groups holding all table/view/column grants |
 | `app_user_login`, `auth_service_login`, `admin_service_login`, `audit_maintenance_login` | Runtime Service Accounts (`LOGIN`, `INHERIT`) | Password-isolated service identities inheriting strictly 1:1 from their matching `NOLOGIN` group role |
 | `migration_owner` | Migration Owner (`LOGIN`, `NOINHERIT`) | Unpooled schema & Prisma Migrate/seed identity (`DIRECT_URL`); owns `public` app tables/views/functions without `SUPERUSER`, `CREATEDB`, or `CREATEROLE`; never used by runtime pools |
@@ -151,7 +153,7 @@ Every unique constraint, composite unique constraint, and foreign key relationsh
 ### Complete Object Ownership Model
 - **Schema `public`**: `PUBLIC` and all 8 runtime roles hold `CREATE` revoked (runtime roles hold `USAGE` only). `migration_owner` holds explicit `USAGE, CREATE ON SCHEMA public` (plus `USAGE` on `extensions` if separate).
 - **PostGIS & Extensions (`uuid-ossp`, `postgis`)**: Pre-enabled once by provider/bootstrap owner (`postgres`/`rdsadmin`); `spatial_ref_sys`, `geometry_columns`, and `geography_columns` remain owned by the extension owner and are never altered to runtime roles.
-- **Application Tables (`15` + `_prisma_migrations`), Views (`2`), Functions & Triggers (`4` functions, `6` triggers)**: Owned exclusively by non-superuser **`migration_owner`**, including `v_public_destination_locations` (`security_barrier=true`, `security_invoker=false`) and `trg_prevent_system_account_child_records()` (`SECURITY DEFINER SET search_path = pg_catalog, public`). Because `migration_owner` owns existing relations and holds `CREATE` on `public`, subsequent Prisma migrations execute cleanly without `SUPERUSER`.
+- **Application Objects Owned by Non-Superuser `migration_owner`**: Bootstrap Phase 6 (`000006`) transferred all initial `15` tables (+ `_prisma_migrations`), `2` views, and `4` trigger functions (`6` triggers) to `migration_owner`; subsequent post-bootstrap migrations (`000007+` such as `audit_maintenance_runs` and `trg_prevent_audit_maintenance_runs_mutation()` / `trg_audit_maintenance_runs_immutable` for `16` tables, `2` views, `5` trigger functions, `7` triggers) are created directly as `migration_owner`, including `v_public_destination_locations` (`security_barrier=true`, `security_invoker=false`) and `trg_prevent_system_account_child_records()` (`SECURITY DEFINER SET search_path = pg_catalog, public`). Because `migration_owner` owns existing relations and holds `CREATE` on `public`, subsequent Prisma migrations execute cleanly without `SUPERUSER`.
 
 ---
 

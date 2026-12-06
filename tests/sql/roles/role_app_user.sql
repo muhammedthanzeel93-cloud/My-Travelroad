@@ -75,6 +75,16 @@ BEGIN
 
     v_denied := FALSE;
     BEGIN
+        EXECUTE 'SELECT 1 FROM public.audit_maintenance_runs LIMIT 1';
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED: app_user_login unexpectedly read public.audit_maintenance_runs!';
+    END IF;
+
+    v_denied := FALSE;
+    BEGIN
         EXECUTE 'CREATE TABLE public._r5_unauth_app_ddl (id INT)';
     EXCEPTION WHEN insufficient_privilege THEN
         v_denied := TRUE;

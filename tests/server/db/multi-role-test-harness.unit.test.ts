@@ -7,12 +7,14 @@
 import { describe, it, expect, vi } from "vitest";
 import type { PrismaClient } from "@prisma/client";
 import {
+  AUDIT_TEST_ROLE_IDENTITY,
   assertNoBootstrapClientInAppOptions,
   CANONICAL_TEST_ROLE_IDENTITIES,
   createIsolatedTestApp,
   createIsolatedTestRedisClient,
   createTrackedRoleClients,
   disconnectMultiRoleTestClients,
+  resolveAuditTestConfig,
   resolveMultiRoleTestConfig,
   runWithGuaranteedCleanup,
   verifyClientPostgresIdentity,
@@ -272,5 +274,30 @@ describe("Multi-Role PostgreSQL Integration Test Harness", () => {
     await expect(
       createIsolatedTestRedisClient({ USE_REAL_REDIS: "true", TEST_REDIS_DB: "16" })
     ).rejects.toThrowError(/between 1 and 15/);
+  });
+
+  it("validates TEST_AUDIT_DATABASE_URL strictly for audit_maintenance_login without secret exposure (TASK 02-B3-C1)", () => {
+    const validAuditEntry = resolveAuditTestConfig({
+      ...BASE_VALID_ENV,
+      TEST_AUDIT_DATABASE_URL:
+        "postgresql://audit_maintenance_login:audit_secret@127.0.0.1:5432/mytravelroad_test?sslmode=disable",
+    });
+    expect(validAuditEntry.username).toBe(AUDIT_TEST_ROLE_IDENTITY);
+    expect(validAuditEntry.config.database).toBe("mytravelroad_test");
+
+    expect(() => resolveAuditTestConfig(BASE_VALID_ENV)).toThrowError(/TEST_AUDIT_DATABASE_URL/);
+    expect(() =>
+      resolveAuditTestConfig({
+        ...BASE_VALID_ENV,
+        TEST_AUDIT_DATABASE_URL: BASE_VALID_ENV.TEST_ADMIN_DATABASE_URL,
+      })
+    ).toThrowError(/expected PostgreSQL username 'audit_maintenance_login'/i);
+    expect(() =>
+      resolveAuditTestConfig({
+        ...BASE_VALID_ENV,
+        TEST_AUDIT_DATABASE_URL:
+          "postgresql://postgres:AuditSuperSecret99@127.0.0.1:5432/mytravelroad_test",
+      })
+    ).toThrowError(/must not use a PostgreSQL superuser role/i);
   });
 });

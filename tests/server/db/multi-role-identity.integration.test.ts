@@ -38,10 +38,12 @@ import { RedisSessionStore } from "../../../src/server/redis/session.store";
 import { signAccessToken } from "../../../src/server/auth/jwt";
 import { authenticateLogin } from "../../../src/server/services/login.service";
 import {
+  AUDIT_TEST_ROLE_IDENTITY,
   assertNoBootstrapClientInAppOptions,
   CANONICAL_TEST_ROLE_IDENTITIES,
   cleanupNonAuditedTestAccounts,
   cleanupTestRedisData,
+  createAuditMaintenanceTestClient,
   createIsolatedTestApp,
   createIsolatedTestRedisClient,
   createMultiRoleTestClients,
@@ -85,6 +87,7 @@ async function expectPostgresPermissionDenied(
 
 describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TASK 02-B2-B)", () => {
   let clients: MultiRoleTestClients;
+  let auditClient: PrismaClient;
   let tracked: TrackedRoleClients;
   let realRedis: Redis;
   let sessionStore: RedisSessionStore;
@@ -105,6 +108,8 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
 
   beforeAll(async () => {
     clients = await createMultiRoleTestClients();
+    const auditSetup = await createAuditMaintenanceTestClient();
+    auditClient = auditSetup.audit;
     const redisSetup = await createIsolatedTestRedisClient();
     realRedis = redisSetup.redis;
     sessionStore = new RedisSessionStore(realRedis);
@@ -259,6 +264,9 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       }
     } finally {
       await disconnectMultiRoleTestClients(clients);
+      if (auditClient) {
+        await auditClient.$disconnect().catch(() => {});
+      }
       if (realRedis) {
         await realRedis.quit().catch(() => realRedis.disconnect());
       }
@@ -897,5 +905,241 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
         unreachableAdminClient.$disconnect(),
       ]);
     }
+  });
+
+  it("11. enforces hardened audit_logs revocation, narrowed telemetry updates, and append-only audit_maintenance_runs isolation under real audit_maintenance_login & runtime LOGIN identities (TASK 02-B3-C1)", async () => {
+    const auditIdentity = await verifyClientPostgresIdentity(
+      auditClient,
+      AUDIT_TEST_ROLE_IDENTITY,
+      "testAuditPrisma",
+      defaultRoleIdentityExecutor,
+      "audit"
+    );
+    expect(auditIdentity).toEqual({
+      currentUser: "audit_maintenance_login",
+      sessionUser: "audit_maintenance_login",
+      rolsuper: false,
+    });
+
+    // 1. Existing application audit logging via admin_service_login remains fully functional
+    const adminDestService = new DestinationService(clients.admin);
+    const createdDraft = await adminDestService.createDestinationDraft(
+      {
+        accountId: curator.id as any,
+        email: curator.email,
+        role: "curator",
+        accountType: "individual",
+        accountStatus: "active",
+        emailVerified: true,
+      },
+      {
+        title: "C1 Audit Hardening Verification Place",
+        slug: `c1-audit-verify-${Date.now()}`,
+        shortDescription: "Verify application audit logging stays functional alongside worker hardening.",
+        fullDescription:
+          "Integration probe confirming admin_service_login writes audit_logs + audit_log_telemetry while audit_maintenance_login is isolated.",
+        primaryCategoryId: primaryCategory.id,
+        location: {
+          coordinates: [76.24, 11.28],
+          formattedAddress: "Canary Admin Lane 10",
+          talukOrSubdivision: "Nilambur",
+          district: "Malappuram",
+        },
+      },
+      {
+        ipAddress: "203.0.113.44",
+        userAgent: "C1IntegrationTestAgent/1.0",
+      }
+    );
+    createdDestinationIds.add(createdDraft.id);
+
+    const writtenAuditRows = await clients.bootstrap.$queryRaw<
+      Array<{ id: string; actor_account_id: string }>
+    >`
+      SELECT id::text AS id, actor_account_id::text AS actor_account_id
+      FROM public.audit_logs
+      WHERE entity_type = 'destination'
+        AND entity_id = ${createdDraft.id}
+      ORDER BY timestamp DESC
+      LIMIT 1
+    `;
+    expect(writtenAuditRows).toHaveLength(1);
+    const createdAuditLogId = writtenAuditRows[0].id;
+
+    // 2. Mandatory negative 42501 tests on real audit_maintenance_login connection
+    await expectPostgresPermissionDenied(
+      auditClient.$executeRaw`
+        INSERT INTO public.audit_logs (
+          id, actor_account_id, actor_role, action, entity_type, entity_id
+        ) VALUES (
+          ${crypto.randomUUID()}::uuid,
+          '00000000-0000-4000-8000-000000000001'::uuid,
+          'super_admin',
+          'C1_FORGED_ROOT_EVENT',
+          'telemetry',
+          'forged'
+        )
+      `,
+      "audit_maintenance_login INSERT root super_admin into audit_logs"
+    );
+
+    await expectPostgresPermissionDenied(
+      auditClient.$executeRaw`
+        INSERT INTO public.audit_logs (
+          id, actor_account_id, actor_role, action, entity_type, entity_id
+        ) VALUES (
+          ${crypto.randomUUID()}::uuid,
+          ${superAdmin.id}::uuid,
+          'super_admin',
+          'destination.publish',
+          'destination',
+          ${createdDraft.id}
+        )
+      `,
+      "audit_maintenance_login INSERT human super_admin into audit_logs"
+    );
+
+    await expectPostgresPermissionDenied(
+      auditClient.$queryRaw`SELECT 1 FROM public.audit_logs LIMIT 1`,
+      "audit_maintenance_login SELECT audit_logs"
+    );
+    await expectPostgresPermissionDenied(
+      auditClient.$queryRaw`SELECT 1 FROM public.v_domain_audit_logs LIMIT 1`,
+      "audit_maintenance_login SELECT v_domain_audit_logs"
+    );
+    await expectPostgresPermissionDenied(
+      auditClient.$queryRaw`SELECT 1 FROM public.accounts LIMIT 1`,
+      "audit_maintenance_login SELECT accounts"
+    );
+
+    // 3. Narrowed telemetry UPDATE boundaries: modifying retention_expires_at or audit_log_id must fail with 42501
+    await expectPostgresPermissionDenied(
+      auditClient.$executeRaw`
+        UPDATE public.audit_log_telemetry
+        SET retention_expires_at = CURRENT_TIMESTAMP + INTERVAL '365 days'
+        WHERE audit_log_id = ${createdAuditLogId}::uuid
+      `,
+      "audit_maintenance_login UPDATE audit_log_telemetry.retention_expires_at"
+    );
+    await expectPostgresPermissionDenied(
+      auditClient.$executeRaw`
+        UPDATE public.audit_log_telemetry
+        SET audit_log_id = ${crypto.randomUUID()}::uuid
+        WHERE audit_log_id = ${createdAuditLogId}::uuid
+      `,
+      "audit_maintenance_login UPDATE audit_log_telemetry.audit_log_id"
+    );
+
+    // 4. Approved Stage 1 anonymization UPDATE & Stage 2 DELETE succeed via audit_maintenance_login
+    const anonymizedCount = await auditClient.$executeRaw`
+      UPDATE public.audit_log_telemetry
+      SET is_anonymized = TRUE,
+          actor_email = NULL,
+          ip_address = NULL,
+          user_agent = NULL,
+          previous_state_snapshot = NULL,
+          new_state_snapshot = NULL,
+          context_notes = NULL,
+          anonymized_at = CURRENT_TIMESTAMP
+      WHERE audit_log_id = ${createdAuditLogId}::uuid
+    `;
+    expect(anonymizedCount).toBe(1);
+
+    // Record bounded maintenance execution summary in append-only audit_maintenance_runs
+    const startedAt = new Date(Date.now() - 1000);
+    const createdRun = await auditClient.auditMaintenanceRun.create({
+      data: {
+        eventType: "audit.telemetry_anonymize_batch",
+        executionStatus: "succeeded",
+        workerInstanceId: "c1-pg-integration-worker",
+        startedAt,
+        completedAt: new Date(),
+        batchesProcessed: 1,
+        rowsScanned: 1,
+        rowsAnonymized: 1,
+        rowsPurged: 0,
+        poisonRowsSkipped: 0,
+        watermarkAuditLogId: createdAuditLogId,
+        operationalMetadata: { integrationProbe: true },
+      },
+    });
+    expect(createdRun.eventType).toBe("audit.telemetry_anonymize_batch");
+    expect(createdRun.executionStatus).toBe("succeeded");
+
+    const fetchedByAudit = await auditClient.auditMaintenanceRun.findUnique({
+      where: { id: createdRun.id },
+    });
+    expect(fetchedByAudit?.id).toBe(createdRun.id);
+
+    // Stage 2 telemetry DELETE preserves parent audit_logs entry
+    const deletedTelemetryCount = await auditClient.$executeRaw`
+      DELETE FROM public.audit_log_telemetry
+      WHERE audit_log_id = ${createdAuditLogId}::uuid
+    `;
+    expect(deletedTelemetryCount).toBe(1);
+
+    const parentStillPresent = await clients.bootstrap.$queryRaw<Array<{ id: string }>>`
+      SELECT id::text AS id FROM public.audit_logs WHERE id = ${createdAuditLogId}::uuid
+    `;
+    expect(parentStillPresent).toHaveLength(1);
+
+    // 5. Immutability & unauthorized runtime role boundaries on audit_maintenance_runs
+    await expectPostgresPermissionDenied(
+      auditClient.$executeRaw`
+        UPDATE public.audit_maintenance_runs SET execution_status = 'failed' WHERE id = ${createdRun.id}::uuid
+      `,
+      "audit_maintenance_login UPDATE audit_maintenance_runs"
+    );
+    await expectPostgresPermissionDenied(
+      auditClient.$executeRaw`
+        DELETE FROM public.audit_maintenance_runs WHERE id = ${createdRun.id}::uuid
+      `,
+      "audit_maintenance_login DELETE audit_maintenance_runs"
+    );
+
+    // Bounded CHECK constraint rejects forged domain action on audit_maintenance_runs
+    await expect(
+      auditClient.auditMaintenanceRun.create({
+        data: {
+          eventType: "destination.publish",
+          executionStatus: "succeeded",
+          workerInstanceId: "c1-spoof-worker",
+          startedAt,
+        },
+      })
+    ).rejects.toThrow(/ck_audit_maint_runs_event_type|23514|check constraint/i);
+
+    // admin_service_login can SELECT from audit_maintenance_runs, but cannot INSERT/UPDATE/DELETE
+    const fetchedByAdmin = await clients.admin.auditMaintenanceRun.findUnique({
+      where: { id: createdRun.id },
+    });
+    expect(fetchedByAdmin?.id).toBe(createdRun.id);
+
+    await expectPostgresPermissionDenied(
+      clients.admin.$executeRaw`
+        INSERT INTO public.audit_maintenance_runs (
+          event_type, execution_status, worker_instance_id, started_at
+        ) VALUES (
+          'audit.maintenance_heartbeat', 'succeeded', 'unauth-admin', CURRENT_TIMESTAMP
+        )
+      `,
+      "admin_service_login INSERT audit_maintenance_runs"
+    );
+    await expectPostgresPermissionDenied(
+      clients.admin.$executeRaw`
+        UPDATE public.audit_maintenance_runs SET execution_status = 'failed' WHERE id = ${createdRun.id}::uuid
+      `,
+      "admin_service_login UPDATE audit_maintenance_runs"
+    );
+
+    // app_user_login and auth_service_login cannot access audit_maintenance_runs at all
+    await expectPostgresPermissionDenied(
+      clients.app.auditMaintenanceRun.findFirst(),
+      "app_user_login SELECT audit_maintenance_runs"
+    );
+    await expectPostgresPermissionDenied(
+      clients.auth.auditMaintenanceRun.findFirst(),
+      "auth_service_login SELECT audit_maintenance_runs"
+    );
   });
 });

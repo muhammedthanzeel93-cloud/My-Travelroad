@@ -30,9 +30,9 @@ This document establishes the production-grade relational database architecture 
 
 ## 3. Stage A Table Specifications
 
-Stage A encompasses:
+Stage A + Phase 7 Audit Hardening encompasses:
 - **13 Core Domain Tables** representing primary entities.
-- **1 Auxiliary Audit Privacy Extension Table** (`audit_log_telemetry`) for privacy lifecycle and telemetry management.
+- **2 Audit Extension / Worker Execution Tables** (`audit_log_telemetry` for privacy lifecycle and telemetry management; `audit_maintenance_runs` as an append-only execution ledger for background sweeps).
 - **1 Junction Table** (`destination_secondary_categories`) for secondary taxonomy associations.
 
 The 13 Stage A Core Domain Tables:
@@ -50,8 +50,9 @@ The 13 Stage A Core Domain Tables:
 12. `saved_destinations` (Private traveler wishlists & bookmarks)
 13. `audit_logs` (Immutable core administrative audit ledger)
 
-Auxiliary Tables:
+Auxiliary & Maintenance Tables:
 - `audit_log_telemetry` (1:1 privacy extension table resolving the audit immutability vs. anonymization contradiction)
+- `audit_maintenance_runs` (Append-only operational execution ledger for automated audit maintenance sweeps — strictly separated from authoritative domain `audit_logs`)
 - `destination_secondary_categories` (N:M taxonomy junction table)
 
 *(Note: User-generated content moderation (`moderation_records`) is explicitly deferred to **Section 11: Future-Phase Database Boundaries** alongside community posts, reviews, and user reports. Stage A editorial curation is comprehensively managed via `destination_verifications`, `verification_records`, `verification_evidence`, and `audit_logs`.)*
@@ -854,6 +855,38 @@ FROM audit_logs al
 LEFT JOIN audit_log_telemetry alt ON alt.audit_log_id = al.id;
 ```
 When operational telemetry expires after 90 days or an account is erased, `alt.ip_address` and `alt.user_agent` evaluate to `NULL`, cleanly matching the TypeScript domain interface `ipAddress?: string | null`.
+
+---
+
+### 3.16 `audit_maintenance_runs` (Append-Only Maintenance Execution Ledger — Phase 7 / `TASK 02-B3-C1`)
+Isolated operational execution ledger dedicated to recording background retention, anonymization, purge, erasure, and heartbeat runs performed by `audit_maintenance_role`. Completely decoupled from `public.audit_logs` and `public.accounts` so background job telemetry has zero write path into the authoritative domain governance ledger.
+
+```sql
+CREATE TABLE public.audit_maintenance_runs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    event_type VARCHAR(64) NOT NULL,
+    execution_status VARCHAR(32) NOT NULL,
+    worker_instance_id VARCHAR(128) NOT NULL,
+    started_at TIMESTAMPTZ(6) NOT NULL,
+    completed_at TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    batches_processed INTEGER NOT NULL DEFAULT 0,
+    rows_scanned INTEGER NOT NULL DEFAULT 0,
+    rows_anonymized INTEGER NOT NULL DEFAULT 0,
+    rows_purged INTEGER NOT NULL DEFAULT 0,
+    poison_rows_skipped INTEGER NOT NULL DEFAULT 0,
+    watermark_audit_log_id UUID NULL,
+    error_code VARCHAR(64) NULL,
+    operational_metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+```
+
+- **Bounded Schema & Immutability Guarantees:**
+  - Enforces SQL `CHECK` allowlists on `event_type` (`audit.telemetry_anonymize_batch`, `audit.telemetry_purge_batch`, `audit.telemetry_erasure_batch`, `audit.maintenance_cycle`, `audit.maintenance_heartbeat`) and `execution_status` (`succeeded`, `partial_failure`, `failed`, `skipped_locked`), non-empty `worker_instance_id`, chronological `completed_at >= started_at`, non-negative counters, and object-shaped `operational_metadata` bounded to `<= 8192` bytes.
+  - Protected by statement-level trigger `trg_audit_maintenance_runs_immutable` (`BEFORE UPDATE OR DELETE`, executing `trg_prevent_audit_maintenance_runs_mutation()` owned by `migration_owner`) alongside revoked `UPDATE`/`DELETE` SQL privileges.
+- **Authoritative Domain Events vs. Worker Execution Records:**
+  - `audit_logs` + `audit_log_telemetry` remain strictly reserved for **authoritative human/API governance events** (written transactionally by `admin_service_role`).
+  - `audit_maintenance_runs` captures **operational worker execution records** (batch counts, watermarks, worker instance IDs, and bounded non-PII execution metadata). Neither `actor_account_id` nor `actor_role = 'super_admin'` attribution exists on `audit_maintenance_runs`.
 
 #### Editorial Curation vs. Future Moderation Boundary Note:
 Stage A editorial workflows (destination approval, rejection, fact auditing, and corrections) are strictly governed by `destination_verifications`, `verification_records`, and `audit_logs`. The general-purpose user-generated content moderation entity (`moderation_records`) is deferred to **Section 11 (Future-Phase Database Boundaries)** alongside `user_reports`, `community_posts`, and `destination_reviews`.
@@ -1684,22 +1717,50 @@ BEFORE UPDATE OR DELETE ON audit_logs
 FOR EACH ROW EXECUTE FUNCTION trg_prevent_audit_log_mutation();
 ```
 
-#### 2. Auxiliary Privacy Telemetry Privileges (`audit_log_telemetry`)
-Personal telemetry and state snapshots live in `audit_log_telemetry`, subject to strict lifecycle controls:
+#### 2. Auxiliary Privacy Telemetry & Maintenance Ledger Privileges (`audit_log_telemetry` & `audit_maintenance_runs` — Hardened in `000007`)
+Personal telemetry and state snapshots live in `audit_log_telemetry`, while worker execution summaries live separately in `audit_maintenance_runs`:
 
 ```sql
--- Restrict telemetry access from standard web pool
-REVOKE ALL ON audit_log_telemetry FROM PUBLIC, app_user;
+-- Restrict telemetry and audit tables/views from PUBLIC and standard web/auth pools
+REVOKE ALL ON audit_logs, audit_log_telemetry, v_domain_audit_logs, audit_maintenance_runs FROM PUBLIC, app_user, auth_service_role;
 
--- Administrative service can insert new telemetry and read for audit reporting
+-- Why audit_logs INSERT/SELECT and v_domain_audit_logs SELECT are revoked from audit_maintenance_role (AMW-11 / TASK 02-B3-C1):
+-- Direct INSERT on audit_logs let a compromised worker forge permanently immutable `actor_role = 'super_admin'`
+-- or spoofed human admin events; SELECT on audit_logs / v_domain_audit_logs is unnecessary for Stage 1/2
+-- telemetry sweeps and would expose human admin UUIDs. Both are fully revoked (SQLSTATE 42501).
+REVOKE ALL ON audit_logs, v_domain_audit_logs FROM audit_maintenance_role;
+
+-- Administrative service can insert domain audit events + read maintenance run telemetry
+GRANT SELECT, INSERT ON audit_logs TO admin_service_role;
 GRANT SELECT, INSERT ON audit_log_telemetry TO admin_service_role;
+GRANT SELECT ON v_domain_audit_logs TO admin_service_role;
+GRANT SELECT ON audit_maintenance_runs TO admin_service_role;
 
--- Narrowly scoped maintenance role for retention truncation and Right-to-Erasure
-GRANT SELECT, UPDATE, DELETE ON audit_log_telemetry TO audit_maintenance_role;
+-- Narrowed column-level maintenance role: retention truncation & GDPR erasure only
+REVOKE ALL ON audit_log_telemetry FROM audit_maintenance_role;
+GRANT SELECT, DELETE ON audit_log_telemetry TO audit_maintenance_role;
+GRANT UPDATE (
+    actor_email,
+    ip_address,
+    user_agent,
+    previous_state_snapshot,
+    new_state_snapshot,
+    context_notes,
+    is_anonymized,
+    anonymized_at
+) ON audit_log_telemetry TO audit_maintenance_role;
+
+-- Append-only maintenance execution ledger
+GRANT SELECT, INSERT ON audit_maintenance_runs TO audit_maintenance_role;
 ```
-- `audit_maintenance_role` is a specialized database user used exclusively by the scheduled batch retention worker and the GDPR erasure processor.
-- Neither `app_user` nor `admin_service_role` has `UPDATE` or `DELETE` on `audit_log_telemetry`.
-- Because `audit_logs` is never updated, the immutable trigger `trg_audit_logs_immutable` is never violated. Immutability and privacy compliance co-exist without architectural contradiction.
+- `audit_maintenance_role` (`audit_maintenance_login`) holds zero `SELECT`/`INSERT`/`UPDATE`/`DELETE` privileges on `audit_logs`, `v_domain_audit_logs`, or `accounts`, and cannot modify `audit_log_telemetry.retention_expires_at` or `audit_log_id` (`42501`).
+- Neither `app_user`, `auth_service_role`, nor `admin_service_role` has `INSERT`/`UPDATE`/`DELETE` on `audit_log_telemetry` mutations or `audit_maintenance_runs` (`admin_service_role` holds strictly `SELECT` on `audit_maintenance_runs`).
+- Because `audit_logs` is untouched during anonymization and `audit_maintenance_runs` carries its own `BEFORE UPDATE OR DELETE` trigger (`trg_audit_maintenance_runs_immutable`), governance history and worker execution logs both remain append-only.
+
+#### 3. Remaining Scheduled Audit Remediation Work
+- **`TASK 02-B3-C2`:** Secondary purge/keyset batch indexes on `audit_log_telemetry` and chunked `migration_owner` (`DIRECT_URL`) backfill transitioning legacy persisted `+365d` `retention_expires_at` rows cleanly to `90` days without lock contention or premature deletions.
+- **`TASK 02-B3-D`:** Audit Maintenance Worker implementation (Redis lease + `pg_try_advisory_xact_lock` + `FOR UPDATE SKIP LOCKED` micro-batches, Stage 1 anonymization, Stage 2 purge, explicit GDPR erasure, `audit_maintenance_runs` persistence, backoff/bisection DLQ, and `E4-R1-R1` shutdown drain).
+- **`TASK 02-B3-E`:** End-to-end worker concurrency/retention/erasure chaos integration verification and operational runbook updates.
 
 ---
 

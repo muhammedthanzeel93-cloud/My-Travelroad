@@ -28,7 +28,7 @@ END;
 $$;
 
 -- ------------------------------------------------------------------------------
--- Test 2: Verify Schema Inventory (15 Tables and 2 Views)
+-- Test 2: Verify Schema Inventory (16 Tables and 2 Views)
 -- ------------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -49,7 +49,8 @@ DECLARE
         'verification_records',
         'saved_destinations',
         'audit_logs',
-        'audit_log_telemetry'
+        'audit_log_telemetry',
+        'audit_maintenance_runs'
     ];
     v_expected_views TEXT[] := ARRAY[
         'v_public_destination_locations',
@@ -77,7 +78,7 @@ BEGIN
         RAISE EXCEPTION 'TEST 2 FAILED: Missing views: %', v_missing_views;
     END IF;
 
-    RAISE NOTICE 'Test 2 PASSED: All 15 core tables and 2 secure views exist.';
+    RAISE NOTICE 'Test 2 PASSED: All 16 core tables and 2 secure views exist.';
 END;
 $$;
 
@@ -736,11 +737,12 @@ BEGIN
               'destination_categories', 'destinations', 'destination_secondary_categories',
               'destination_locations', 'destination_media', 'destination_opening_hours',
               'destination_verifications', 'verification_evidence', 'verification_records',
-              'saved_destinations', 'audit_logs', 'audit_log_telemetry'
+              'saved_destinations', 'audit_logs', 'audit_log_telemetry',
+              'audit_maintenance_runs'
           )
           AND tableowner <> 'migration_owner'
     ) THEN
-        RAISE EXCEPTION 'TEST 16 FAILED: All 15 application tables must be owned exclusively by migration_owner!';
+        RAISE EXCEPTION 'TEST 16 FAILED: All 16 application tables must be owned exclusively by migration_owner!';
     END IF;
 
     IF EXISTS (
@@ -771,13 +773,43 @@ BEGIN
               'trg_protect_system_account',
               'trg_prevent_system_account_child_records',
               'trg_reject_system_type_with_children',
-              'trg_prevent_audit_log_mutation'
+              'trg_prevent_audit_log_mutation',
+              'trg_prevent_audit_maintenance_runs_mutation'
           )
           AND pg_get_function_identity_arguments(p.oid) = ''
           AND owner_r.rolname <> 'migration_owner'
     ) THEN
-        RAISE EXCEPTION 'TEST 16 FAILED: All 4 application trigger functions must be owned exclusively by migration_owner!';
+        RAISE EXCEPTION 'TEST 16 FAILED: All 5 application trigger functions must be owned exclusively by migration_owner!';
     END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_trigger tg
+        JOIN pg_class c ON c.oid = tg.tgrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relname = 'audit_maintenance_runs'
+          AND tg.tgname = 'trg_audit_maintenance_runs_immutable'
+          AND NOT tg.tgisinternal
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: Trigger trg_audit_maintenance_runs_immutable missing on public.audit_maintenance_runs!';
+    END IF;
+
+    BEGIN
+        DELETE FROM public.audit_maintenance_runs WHERE false;
+        RAISE EXCEPTION 'TEST 16 FAILED: Statement-level DELETE unexpectedly bypassed trg_audit_maintenance_runs_immutable!';
+    EXCEPTION
+        WHEN raise_exception THEN
+            NULL;
+    END;
+
+    BEGIN
+        UPDATE public.audit_maintenance_runs SET execution_status = 'failed' WHERE false;
+        RAISE EXCEPTION 'TEST 16 FAILED: Statement-level UPDATE unexpectedly bypassed trg_audit_maintenance_runs_immutable!';
+    EXCEPTION
+        WHEN raise_exception THEN
+            NULL;
+    END;
 
     IF EXISTS (
         SELECT 1 FROM pg_namespace n
@@ -840,7 +872,24 @@ BEGIN
         IF has_function_privilege(v_other, 'public.trg_prevent_system_account_child_records()', 'EXECUTE') THEN
             RAISE EXCEPTION 'TEST 16 FAILED: EXECUTE on trg_prevent_system_account_child_records() must be revoked from runtime role "%"!', v_other;
         END IF;
+        IF has_function_privilege(v_other, 'public.trg_prevent_audit_maintenance_runs_mutation()', 'EXECUTE') THEN
+            RAISE EXCEPTION 'TEST 16 FAILED: EXECUTE on trg_prevent_audit_maintenance_runs_mutation() must be revoked from runtime role "%"!', v_other;
+        END IF;
     END LOOP;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS acl
+        WHERE n.nspname = 'public'
+          AND p.proname = 'trg_prevent_audit_maintenance_runs_mutation'
+          AND pg_catalog.pg_get_function_identity_arguments(p.oid) = ''
+          AND acl.grantee = 0::oid
+          AND acl.privilege_type = 'EXECUTE'
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: EXECUTE on trg_prevent_audit_maintenance_runs_mutation() must be revoked from PUBLIC!';
+    END IF;
 
     RAISE NOTICE 'Test 16 PASSED: View redaction, 9-role LOGIN/NOLOGIN inventory, memberships, ownership, and trigger hardening verified.';
 END;
@@ -885,21 +934,48 @@ BEGIN
        OR has_table_privilege('admin_service_login', 'audit_log_telemetry', 'UPDATE')
        OR has_table_privilege('admin_service_login', 'audit_log_telemetry', 'DELETE')
        OR NOT has_table_privilege('admin_service_login', 'destination_locations', 'SELECT')
-       OR NOT has_table_privilege('admin_service_login', 'audit_logs', 'INSERT') THEN
+       OR NOT has_table_privilege('admin_service_login', 'audit_logs', 'INSERT')
+       OR NOT has_table_privilege('admin_service_login', 'audit_maintenance_runs', 'SELECT')
+       OR has_table_privilege('admin_service_login', 'audit_maintenance_runs', 'INSERT')
+       OR has_table_privilege('admin_service_login', 'audit_maintenance_runs', 'UPDATE')
+       OR has_table_privilege('admin_service_login', 'audit_maintenance_runs', 'DELETE') THEN
         RAISE EXCEPTION 'TEST 17A FAILED: admin_service_role/admin_service_login credential or audit catalog boundary violated!';
     END IF;
 
-    IF has_table_privilege('audit_maintenance_login', 'audit_logs', 'UPDATE')
+    IF has_table_privilege('app_user_login', 'audit_maintenance_runs', 'SELECT')
+       OR has_table_privilege('app_user_login', 'audit_maintenance_runs', 'INSERT')
+       OR has_table_privilege('auth_service_login', 'audit_maintenance_runs', 'SELECT')
+       OR has_table_privilege('auth_service_login', 'audit_maintenance_runs', 'INSERT') THEN
+        RAISE EXCEPTION 'TEST 17A FAILED: app_user_login / auth_service_login must have ZERO privileges on audit_maintenance_runs!';
+    END IF;
+
+    IF has_table_privilege('audit_maintenance_login', 'audit_logs', 'SELECT')
+       OR has_table_privilege('audit_maintenance_login', 'audit_logs', 'INSERT')
+       OR has_table_privilege('audit_maintenance_login', 'audit_logs', 'UPDATE')
        OR has_table_privilege('audit_maintenance_login', 'audit_logs', 'DELETE')
-       OR NOT has_table_privilege('audit_maintenance_login', 'audit_logs', 'SELECT')
-       OR NOT has_table_privilege('audit_maintenance_login', 'audit_logs', 'INSERT')
+       OR has_table_privilege('audit_maintenance_login', 'v_domain_audit_logs', 'SELECT')
+       OR has_table_privilege('audit_maintenance_login', 'v_domain_audit_logs', 'INSERT')
+       OR has_table_privilege('audit_maintenance_login', 'v_domain_audit_logs', 'UPDATE')
+       OR has_table_privilege('audit_maintenance_login', 'v_domain_audit_logs', 'DELETE')
        OR has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'INSERT')
        OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'SELECT')
-       OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'UPDATE')
        OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'DELETE')
-       OR NOT has_table_privilege('audit_maintenance_login', 'v_domain_audit_logs', 'SELECT')
+       OR has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'retention_expires_at', 'UPDATE')
+       OR has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'audit_log_id', 'UPDATE')
+       OR NOT has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'actor_email', 'UPDATE')
+       OR NOT has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'ip_address', 'UPDATE')
+       OR NOT has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'user_agent', 'UPDATE')
+       OR NOT has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'previous_state_snapshot', 'UPDATE')
+       OR NOT has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'new_state_snapshot', 'UPDATE')
+       OR NOT has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'context_notes', 'UPDATE')
+       OR NOT has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'is_anonymized', 'UPDATE')
+       OR NOT has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'anonymized_at', 'UPDATE')
+       OR NOT has_table_privilege('audit_maintenance_login', 'audit_maintenance_runs', 'SELECT')
+       OR NOT has_table_privilege('audit_maintenance_login', 'audit_maintenance_runs', 'INSERT')
+       OR has_table_privilege('audit_maintenance_login', 'audit_maintenance_runs', 'UPDATE')
+       OR has_table_privilege('audit_maintenance_login', 'audit_maintenance_runs', 'DELETE')
        OR has_table_privilege('audit_maintenance_login', 'v_public_destination_locations', 'SELECT') THEN
-        RAISE EXCEPTION 'TEST 17A FAILED: audit_maintenance_role/audit_maintenance_login audit catalog boundary violated!';
+        RAISE EXCEPTION 'TEST 17A FAILED: audit_maintenance_role/audit_maintenance_login hardened audit catalog boundary violated!';
     END IF;
 
     FOR v_rel IN
@@ -948,6 +1024,7 @@ BEGIN
         'accounts',
         'audit_logs',
         'audit_log_telemetry',
+        'audit_maintenance_runs',
         'v_domain_audit_logs'
     ] LOOP
         IF NOT EXISTS (

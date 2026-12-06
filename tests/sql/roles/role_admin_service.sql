@@ -50,6 +50,48 @@ BEGIN
         RAISE EXCEPTION 'ROLE CHECK FAILED: admin_service_login could not query inserted record from v_domain_audit_logs!';
     END IF;
 
+    SELECT COUNT(*) INTO v_cnt
+    FROM public.audit_maintenance_runs
+    WHERE id = '11111111-1111-4111-8111-111111111104'::uuid;
+
+    IF v_cnt <> 1 THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED: admin_service_login could not SELECT maintenance run record from public.audit_maintenance_runs!';
+    END IF;
+
+    v_denied := FALSE;
+    BEGIN
+        INSERT INTO public.audit_maintenance_runs (
+            event_type, execution_status, worker_instance_id, started_at
+        ) VALUES (
+            'audit.maintenance_heartbeat', 'succeeded', 'unauth-admin-writer', CURRENT_TIMESTAMP
+        );
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED: admin_service_login unexpectedly holds INSERT privilege on public.audit_maintenance_runs!';
+    END IF;
+
+    v_denied := FALSE;
+    BEGIN
+        EXECUTE 'UPDATE public.audit_maintenance_runs SET execution_status = ''failed'' WHERE false';
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED: admin_service_login unexpectedly holds UPDATE privilege on public.audit_maintenance_runs!';
+    END IF;
+
+    v_denied := FALSE;
+    BEGIN
+        EXECUTE 'DELETE FROM public.audit_maintenance_runs WHERE false';
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED: admin_service_login unexpectedly holds DELETE privilege on public.audit_maintenance_runs!';
+    END IF;
+
     v_denied := FALSE;
     BEGIN
         EXECUTE 'SELECT password_hash FROM public.account_security_credentials LIMIT 1';

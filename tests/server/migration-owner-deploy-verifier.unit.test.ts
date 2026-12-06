@@ -11,6 +11,7 @@ import {
   deriveVerifyDatabaseName,
   FORBIDDEN_SUPERUSER_MIGRATION_NAME,
   FORWARD_PROBE_MIGRATION_NAME,
+  listCommittedMigrations,
   parseMigrationVerifyPhase,
   parseServerIdentityRecord,
   runBootstrapMigrationSequence,
@@ -437,6 +438,9 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
         fs.mkdirSync(futureDir, { recursive: true });
         fs.writeFileSync(path.join(futureDir, "migration.sql"), "CREATE TABLE public.future_t (id INT);\n");
 
+        const tempCommitted = listCommittedMigrations(tempRepo);
+        const tempClassified = classifyCommittedMigrations(tempCommitted);
+
         const env = buildValidEnv({
           PATH: process.env.PATH,
           JWT_SECRET: "should-not-leak",
@@ -471,7 +475,11 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
             if (label.includes("Stage 3 committed repository prisma migrate deploy")) {
               return {
                 status: 0,
-                stdout: `Datasource "db": PostgreSQL database "mytravelroad_test"\nApplying migration \`${futureName}\`\nAll migrations have been successfully applied.`,
+                stdout: [
+                  'Datasource "db": PostgreSQL database "mytravelroad_test"',
+                  ...tempClassified.postBootstrapMigrations.map((m) => `Applying migration \`${m}\``),
+                  "All migrations have been successfully applied.",
+                ].join("\n"),
                 stderr: "",
               };
             }
@@ -514,7 +522,7 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
               return { status: 0, stdout: "__PRE_STAGE3_COUNT__:6\n", stderr: "" };
             }
             if (label.includes("Verify Stage 3 migration ledger")) {
-              return { status: 0, stdout: "__STAGE3_COUNT__:7\n", stderr: "" };
+              return { status: 0, stdout: `__STAGE3_COUNT__:${tempCommitted.length}\n`, stderr: "" };
             }
             if (label.includes("Inspect live postgres superuser identity")) {
               return {
@@ -545,7 +553,7 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
               };
             }
             if (label.includes("remains uncontaminated")) {
-              return { status: 0, stdout: "__FINAL_COUNT__:7\n", stderr: "" };
+              return { status: 0, stdout: `__FINAL_COUNT__:${tempCommitted.length}\n`, stderr: "" };
             }
             return { status: 0, stdout: "", stderr: "" };
           },
@@ -556,8 +564,8 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
           phase: "verify",
           baseDatabaseName: "mytravelroad_test",
           verifyDatabaseName: "mytravelroad_mig_verify_test",
-          committedMigrationCount: 7,
-          postBootstrapMigrationCount: 1,
+          committedMigrationCount: tempCommitted.length,
+          postBootstrapMigrationCount: tempClassified.postBootstrapMigrations.length,
           forwardMigrationName: FORWARD_PROBE_MIGRATION_NAME,
           appliedSessionUser: "migration_owner",
         });
@@ -588,6 +596,9 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
 
     it("fails closed if PostgreSQL reports superuser session on migration URL or forbidden CREATE ROLE succeeds", async () => {
       const env = buildValidEnv({ PATH: process.env.PATH });
+      const committedMigrations = listCommittedMigrations(REPO_ROOT);
+      const classified = classifyCommittedMigrations(committedMigrations);
+      const totalCommitted = committedMigrations.length;
 
       await expect(
         runMigrationOwnerDeploymentVerification({
@@ -611,6 +622,16 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
           sleep: async () => {},
           log: () => {},
           execPrisma: (_inv, _cwd, label) => {
+            if (label.includes("Stage 3 committed repository prisma migrate deploy")) {
+              return {
+                status: 0,
+                stdout: [
+                  'Datasource "db": PostgreSQL database "mytravelroad_test"',
+                  ...classified.postBootstrapMigrations.map((m) => `Applying migration \`${m}\``),
+                ].join("\n"),
+                stderr: "",
+              };
+            }
             if (label.includes("Negative runtime app_user_login")) {
               return { status: 1, stdout: "", stderr: "42501 permission denied" };
             }
@@ -634,7 +655,7 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
               return { status: 0, stdout: "__PRE_STAGE3_COUNT__:6\n", stderr: "" };
             }
             if (label.includes("Verify Stage 3 migration ledger")) {
-              return { status: 0, stdout: "__STAGE3_COUNT__:6\n", stderr: "" };
+              return { status: 0, stdout: `__STAGE3_COUNT__:${totalCommitted}\n`, stderr: "" };
             }
             if (label.includes("postgres superuser")) {
               return {
@@ -665,7 +686,7 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
               };
             }
             if (label.includes("remains uncontaminated")) {
-              return { status: 0, stdout: "__FINAL_COUNT__:6\n", stderr: "" };
+              return { status: 0, stdout: `__FINAL_COUNT__:${totalCommitted}\n`, stderr: "" };
             }
             return { status: 0, stdout: "", stderr: "" };
           },
@@ -698,6 +719,9 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
 
     it("always drops disposable clone DB and deletes temp workspace even when forward deploy fails", async () => {
       const env = buildValidEnv({ PATH: process.env.PATH, TEST_APP_DATABASE_URL: undefined });
+      const committedMigrations = listCommittedMigrations(REPO_ROOT);
+      const classified = classifyCommittedMigrations(committedMigrations);
+      const totalCommitted = committedMigrations.length;
       const labels: string[] = [];
       let capturedTempDir = "";
 
@@ -711,6 +735,16 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
             const schemaIdx = inv.args.indexOf("--schema");
             if (schemaIdx !== -1) {
               capturedTempDir = path.dirname(inv.args[schemaIdx + 1]);
+            }
+            if (label.includes("Stage 3 committed repository prisma migrate deploy")) {
+              return {
+                status: 0,
+                stdout: [
+                  'Datasource "db": PostgreSQL database "mytravelroad_test"',
+                  ...classified.postBootstrapMigrations.map((m) => `Applying migration \`${m}\``),
+                ].join("\n"),
+                stderr: "",
+              };
             }
             if (label.includes("Stage 4 forward")) {
               return { status: 1, stdout: "", stderr: "P3018 simulated failure" };
@@ -726,7 +760,7 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
               return { status: 0, stdout: "__PRE_STAGE3_COUNT__:6\n", stderr: "" };
             }
             if (label.includes("Verify Stage 3 migration ledger")) {
-              return { status: 0, stdout: "__STAGE3_COUNT__:6\n", stderr: "" };
+              return { status: 0, stdout: `__STAGE3_COUNT__:${totalCommitted}\n`, stderr: "" };
             }
             if (label.includes("postgres superuser")) {
               return {
@@ -741,7 +775,7 @@ describe("Migration-owner Prisma deploy verifier (fail-closed isolation)", () =>
               return { status: 0, stdout: "__ACTIVE__:0\n", stderr: "" };
             }
             if (label.includes("remains uncontaminated")) {
-              return { status: 0, stdout: "__FINAL_COUNT__:6\n", stderr: "" };
+              return { status: 0, stdout: `__FINAL_COUNT__:${totalCommitted}\n`, stderr: "" };
             }
             return { status: 0, stdout: "", stderr: "" };
           },

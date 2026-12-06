@@ -576,3 +576,37 @@ Verified for both **TASK 02-B3-A** and **TASK 02-B3-A-R1**:
 3. **No backfill or data mutation** was executed, and **no hosted PostgreSQL or Redis instances** were accessed, queried, or modified.
 4. **No application source code (`src/**`), worker code, tests (`tests/**`), production configs, or `.env` secrets** were modified or exposed.
 5. **Only [`docs/audits/TASK-02-B3-A-audit-maintenance-worker-architecture-audit.md`](./TASK-02-B3-A-audit-maintenance-worker-architecture-audit.md)** was modified on branch `feat/task-12-destination-verification` (building on parent commit `c704a0f2f25894e8a5adc0abfb72716cdd4e626e`), leaving `main` untouched.
+
+---
+
+## 14. Post-Audit Hardening Implementation Record (`TASK 02-B3-C1`)
+
+> [!NOTE]
+> Sections 1–13 preserve the historical pre-implementation `TASK 02-B3-A` + `R1` audit record. This addendum records the schema and PostgreSQL privilege remediations implemented in **`TASK 02-B3-C1`** (`20261206000007_phase7_audit_ledger_hardening`, deployed strictly as `migration_owner`).
+
+### 14.1 Why Direct `audit_logs` Access Was Revoked
+- `audit_logs` is the platform's authoritative governance & security ledger (`actor_account_id`, `actor_role`, domain `action`). Leaving `INSERT ON public.audit_logs` on `audit_maintenance_role` allowed a compromised worker credential to inject permanently immutable (`trg_audit_logs_immutable`) events attributed to root account `...0001` (`super_admin`) or harvested human administrator UUIDs.
+- Furthermore, leaving `SELECT ON public.audit_logs` and `SELECT ON public.v_domain_audit_logs` on `audit_maintenance_role` exposed administrator UUIDs and operational governance timelines despite Stage 1 anonymization and Stage 2 deletion operating solely on `public.audit_log_telemetry`.
+- `TASK 02-B3-C1` therefore revokes **ALL** privileges (`SELECT, INSERT, UPDATE, DELETE`) on `public.audit_logs` and `public.v_domain_audit_logs` from `audit_maintenance_role` and `audit_maintenance_login` (`SQLSTATE 42501`).
+
+### 14.2 Purpose, Distinction & Immutability of `public.audit_maintenance_runs`
+- **Operational Worker Ledger vs. Domain Governance Ledger:** `public.audit_logs` + `public.audit_log_telemetry` remain strictly for **authoritative API/admin governance events** (`admin_service_role`), whereas `public.audit_maintenance_runs` isolates **background maintenance execution telemetry** (`audit.telemetry_anonymize_batch`, `audit.telemetry_purge_batch`, `audit.telemetry_erasure_batch`, `audit.maintenance_cycle`, `audit.maintenance_heartbeat`). `audit_maintenance_runs` contains zero `actor_account_id`, `actor_role`, or `accounts` foreign keys.
+- **Immutability & Structure Guarantees:**
+  - Owned by non-superuser `migration_owner`.
+  - Statement-level trigger `trg_audit_maintenance_runs_immutable` (`BEFORE UPDATE OR DELETE`, calling `trg_prevent_audit_maintenance_runs_mutation()` with `EXECUTE` revoked from `PUBLIC` and runtime roles) enforces strict append-only immutability.
+  - CHECK constraints enforce bounded `event_type` and `execution_status` allowlists, non-empty `worker_instance_id`, chronological `completed_at >= started_at`, non-negative counts, and JSON-object `operational_metadata` `<= 8192` bytes.
+
+### 14.3 Hardened Before / After Privilege Matrix (`audit_maintenance_role` / `audit_maintenance_login`)
+
+| Relation / Object | Before (`000004`–`000006`) | After (`000007` — `TASK 02-B3-C1`) |
+|---|---|---|
+| `public.audit_logs` | `SELECT, INSERT` (`UPDATE`/`DELETE` denied) | **DENIED (`ALL` revoked — `42501`)** |
+| `public.v_domain_audit_logs` | `SELECT` | **DENIED (`ALL` revoked — `42501`)** |
+| `public.audit_log_telemetry` | `SELECT`, table-wide `UPDATE`, `DELETE` | `SELECT`, `DELETE`, and **column-level `UPDATE` exclusively on** `(actor_email, ip_address, user_agent, previous_state_snapshot, new_state_snapshot, context_notes, is_anonymized, anonymized_at)` (`retention_expires_at`, `audit_log_id`, and `INSERT` denied `42501`) |
+| `public.audit_maintenance_runs` | *(did not exist)* | **`SELECT, INSERT`** for `audit_maintenance_role`; **`SELECT` only** for `admin_service_role`; **`UPDATE`/`DELETE` denied (`42501` + trigger)**; **NONE** for `PUBLIC`, `app_user`, `auth_service_role` |
+| `public.accounts` & domain tables | **DENIED (`42501`)** | **DENIED (`42501`)** |
+
+### 14.4 Remaining Follow-Up Work (`TASK 02-B3-C2`, `D`, `E`)
+- **`TASK 02-B3-C2` (Indexes & Legacy Retention Backfill):** Add composite Stage 1 batch keyset index `(retention_expires_at, audit_log_id) WHERE is_anonymized = FALSE` and Stage 2 anonymized-purge partial index `(anonymized_at, audit_log_id) WHERE is_anonymized = TRUE AND anonymized_at IS NOT NULL`, plus execute chunked, shrink-only `migration_owner` backfill (`LEAST(alt.retention_expires_at, al."timestamp" + INTERVAL '90 days')`) after dry-run & backup checks without triggering premature deletion.
+- **`TASK 02-B3-D` (Worker Implementation & Locking):** Implement out-of-band worker lifecycle inheriting `E4-R1-R1` log isolation, Redis lease + PgBouncer-safe `pg_try_advisory_xact_lock` + `FOR UPDATE SKIP LOCKED`, bounded micro-batch anonymization/purge/erasure, `audit_maintenance_runs` recording, and retry/bisection DLQ.
+- **`TASK 02-B3-E` (End-to-End Integration & Runbook):** Full multi-role PG + Redis worker integration/chaos tests (concurrency, idempotency, cohorts, poison bisection, redaction, graceful shutdown) and operations runbook finalization.

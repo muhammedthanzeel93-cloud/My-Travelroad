@@ -30,7 +30,9 @@ export const CANONICAL_TEST_ROLE_IDENTITIES = {
   admin: "admin_service_login",
 } as const;
 
-export type RuntimeRoleKey = keyof typeof CANONICAL_TEST_ROLE_IDENTITIES;
+export const AUDIT_TEST_ROLE_IDENTITY = "audit_maintenance_login" as const;
+
+export type RuntimeRoleKey = keyof typeof CANONICAL_TEST_ROLE_IDENTITIES | "audit";
 export type TrackedRoleKey = RuntimeRoleKey | "bootstrap";
 
 const SUPERUSER_USERNAMES = new Set([
@@ -143,10 +145,10 @@ export function resolveMultiRoleTestConfig(
     );
   }
 
-  const runtimeEntries: Record<RuntimeRoleKey, MultiRoleUrlEntry> = {} as Record<
-    RuntimeRoleKey,
+  const runtimeEntries: Record<
+    keyof typeof CANONICAL_TEST_ROLE_IDENTITIES,
     MultiRoleUrlEntry
-  >;
+  > = {} as Record<keyof typeof CANONICAL_TEST_ROLE_IDENTITIES, MultiRoleUrlEntry>;
 
   for (const spec of ROLE_URL_SPECS) {
     const rawUrl = sourceEnv[spec.envVar]?.trim();
@@ -206,7 +208,7 @@ export function resolveMultiRoleTestConfig(
       );
     }
 
-    runtimeEntries[spec.key] = {
+    runtimeEntries[spec.key as keyof typeof CANONICAL_TEST_ROLE_IDENTITIES] = {
       key: spec.key,
       envVar: spec.envVar,
       url: rawUrl,
@@ -224,6 +226,98 @@ export function resolveMultiRoleTestConfig(
       config: bootstrapConfig,
     },
     ...runtimeEntries,
+  };
+}
+
+/**
+ * Resolves and strictly validates TEST_AUDIT_DATABASE_URL against TEST_DATABASE_URL without
+ * silently falling back to DATABASE_URL or runtime web pools.
+ */
+export function resolveAuditTestConfig(
+  sourceEnv: TestEnvMap = process.env
+): MultiRoleUrlEntry {
+  const bootstrapUrl = sourceEnv.TEST_DATABASE_URL?.trim();
+  if (!bootstrapUrl) {
+    throw new Error(
+      "TEST DATABASE SAFETY ERROR: TEST_DATABASE_URL is required before initializing TEST_AUDIT_DATABASE_URL."
+    );
+  }
+
+  const safetyContext = {
+    allowDestructiveDbTests: sourceEnv.ALLOW_DESTRUCTIVE_DB_TESTS,
+    nodeEnv: sourceEnv.NODE_ENV,
+    testAllowedDbHosts: sourceEnv.TEST_ALLOWED_DB_HOSTS,
+  };
+
+  const bootstrapConfig = parseDatabaseConfig(bootstrapUrl);
+  assertTestDatabaseSafety(bootstrapConfig.database, bootstrapConfig.host, {
+    ...safetyContext,
+    testDatabaseUrl: bootstrapUrl,
+  });
+
+  const rawUrl = sourceEnv.TEST_AUDIT_DATABASE_URL?.trim();
+  if (!rawUrl) {
+    throw new Error(
+      `MULTI-ROLE TEST CONFIG ERROR: TEST_AUDIT_DATABASE_URL is required for ${AUDIT_TEST_ROLE_IDENTITY}. Silent fallback to DATABASE_URL or TEST_DATABASE_URL is strictly forbidden.`
+    );
+  }
+
+  const parsedConfig = parseDatabaseConfig(rawUrl);
+  assertTestDatabaseSafety(parsedConfig.database, parsedConfig.host, {
+    ...safetyContext,
+    testDatabaseUrl: rawUrl,
+  });
+
+  const parsed = new URL(rawUrl);
+  const username = extractNormalizedUsername(parsed);
+  const lowerUsername = username.toLowerCase();
+
+  if (!username) {
+    throw new Error(
+      `MULTI-ROLE TEST CONFIG ERROR: TEST_AUDIT_DATABASE_URL must specify an explicit PostgreSQL login username (${AUDIT_TEST_ROLE_IDENTITY}).`
+    );
+  }
+
+  if (SUPERUSER_USERNAMES.has(lowerUsername)) {
+    throw new Error(
+      `MULTI-ROLE TEST CONFIG ERROR: TEST_AUDIT_DATABASE_URL must not use a PostgreSQL superuser role; expected '${AUDIT_TEST_ROLE_IDENTITY}'.`
+    );
+  }
+
+  if (lowerUsername === "migration_owner") {
+    throw new Error(
+      `MULTI-ROLE TEST CONFIG ERROR: TEST_AUDIT_DATABASE_URL must not use 'migration_owner' for runtime integration traffic; expected '${AUDIT_TEST_ROLE_IDENTITY}'.`
+    );
+  }
+
+  if (NOLOGIN_GROUP_USERNAMES.has(lowerUsername)) {
+    throw new Error(
+      `MULTI-ROLE TEST CONFIG ERROR: TEST_AUDIT_DATABASE_URL must not authenticate as a NOLOGIN group role; expected '${AUDIT_TEST_ROLE_IDENTITY}'.`
+    );
+  }
+
+  if (username !== AUDIT_TEST_ROLE_IDENTITY) {
+    throw new Error(
+      `MULTI-ROLE TEST CONFIG ERROR: TEST_AUDIT_DATABASE_URL expected PostgreSQL username '${AUDIT_TEST_ROLE_IDENTITY}', received mismatched identity '${username}'.`
+    );
+  }
+
+  if (
+    parsedConfig.database !== bootstrapConfig.database ||
+    parsedConfig.host.toLowerCase() !== bootstrapConfig.host.toLowerCase() ||
+    parsedConfig.port !== bootstrapConfig.port
+  ) {
+    throw new Error(
+      "MULTI-ROLE TEST CONFIG ERROR: TEST_AUDIT_DATABASE_URL must target the same isolated test database/host/port as TEST_DATABASE_URL."
+    );
+  }
+
+  return {
+    key: "audit",
+    envVar: "TEST_AUDIT_DATABASE_URL",
+    url: rawUrl,
+    username,
+    config: parsedConfig,
   };
 }
 
@@ -407,6 +501,39 @@ export async function createMultiRoleTestClients(
     await disconnectMultiRoleTestClients(clients);
     const safeMsg = sanitizeUrlSecrets(err instanceof Error ? err.message : String(err));
     throw new Error(`MULTI-ROLE PG TEST INITIALIZATION FAILED: ${safeMsg}`);
+  }
+}
+
+export async function createAuditMaintenanceTestClient(
+  sourceEnv: TestEnvMap = process.env
+): Promise<{ audit: PrismaClient; config: MultiRoleUrlEntry }> {
+  const entry = resolveAuditTestConfig(sourceEnv);
+  const reachable = await isPortReachable(entry.config.port, entry.config.host, 1500);
+  if (!reachable) {
+    throw new Error(
+      `POSTGRESQL CONNECTION ERROR: Cannot reach PostgreSQL at ${entry.config.host}:${entry.config.port}.`
+    );
+  }
+
+  const audit = new PrismaClient({
+    datasources: { db: { url: entry.url } },
+    log: PRISMA_LOG_CONFIG,
+  });
+
+  try {
+    await audit.$connect();
+    await verifyClientPostgresIdentity(
+      audit,
+      AUDIT_TEST_ROLE_IDENTITY,
+      "testAuditPrisma",
+      defaultRoleIdentityExecutor,
+      "audit"
+    );
+    return { audit, config: entry };
+  } catch (err) {
+    await audit.$disconnect().catch(() => {});
+    const safeMsg = sanitizeUrlSecrets(err instanceof Error ? err.message : String(err));
+    throw new Error(`AUDIT ROLE PG TEST INITIALIZATION FAILED: ${safeMsg}`);
   }
 }
 

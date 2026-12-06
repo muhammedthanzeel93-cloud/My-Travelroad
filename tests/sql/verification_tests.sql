@@ -236,15 +236,17 @@ BEGIN
     END;
     EXECUTE 'RESET ROLE';
 
-    -- 4. audit_maintenance_login: telemetry retention lifecycle & sweep audit succeed; telemetry INSERT, accounts, audit_logs mutation & DDL denied
+    -- 4. audit_maintenance_login: telemetry retention lifecycle & audit_maintenance_runs succeed;
+    --    audit_logs read/insert/mutation, v_domain_audit_logs read, retention_expires_at update, accounts & DDL denied
     EXECUTE 'SET LOCAL ROLE audit_maintenance_login';
     BEGIN
-        SELECT COUNT(*) INTO v_cnt FROM public.v_domain_audit_logs WHERE id = v_log_id;
-        IF v_cnt <> 1 THEN
-            RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login could not query v_domain_audit_logs!';
-        END IF;
-
-        UPDATE public.audit_log_telemetry SET is_anonymized = TRUE, actor_email = NULL WHERE audit_log_id = v_log_id;
+        UPDATE public.audit_log_telemetry
+        SET is_anonymized = TRUE,
+            actor_email = NULL,
+            ip_address = NULL,
+            user_agent = NULL,
+            anonymized_at = CURRENT_TIMESTAMP
+        WHERE audit_log_id = v_log_id;
         GET DIAGNOSTICS v_row_cnt = ROW_COUNT;
         IF v_row_cnt <> 1 THEN
             RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login anonymized % telemetry rows instead of 1!', v_row_cnt;
@@ -256,8 +258,52 @@ BEGIN
             RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login deleted % telemetry rows instead of 1!', v_row_cnt;
         END IF;
 
-        INSERT INTO public.audit_logs (id, actor_account_id, actor_role, action, entity_type, entity_id)
-        VALUES (v_sweep_log_id, '00000000-0000-4000-8000-000000000001'::uuid, 'super_admin', 'R5_RETENTION_CHECK', 'telemetry', v_sweep_log_id::text);
+        INSERT INTO public.audit_maintenance_runs (
+            id, event_type, execution_status, worker_instance_id, started_at, completed_at, batches_processed, rows_scanned, rows_anonymized, rows_purged
+        ) VALUES (
+            v_sweep_log_id, 'audit.telemetry_anonymize_batch', 'succeeded', 'test17b-worker', CURRENT_TIMESTAMP - INTERVAL '1 second', CURRENT_TIMESTAMP, 1, 1, 1, 1
+        );
+
+        v_denied := FALSE;
+        BEGIN
+            INSERT INTO public.audit_logs (id, actor_account_id, actor_role, action, entity_type, entity_id)
+            VALUES (v_sweep_log_id, '00000000-0000-4000-8000-000000000001'::uuid, 'super_admin', 'R5_RETENTION_CHECK', 'telemetry', v_sweep_log_id::text);
+        EXCEPTION WHEN insufficient_privilege THEN
+            v_denied := TRUE;
+        END;
+        IF NOT v_denied THEN
+            RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login unexpectedly holds INSERT on audit_logs!';
+        END IF;
+
+        v_denied := FALSE;
+        BEGIN
+            EXECUTE 'SELECT 1 FROM public.v_domain_audit_logs LIMIT 1';
+        EXCEPTION WHEN insufficient_privilege THEN
+            v_denied := TRUE;
+        END;
+        IF NOT v_denied THEN
+            RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login unexpectedly holds SELECT on v_domain_audit_logs!';
+        END IF;
+
+        v_denied := FALSE;
+        BEGIN
+            EXECUTE 'UPDATE public.audit_log_telemetry SET retention_expires_at = CURRENT_TIMESTAMP WHERE false';
+        EXCEPTION WHEN insufficient_privilege THEN
+            v_denied := TRUE;
+        END;
+        IF NOT v_denied THEN
+            RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login unexpectedly modified retention_expires_at!';
+        END IF;
+
+        v_denied := FALSE;
+        BEGIN
+            EXECUTE 'DELETE FROM public.audit_maintenance_runs WHERE false';
+        EXCEPTION WHEN insufficient_privilege THEN
+            v_denied := TRUE;
+        END;
+        IF NOT v_denied THEN
+            RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login holds DELETE on audit_maintenance_runs!';
+        END IF;
 
         v_denied := FALSE;
         BEGIN
