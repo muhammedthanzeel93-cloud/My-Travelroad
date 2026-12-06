@@ -828,7 +828,8 @@ CREATE TABLE audit_log_telemetry (
         REFERENCES audit_logs(id) ON DELETE CASCADE ON UPDATE CASCADE
 );
 
-CREATE INDEX idx_telemetry_expiry ON audit_log_telemetry (retention_expires_at) WHERE is_anonymized = FALSE;
+CREATE INDEX idx_telemetry_expiry_batch ON audit_log_telemetry (retention_expires_at, audit_log_id) WHERE is_anonymized = FALSE;
+CREATE INDEX idx_telemetry_anonymized_purge ON audit_log_telemetry (anonymized_at, audit_log_id) WHERE is_anonymized = TRUE AND anonymized_at IS NOT NULL;
 CREATE INDEX idx_telemetry_actor_email ON audit_log_telemetry (actor_email) WHERE actor_email IS NOT NULL;
 ```
 
@@ -1572,7 +1573,8 @@ Indexes accelerate lookups but incur storage overhead and slow down insert/updat
 | `audit_logs` | `idx_audit_actor` | B-tree | `actor_account_id` | Auditor inspection of specific administrator activity. |
 | `audit_logs` | `idx_audit_entity` | B-tree (Composite) | `(entity_type, entity_id)` | History trail of changes to a specific destination or record. |
 | `audit_logs` | `idx_audit_timestamp` | B-tree | `timestamp DESC` | Reverse-chronological audit feed. |
-| `audit_log_telemetry` | `idx_telemetry_expiry` | B-tree (Partial) | `retention_expires_at WHERE is_anonymized = FALSE` | Fast batch identification of telemetry records eligible for 90-day truncation. |
+| `audit_log_telemetry` | `idx_telemetry_expiry_batch` | B-tree (Partial, Composite) | `(retention_expires_at, audit_log_id) WHERE is_anonymized = FALSE` | Replaced redundant `idx_telemetry_expiry`; deterministic Stage 1 keyset batch scanning without tie-sort overhead (`000009`). |
+| `audit_log_telemetry` | `idx_telemetry_anonymized_purge` | B-tree (Partial, Composite) | `(anonymized_at, audit_log_id) WHERE is_anonymized = TRUE AND anonymized_at IS NOT NULL` | Accelerates Stage 2 post-grace purge batch selection inside `purge_eligible_audit_log_telemetry(INTEGER)` (`000009`). |
 | `audit_log_telemetry` | `idx_telemetry_actor_email` | B-tree (Partial) | `actor_email WHERE actor_email IS NOT NULL` | Identification of historical actor emails for Right-to-Erasure sanitization. |
 
 ### 7.2 Indexes Explicitly Avoided at Stage A
@@ -1763,7 +1765,7 @@ GRANT SELECT, INSERT ON audit_maintenance_runs TO audit_maintenance_role;
 - Because `audit_logs` is untouched during anonymization and `audit_maintenance_runs` carries its own `BEFORE UPDATE OR DELETE` trigger (`trg_audit_maintenance_runs_immutable`), governance history and worker execution logs both remain append-only.
 
 #### 3. Remaining Scheduled Audit Remediation Work
-- **`TASK 02-B3-C2`:** Secondary purge/keyset batch indexes on `audit_log_telemetry` and chunked `migration_owner` (`DIRECT_URL`) backfill transitioning legacy persisted `+365d` `retention_expires_at` rows cleanly to `90` days without lock contention or premature deletions.
+- **`TASK 02-B3-C2` *(Completed for Indexes & Readiness — Backfill Unexecuted)*:** Replaced redundant `idx_telemetry_expiry` with `idx_telemetry_expiry_batch` and added `idx_telemetry_anonymized_purge` in `000009`; full dry-run SQL, anomaly checks, chunking (`<= 1,000`), and backup/rollback plan documented in [`TASK-02-B3-C2-telemetry-retention-backfill-readiness.md`](../audits/TASK-02-B3-C2-telemetry-retention-backfill-readiness.md). Legacy `+365d`->`90d` data backfill and cutover-floor policy approval remain explicitly gated before execution.
 - **`TASK 02-B3-D`:** Audit Maintenance Worker implementation (Redis lease + `pg_try_advisory_xact_lock` + `FOR UPDATE SKIP LOCKED` micro-batches, Stage 1 anonymization, Stage 2 purge, explicit GDPR erasure, `audit_maintenance_runs` persistence, backoff/bisection DLQ, and `E4-R1-R1` shutdown drain).
 - **`TASK 02-B3-E`:** End-to-end worker concurrency/retention/erasure chaos integration verification and operational runbook updates.
 

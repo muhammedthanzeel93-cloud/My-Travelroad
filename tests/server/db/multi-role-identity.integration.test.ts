@@ -1431,4 +1431,204 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       `
     ).rejects.toThrow(/ck_audit_maint_runs_metadata_safe|ck_audit_maint_runs_metadata_object_bounded|23514|check constraint/i);
   });
+
+  it("13. verifies retention partial index definitions, non-redundancy, planner usability, and read-only dry-run cohort stratification (TASK 02-B3-C2)", async () => {
+    expect(auditClient).toBeDefined();
+    if (!auditClient) {
+      throw new Error("Expected TEST_AUDIT_DATABASE_URL client to be initialized.");
+    }
+
+    // 1. Inspect PostgreSQL catalog indexes on public.audit_log_telemetry
+    const telemetryIndexes = await clients.bootstrap.$queryRaw<
+      Array<{ indexname: string; indexdef: string }>
+    >`
+      SELECT indexname, indexdef
+      FROM pg_indexes
+      WHERE schemaname = 'public'
+        AND tablename = 'audit_log_telemetry'
+      ORDER BY indexname ASC
+    `;
+    const indexByName = new Map(telemetryIndexes.map((idx) => [idx.indexname, idx.indexdef]));
+
+    expect(indexByName.has("idx_telemetry_expiry")).toBe(false);
+    expect(indexByName.get("idx_telemetry_expiry_batch")).toMatch(
+      /\(retention_expires_at,\s*audit_log_id\).*WHERE\s+\(?\s*is_anonymized\s*=\s*false\s*\)?/i
+    );
+    expect(indexByName.get("idx_telemetry_anonymized_purge")).toMatch(
+      /\(anonymized_at,\s*audit_log_id\).*WHERE.*is_anonymized\s*=\s*true.*anonymized_at\s+IS\s+NOT\s+NULL/i
+    );
+    expect(indexByName.has("idx_telemetry_actor_email")).toBe(true);
+
+    // Confirm purge policy remains fail-closed
+    const policyRows = await clients.bootstrap.$queryRaw<
+      Array<{ purge_enabled: boolean; purge_grace_days: number | null }>
+    >`
+      SELECT purge_enabled, purge_grace_days
+      FROM public.audit_telemetry_purge_policy
+      WHERE id = 1
+    `;
+    expect(policyRows).toEqual([{ purge_enabled: false, purge_grace_days: null }]);
+
+    // 2. Verify PostgreSQL planner resolves both partial indexes for Stage 1 & Stage 2 batch queries
+    const stage1PlanText = await auditClient.$transaction(async (tx) => {
+      await tx.$executeRaw`SET LOCAL enable_seqscan = off`;
+      const planRows = await tx.$queryRaw<Array<Record<string, unknown>>>`
+        EXPLAIN (FORMAT TEXT)
+        SELECT audit_log_id
+        FROM public.audit_log_telemetry
+        WHERE is_anonymized = FALSE
+          AND retention_expires_at <= CURRENT_TIMESTAMP
+        ORDER BY retention_expires_at ASC, audit_log_id ASC
+        LIMIT 100
+      `;
+      return JSON.stringify(planRows);
+    });
+    expect(stage1PlanText).toContain("idx_telemetry_expiry_batch");
+
+    const stage2PlanText = await clients.bootstrap.$transaction(async (tx) => {
+      await tx.$executeRaw`SET LOCAL enable_seqscan = off`;
+      const planRows = await tx.$queryRaw<Array<Record<string, unknown>>>`
+        EXPLAIN (FORMAT TEXT)
+        SELECT audit_log_id
+        FROM public.audit_log_telemetry
+        WHERE is_anonymized = TRUE
+          AND anonymized_at IS NOT NULL
+          AND anonymized_at <= CURRENT_TIMESTAMP - INTERVAL '30 days'
+        ORDER BY anonymized_at ASC, audit_log_id ASC
+        LIMIT 100
+      `;
+      return JSON.stringify(planRows);
+    });
+    expect(stage2PlanText).toContain("idx_telemetry_anonymized_purge");
+
+    // 3. Read-only dry-run cohort stratification query over synthetic isolated cohorts (ZERO UPDATE/backfill)
+    const legacyFutureExpiryId = crypto.randomUUID();
+    const legacyAged90dId = crypto.randomUUID();
+    const shortCustomId = crypto.randomUUID();
+    const alreadyExpiredId = crypto.randomUUID();
+    const alreadyAnonymizedId = crypto.randomUUID();
+    const anomalousNullAnonAtId = crypto.randomUUID();
+
+    try {
+      const insertParent = async (id: string, daysAgo: number) => {
+        await clients.bootstrap.$executeRaw`
+          INSERT INTO public.audit_logs (
+            id, actor_account_id, actor_role, action, entity_type, entity_id, timestamp
+          ) VALUES (
+            ${id}::uuid,
+            '00000000-0000-4000-8000-000000000001'::uuid,
+            'super_admin',
+            'C2_DRYRUN_COHORT',
+            'telemetry',
+            ${id},
+            CURRENT_TIMESTAMP - (${daysAgo}::integer * INTERVAL '1 day')
+          )
+        `;
+      };
+
+      await insertParent(legacyFutureExpiryId, 10);
+      await insertParent(legacyAged90dId, 120);
+      await insertParent(shortCustomId, 10);
+      await insertParent(alreadyExpiredId, 100);
+      await insertParent(alreadyAnonymizedId, 110);
+      await insertParent(anomalousNullAnonAtId, 100);
+
+      await clients.bootstrap.$executeRaw`
+        INSERT INTO public.audit_log_telemetry (
+          audit_log_id, retention_expires_at, is_anonymized, anonymized_at
+        ) VALUES
+          (${legacyFutureExpiryId}::uuid, CURRENT_TIMESTAMP + INTERVAL '354 days', FALSE, NULL),
+          (${legacyAged90dId}::uuid, CURRENT_TIMESTAMP + INTERVAL '244 days', FALSE, NULL),
+          (${shortCustomId}::uuid, CURRENT_TIMESTAMP + INTERVAL '5 days', FALSE, NULL),
+          (${alreadyExpiredId}::uuid, CURRENT_TIMESTAMP - INTERVAL '15 days', FALSE, NULL),
+          (${alreadyAnonymizedId}::uuid, CURRENT_TIMESTAMP - INTERVAL '25 days', TRUE, CURRENT_TIMESTAMP - INTERVAL '2 days'),
+          (${anomalousNullAnonAtId}::uuid, CURRENT_TIMESTAMP - INTERVAL '15 days', TRUE, NULL)
+      `;
+
+      const dryRunRows = await clients.bootstrap.$queryRaw<
+        Array<{
+          total_rows: bigint;
+          null_expiry_rows: bigint;
+          already_anonymized_rows: bigint;
+          already_expired_unanonymized_rows: bigint;
+          differs_longer_than_90d_rows: bigint;
+          differs_shorter_than_90d_rows: bigint;
+          potentially_affected_backfill_rows: bigint;
+          would_become_immediately_stage1_eligible_rows: bigint;
+          anomalous_rows: bigint;
+        }>
+      >`
+        SELECT
+          COUNT(*) AS total_rows,
+          COUNT(*) FILTER (WHERE alt.retention_expires_at IS NULL) AS null_expiry_rows,
+          COUNT(*) FILTER (WHERE alt.is_anonymized = TRUE) AS already_anonymized_rows,
+          COUNT(*) FILTER (
+            WHERE alt.is_anonymized = FALSE
+              AND alt.retention_expires_at <= CURRENT_TIMESTAMP
+          ) AS already_expired_unanonymized_rows,
+          COUNT(*) FILTER (
+            WHERE alt.retention_expires_at IS NOT NULL
+              AND al."timestamp" IS NOT NULL
+              AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
+          ) AS differs_longer_than_90d_rows,
+          COUNT(*) FILTER (
+            WHERE alt.retention_expires_at IS NOT NULL
+              AND al."timestamp" IS NOT NULL
+              AND alt.retention_expires_at < (al."timestamp" + INTERVAL '90 days')
+          ) AS differs_shorter_than_90d_rows,
+          COUNT(*) FILTER (
+            WHERE alt.is_anonymized = FALSE
+              AND alt.retention_expires_at IS NOT NULL
+              AND al."timestamp" IS NOT NULL
+              AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
+          ) AS potentially_affected_backfill_rows,
+          COUNT(*) FILTER (
+            WHERE alt.is_anonymized = FALSE
+              AND alt.retention_expires_at IS NOT NULL
+              AND al."timestamp" IS NOT NULL
+              AND alt.retention_expires_at > (al."timestamp" + INTERVAL '90 days')
+              AND (al."timestamp" + INTERVAL '90 days') <= CURRENT_TIMESTAMP
+          ) AS would_become_immediately_stage1_eligible_rows,
+          COUNT(*) FILTER (
+            WHERE (alt.is_anonymized = TRUE AND alt.anonymized_at IS NULL)
+               OR (alt.retention_expires_at < al."timestamp")
+               OR (alt.retention_expires_at > al."timestamp" + INTERVAL '365 days')
+               OR (al."timestamp" > CURRENT_TIMESTAMP + INTERVAL '5 minutes')
+          ) AS anomalous_rows
+        FROM public.audit_log_telemetry alt
+        JOIN public.audit_logs al ON al.id = alt.audit_log_id
+        WHERE alt.audit_log_id IN (
+          ${legacyFutureExpiryId}::uuid,
+          ${legacyAged90dId}::uuid,
+          ${shortCustomId}::uuid,
+          ${alreadyExpiredId}::uuid,
+          ${alreadyAnonymizedId}::uuid,
+          ${anomalousNullAnonAtId}::uuid
+        )
+      `;
+
+      const report = dryRunRows[0];
+      expect(Number(report.total_rows)).toBe(6);
+      expect(Number(report.null_expiry_rows)).toBe(0);
+      expect(Number(report.already_anonymized_rows)).toBe(2);
+      expect(Number(report.already_expired_unanonymized_rows)).toBe(1);
+      expect(Number(report.differs_longer_than_90d_rows)).toBe(2);
+      expect(Number(report.differs_shorter_than_90d_rows)).toBe(4);
+      expect(Number(report.potentially_affected_backfill_rows)).toBe(2);
+      expect(Number(report.would_become_immediately_stage1_eligible_rows)).toBe(1);
+      expect(Number(report.anomalous_rows)).toBe(1);
+    } finally {
+      await clients.bootstrap.$executeRaw`
+        DELETE FROM public.audit_log_telemetry
+        WHERE audit_log_id IN (
+          ${legacyFutureExpiryId}::uuid,
+          ${legacyAged90dId}::uuid,
+          ${shortCustomId}::uuid,
+          ${alreadyExpiredId}::uuid,
+          ${alreadyAnonymizedId}::uuid,
+          ${anomalousNullAnonAtId}::uuid
+        )
+      `;
+    }
+  });
 });

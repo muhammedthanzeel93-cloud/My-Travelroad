@@ -117,6 +117,63 @@ END;
 $$;
 
 -- ------------------------------------------------------------------------------
+-- Test 3B: Verify Audit Telemetry Retention & Stage 2 Purge Partial Indexes
+-- ------------------------------------------------------------------------------
+DO $$
+DECLARE
+    v_batch_def TEXT;
+    v_purge_def TEXT;
+    v_email_def TEXT;
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM pg_indexes
+        WHERE schemaname = 'public'
+          AND tablename = 'audit_log_telemetry'
+          AND indexname = 'idx_telemetry_expiry'
+    ) THEN
+        RAISE EXCEPTION 'TEST 3B FAILED: Redundant prefix index idx_telemetry_expiry must not coexist with idx_telemetry_expiry_batch!';
+    END IF;
+
+    SELECT indexdef INTO v_batch_def
+    FROM pg_indexes
+    WHERE schemaname = 'public'
+      AND tablename = 'audit_log_telemetry'
+      AND indexname = 'idx_telemetry_expiry_batch';
+
+    IF v_batch_def IS NULL
+       OR v_batch_def !~ '\(retention_expires_at,\s*audit_log_id\)'
+       OR v_batch_def !~* 'WHERE\s+\(?\s*is_anonymized\s*=\s*false\s*\)?' THEN
+        RAISE EXCEPTION 'TEST 3B FAILED: idx_telemetry_expiry_batch missing or definition invalid: %', COALESCE(v_batch_def, '<NULL>');
+    END IF;
+
+    SELECT indexdef INTO v_purge_def
+    FROM pg_indexes
+    WHERE schemaname = 'public'
+      AND tablename = 'audit_log_telemetry'
+      AND indexname = 'idx_telemetry_anonymized_purge';
+
+    IF v_purge_def IS NULL
+       OR v_purge_def !~ '\(anonymized_at,\s*audit_log_id\)'
+       OR v_purge_def !~* 'is_anonymized\s*=\s*true'
+       OR v_purge_def !~* 'anonymized_at\s+IS\s+NOT\s+NULL' THEN
+        RAISE EXCEPTION 'TEST 3B FAILED: idx_telemetry_anonymized_purge missing or definition invalid: %', COALESCE(v_purge_def, '<NULL>');
+    END IF;
+
+    SELECT indexdef INTO v_email_def
+    FROM pg_indexes
+    WHERE schemaname = 'public'
+      AND tablename = 'audit_log_telemetry'
+      AND indexname = 'idx_telemetry_actor_email';
+
+    IF v_email_def IS NULL THEN
+        RAISE EXCEPTION 'TEST 3B FAILED: idx_telemetry_actor_email missing on public.audit_log_telemetry!';
+    END IF;
+
+    RAISE NOTICE 'Test 3B PASSED: Telemetry partial indexes verified (idx_telemetry_expiry_batch, idx_telemetry_anonymized_purge, idx_telemetry_actor_email; zero redundant idx_telemetry_expiry).';
+END;
+$$;
+
+-- ------------------------------------------------------------------------------
 -- Test 4: Root System Account Immutability & Anti-Deletion
 -- ------------------------------------------------------------------------------
 DO $$
