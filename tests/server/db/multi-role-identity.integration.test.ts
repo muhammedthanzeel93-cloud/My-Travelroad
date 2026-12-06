@@ -35,6 +35,13 @@ import { createAdminDestinationRouter } from "../../../src/server/destinations/a
 import { DestinationService } from "../../../src/server/destinations/destination.service";
 import { createAuthenticateMiddleware } from "../../../src/server/middleware/authenticate";
 import { errorHandler } from "../../../src/server/middleware/error-handler";
+import { hasActiveAuditClient } from "../../../src/lib/db";
+import {
+  AuditWorkerExecutionDisabledError,
+  isAuditWorkerRunning,
+  startAuditMaintenanceWorker,
+  stopAuditMaintenanceWorker,
+} from "../../../src/workers/audit-maintenance";
 import { loginRateLimiter, registrationRateLimiter } from "../../../src/server/middleware/rate-limiter";
 import { RedisSessionStore } from "../../../src/server/redis/session.store";
 import { signAccessToken } from "../../../src/server/auth/jwt";
@@ -2040,6 +2047,73 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       await clients.bootstrap.$executeRawUnsafe(test3bCheckSql);
     } finally {
       await clients.bootstrap.$executeRawUnsafe(`DROP SCHEMA IF EXISTS ${probeSchema} CASCADE`);
+    }
+  });
+
+  it("16. starts Audit Maintenance Worker foundation cleanly against live PG 16, verifies privileges & 42501 telemetry DELETE denial, and shuts down idempotently (TASK 02-B3-D1)", async () => {
+    expect(auditClient).toBeDefined();
+    expect(process.env.TEST_AUDIT_DATABASE_URL).toBeDefined();
+
+    try {
+      const worker = await startAuditMaintenanceWorker({
+        env: {
+          NODE_ENV: "test",
+          AUDIT_WORKER_ENABLED: "true",
+          AUDIT_WORKER_INSTANCE_ID: "ci-pg-worker-d1-test",
+          DATABASE_AUDIT_URL: process.env.TEST_AUDIT_DATABASE_URL,
+          DATABASE_URL: process.env.TEST_APP_DATABASE_URL,
+          DATABASE_AUTH_URL: process.env.TEST_AUTH_DATABASE_URL,
+          DATABASE_ADMIN_URL: process.env.TEST_ADMIN_DATABASE_URL,
+          DIRECT_URL: process.env.TEST_MIGRATION_DATABASE_URL,
+        },
+      });
+
+      expect(isAuditWorkerRunning()).toBe(true);
+      expect(hasActiveAuditClient()).toBe(true);
+      expect(worker.identity).toEqual({
+        currentUser: "audit_maintenance_login",
+        sessionUser: "audit_maintenance_login",
+        rolsuper: false,
+      });
+      expect(worker.privileges).toEqual({
+        canDeleteTelemetry: false,
+        canInsertAuditLogs: false,
+        canUpdateRetentionExpiry: false,
+      });
+      expect(worker.getStatus()).toMatchObject({
+        running: true,
+        executionMode: "disabled",
+        foundationOnly: true,
+        batchesProcessed: 0,
+        rowsAnonymized: 0,
+        rowsPurged: 0,
+        workerInstanceId: "ci-pg-worker-d1-test",
+      });
+
+      await expect(worker.runDryRun()).rejects.toThrow(AuditWorkerExecutionDisabledError);
+      await expect(worker.runMaintenanceCycle()).rejects.toThrow(
+        AuditWorkerExecutionDisabledError
+      );
+
+      // Prove direct physical DELETE on public.audit_log_telemetry rejects with PostgreSQL 42501
+      await expectPostgresPermissionDenied(
+        auditClient.$executeRaw`
+          DELETE FROM public.audit_log_telemetry
+          WHERE audit_log_id = '00000000-0000-4000-8000-000000000099'::uuid
+        `,
+        "audit_maintenance_login direct DELETE public.audit_log_telemetry"
+      );
+
+      const shutdown = await worker.close({ signal: "SIGTERM" });
+      const repeatShutdown = await worker.close();
+      expect(shutdown.ok).toBe(true);
+      expect(shutdown.exitCode).toBe(0);
+      expect(shutdown.databaseClosed).toBe(true);
+      expect(repeatShutdown).toEqual(shutdown);
+      expect(isAuditWorkerRunning()).toBe(false);
+      expect(hasActiveAuditClient()).toBe(false);
+    } finally {
+      await stopAuditMaintenanceWorker();
     }
   });
 });

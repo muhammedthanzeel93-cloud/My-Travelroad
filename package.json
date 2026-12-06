@@ -12,6 +12,7 @@
     "test:watch": "vitest",
     "server:dev": "tsx watch src/server/index.ts",
     "server:start": "tsx src/server/index.ts",
+    "worker:audit": "tsx src/workers/audit-maintenance/worker.entry.ts",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate deploy",
     "db:seed": "prisma db seed",

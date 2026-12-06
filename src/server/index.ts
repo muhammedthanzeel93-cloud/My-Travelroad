@@ -11,10 +11,10 @@ import { createApp } from "./app";
 import { env, isLocalHostname, validateEnv, type Env } from "../config/env";
 import {
   extractSafeErrorMessage,
-  logger,
   sanitizeErrorForLog,
   sanitizeUrlSecrets,
 } from "../config/logger";
+import { safeLifecycleLog, type LifecycleLogSink } from "../lib/lifecycle-log";
 import {
   connectDatabase,
   disconnectDatabase,
@@ -33,7 +33,7 @@ export const DEFAULT_HTTP_DRAIN_TIMEOUT_MS = 5000;
 export const DEFAULT_DB_DISCONNECT_TIMEOUT_MS = 3000;
 export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
 
-export type LifecycleLogSink = Partial<Pick<typeof logger, "info" | "error" | "fatal">>;
+export type { LifecycleLogSink };
 
 export interface BootstrapOptions {
   env?: Record<string, string | undefined>;
@@ -205,185 +205,6 @@ async function drainHttpServer(
   }
 }
 
-function buildFallbackErrorSummary(err: unknown): {
-  name?: string;
-  message: string;
-  code?: string | number;
-} {
-  try {
-    const sanitized = sanitizeErrorForLog(err);
-    const summary: { name?: string; message: string; code?: string | number } = {
-      message:
-        sanitized && typeof sanitized.message === "string"
-          ? sanitizeUrlSecrets(sanitized.message)
-          : extractSafeErrorMessage(err),
-    };
-    if (
-      sanitized &&
-      typeof sanitized.name === "string" &&
-      sanitized.name.length > 0
-    ) {
-      summary.name = sanitizeUrlSecrets(sanitized.name);
-    }
-    if (
-      sanitized &&
-      (typeof sanitized.code === "string" || typeof sanitized.code === "number")
-    ) {
-      summary.code =
-        typeof sanitized.code === "string"
-          ? sanitizeUrlSecrets(sanitized.code)
-          : sanitized.code;
-    }
-    return summary;
-  } catch {
-    return {
-      name: "UnreadableError",
-      message: "[Unreadable error message]",
-    };
-  }
-}
-
-function serializeFallbackLine(record: Record<string, unknown>): string {
-  try {
-    return sanitizeUrlSecrets(JSON.stringify(record));
-  } catch {
-    try {
-      const level = typeof record.level === "string" ? record.level : "error";
-      const phase = typeof record.phase === "string" ? record.phase : "lifecycle";
-      const message =
-        typeof record.message === "string"
-          ? sanitizeUrlSecrets(record.message)
-          : "Lifecycle logging fallback";
-      return sanitizeUrlSecrets(
-        `{"level":"${level}","event":"startup_rollback_logger_failure","phase":"${phase}","message":"${message.replace(/"/g, "'")}"}`
-      );
-    } catch {
-      return '{"level":"error","event":"startup_rollback_logger_failure","message":"Lifecycle logging fallback"}';
-    }
-  }
-}
-
-function writeSafeFallbackStderr(record: Record<string, unknown>): void {
-  try {
-    if (typeof process.stderr?.write !== "function") {
-      return;
-    }
-    const safeLine = serializeFallbackLine(record);
-    process.stderr.write(`${safeLine}\n`);
-  } catch {
-    // Never allow fallback stream errors to interrupt rollback or mask primary errors
-  }
-}
-
-function emitLifecycleLogRecord(
-  targetLogger: LifecycleLogSink | typeof logger,
-  level: "info" | "error" | "fatal",
-  payload: Record<string, unknown> | undefined,
-  message: string
-): void {
-  if (level === "fatal") {
-    const fatalFn = targetLogger.fatal;
-    if (typeof fatalFn !== "function") {
-      throw new TypeError("Configured logger does not implement fatal()");
-    }
-    if (payload !== undefined) {
-      fatalFn.call(targetLogger, payload, message);
-    } else {
-      fatalFn.call(targetLogger, message);
-    }
-    return;
-  }
-
-  if (level === "error") {
-    const errorFn = targetLogger.error;
-    if (typeof errorFn !== "function") {
-      throw new TypeError("Configured logger does not implement error()");
-    }
-    if (payload !== undefined) {
-      errorFn.call(targetLogger, payload, message);
-    } else {
-      errorFn.call(targetLogger, message);
-    }
-    return;
-  }
-
-  const infoFn = targetLogger.info;
-  if (typeof infoFn !== "function") {
-    throw new TypeError("Configured logger does not implement info()");
-  }
-  if (payload !== undefined) {
-    infoFn.call(targetLogger, payload, message);
-  } else {
-    infoFn.call(targetLogger, message);
-  }
-}
-
-/**
- * Invokes structured lifecycle logging inside exception isolation and falls back
- * directly to secret-scrubbed stderr output without recursively calling any logger.
- */
-function safeLifecycleLog(params: {
-  log?: LifecycleLogSink;
-  level: "info" | "error" | "fatal";
-  phase: string;
-  message: string;
-  component?: "postgres" | "redis" | "http";
-  metadata?: () => Record<string, unknown>;
-  primaryError?: unknown;
-  componentError?: unknown;
-  rollbackCleanup?: StartupRollbackCleanupResult;
-}): void {
-  try {
-    const customHasMethod =
-      params.log !== undefined && typeof params.log[params.level] === "function";
-    const targetLogger = customHasMethod ? params.log! : logger;
-    const payload = params.metadata ? params.metadata() : undefined;
-    emitLifecycleLogRecord(targetLogger, params.level, payload, params.message);
-  } catch (logErr) {
-    try {
-      const fallbackRecord: Record<string, unknown> = {
-        timestamp: new Date().toISOString(),
-        level: params.level,
-        event: "startup_rollback_logger_failure",
-        phase: params.phase,
-        message: sanitizeUrlSecrets(params.message),
-        loggerError: buildFallbackErrorSummary(logErr),
-      };
-      if (params.component) {
-        fallbackRecord.component = params.component;
-      }
-      if (params.componentError !== undefined) {
-        fallbackRecord.componentError = buildFallbackErrorSummary(params.componentError);
-      }
-      if (params.primaryError !== undefined) {
-        fallbackRecord.primaryError = buildFallbackErrorSummary(params.primaryError);
-      }
-      if (params.rollbackCleanup !== undefined) {
-        fallbackRecord.rollbackCleanup = {
-          ok: params.rollbackCleanup.ok,
-          postgresClosed: params.rollbackCleanup.postgresClosed,
-          redisClosed: params.rollbackCleanup.redisClosed,
-          errors: params.rollbackCleanup.errors.map((entry) => ({
-            component: entry.component,
-            message: sanitizeUrlSecrets(entry.message),
-          })),
-        };
-      }
-      writeSafeFallbackStderr(fallbackRecord);
-    } catch {
-      try {
-        if (typeof process.stderr?.write === "function") {
-          process.stderr.write(
-            '{"level":"error","event":"startup_rollback_logger_failure","message":"Fallback error formatting failed"}\n'
-          );
-        }
-      } catch {
-        // Ignore secondary fallback stderr failure
-      }
-    }
-  }
-}
-
 /**
  * Independently disconnects PostgreSQL runtime pools and Redis/session-store
  * resources within bounded timeouts during startup rollback, logs sanitized
@@ -502,7 +323,7 @@ export async function rollbackBootstrapFailure(params: {
     phase: params.phase,
     message: params.fatalMessage,
     primaryError: params.err,
-    rollbackCleanup,
+    extra: { rollbackCleanup },
     metadata: () => ({
       err: sanitizeErrorForLog(params.err),
       phase: params.phase,
