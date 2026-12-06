@@ -155,7 +155,7 @@ INSERT INTO public.audit_maintenance_runs (
     0,
     0,
     0,
-    '{"fixture": true}'::jsonb
+    '{"mode": "role_check", "dryRun": true}'::jsonb
 )
 ON CONFLICT (id) DO NOTHING;
 

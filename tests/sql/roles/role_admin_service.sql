@@ -144,6 +144,31 @@ BEGIN
 
     v_denied := FALSE;
     BEGIN
+        PERFORM public.purge_eligible_audit_log_telemetry(10);
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED: admin_service_login unexpectedly executed public.purge_eligible_audit_log_telemetry!';
+    END IF;
+
+    SELECT COUNT(*) INTO v_cnt FROM public.audit_telemetry_purge_policy WHERE id = 1;
+    IF v_cnt <> 1 THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED: admin_service_login could not read audit_telemetry_purge_policy!';
+    END IF;
+
+    v_denied := FALSE;
+    BEGIN
+        EXECUTE 'UPDATE public.audit_telemetry_purge_policy SET purge_enabled = TRUE WHERE id = 1';
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED: admin_service_login unexpectedly mutated public.audit_telemetry_purge_policy!';
+    END IF;
+
+    v_denied := FALSE;
+    BEGIN
         EXECUTE 'CREATE TABLE public._r5_unauth_admin_ddl (id INT)';
     EXCEPTION WHEN insufficient_privilege THEN
         v_denied := TRUE;

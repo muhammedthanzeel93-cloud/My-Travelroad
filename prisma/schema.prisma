@@ -4,7 +4,7 @@
 // Authoritative Architecture Reference: docs/architecture/database-architecture.md
 // Domain Reference: docs/architecture/domain-model.md
 //
-// Stage A / Audit Hardening Tables Covered (16 total):
+// Stage A / Audit Hardening Tables Covered (17 total):
 // 1. accounts
 // 2. account_security_credentials
 // 3. tourist_profiles
@@ -21,6 +21,7 @@
 // 14. audit_log_telemetry
 // 15. destination_secondary_categories (Junction)
 // 16. audit_maintenance_runs (Append-Only Worker Execution Ledger)
+// 17. audit_telemetry_purge_policy (Singleton Fail-Closed Stage 2 Purge Policy)
 /// ==============================================================================
 
 generator client {
@@ -401,4 +402,14 @@ model AuditMaintenanceRun {
   @@index([completedAt(sort: Desc)], name: "idx_audit_maint_runs_completed_at")
   @@index([eventType, executionStatus], name: "idx_audit_maint_runs_event_status")
   @@map("audit_maintenance_runs")
+}
+
+model AuditTelemetryPurgePolicy {
+  id                 Int      @id @default(1)
+  purgeEnabled       Boolean  @default(false) @map("purge_enabled")
+  purgeGraceDays     Int?     @map("purge_grace_days")
+  requiresAnonymized Boolean  @default(true) @map("requires_anonymized")
+  updatedAt          DateTime @default(now()) @map("updated_at") @db.Timestamptz(6)
+
+  @@map("audit_telemetry_purge_policy")
 }

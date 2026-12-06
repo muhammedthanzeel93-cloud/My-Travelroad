@@ -1,17 +1,21 @@
 -- ==============================================================================
 -- Live Role Isolation Test: audit_maintenance_login (Real Authenticated Session)
 -- ==============================================================================
--- Hardened Security Model (TASK 02-B3-C1 / Phase 7):
+-- Hardened Security Model (TASK 02-B3-C1 & R1 / Phases 7–8):
 --   - audit_maintenance_role holds:
---     * SELECT, DELETE on audit_log_telemetry + column-scoped UPDATE exclusively on
+--     * SELECT on audit_log_telemetry + column-scoped UPDATE exclusively on
 --       (actor_email, ip_address, user_agent, previous_state_snapshot,
 --        new_state_snapshot, context_notes, is_anonymized, anonymized_at).
---     * SELECT, INSERT on public.audit_maintenance_runs (append-only run ledger).
+--     * EXECUTE on public.purge_eligible_audit_log_telemetry(INTEGER) (SECURITY DEFINER,
+--       fail-closed until audit_telemetry_purge_policy is approved/enabled).
+--     * SELECT, INSERT on public.audit_maintenance_runs (append-only run ledger
+--       guarded by strict metadata schema CHECK ck_audit_maint_runs_metadata_safe).
 --   - audit_maintenance_role intentionally does NOT hold:
 --     * ANY privilege (SELECT/INSERT/UPDATE/DELETE) on public.audit_logs or
 --       public.v_domain_audit_logs (eliminates AMW-11 fabrication & UUID harvesting).
---     * INSERT on public.audit_log_telemetry.
+--     * INSERT or direct DELETE on public.audit_log_telemetry.
 --     * UPDATE on audit_log_telemetry.retention_expires_at or audit_log_id.
+--     * SELECT/INSERT/UPDATE/DELETE on public.audit_telemetry_purge_policy.
 --     * UPDATE or DELETE on public.audit_maintenance_runs.
 --     * ANY access to accounts or core domain tables.
 -- ==============================================================================
@@ -33,6 +37,9 @@ DECLARE
     v_row_cnt INT;
     v_denied BOOLEAN;
     v_constraint_rejected BOOLEAN;
+    v_invalid_param BOOLEAN;
+    v_bad_meta JSONB;
+    v_bad_meta_payloads JSONB[];
 BEGIN
     IF current_user <> 'audit_maintenance_login' OR session_user <> 'audit_maintenance_login' THEN
         RAISE EXCEPTION 'ROLE CHECK FAILED: Expected session/current user "audit_maintenance_login", got current_user="%", session_user="%"!',
@@ -61,7 +68,8 @@ BEGIN
         RAISE EXCEPTION 'ROLE CHECK FAILED: audit_maintenance_login failed FOR UPDATE SKIP LOCKED telemetry selection!';
     END IF;
 
-    -- 2. Authorized Stage 1 GDPR anonymization UPDATE (approved columns only) & Stage 2 DELETE
+    -- 2. Authorized Stage 1 GDPR anonymization UPDATE (approved columns only);
+    --    direct DELETE is revoked (42501) and default purge policy fails closed (P0001).
     UPDATE public.audit_log_telemetry
     SET is_anonymized = TRUE,
         actor_email = NULL,
@@ -78,15 +86,60 @@ BEGIN
         RAISE EXCEPTION 'ROLE CHECK FAILED: audit_maintenance_login expected 1 anonymized telemetry row, updated %!', v_row_cnt;
     END IF;
 
-    DELETE FROM public.audit_log_telemetry
-    WHERE audit_log_id = v_fixture_log_id;
+    v_denied := FALSE;
+    BEGIN
+        DELETE FROM public.audit_log_telemetry
+        WHERE audit_log_id = v_fixture_log_id;
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED (F1): audit_maintenance_login still holds direct DELETE on public.audit_log_telemetry!';
+    END IF;
 
-    GET DIAGNOSTICS v_row_cnt = ROW_COUNT;
-    IF v_row_cnt <> 1 THEN
-        RAISE EXCEPTION 'ROLE CHECK FAILED: audit_maintenance_login expected 1 deleted telemetry row, deleted %!', v_row_cnt;
+    v_constraint_rejected := FALSE;
+    BEGIN
+        PERFORM public.purge_eligible_audit_log_telemetry(100);
+    EXCEPTION WHEN raise_exception THEN
+        v_constraint_rejected := TRUE;
+    END;
+    IF NOT v_constraint_rejected THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED (F1): purge_eligible_audit_log_telemetry succeeded despite unapproved fail-closed policy!';
+    END IF;
+
+    -- Argument bounds check on SECURITY DEFINER purge function (22023)
+    v_invalid_param := FALSE;
+    BEGIN
+        PERFORM public.purge_eligible_audit_log_telemetry(0);
+    EXCEPTION WHEN invalid_parameter_value THEN
+        v_invalid_param := TRUE;
+    END;
+    IF NOT v_invalid_param THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED (F1): purge_eligible_audit_log_telemetry accepted batch_limit = 0!';
+    END IF;
+
+    v_invalid_param := FALSE;
+    BEGIN
+        PERFORM public.purge_eligible_audit_log_telemetry(1001);
+    EXCEPTION WHEN invalid_parameter_value THEN
+        v_invalid_param := TRUE;
+    END;
+    IF NOT v_invalid_param THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED (F1): purge_eligible_audit_log_telemetry accepted batch_limit = 1001!';
+    END IF;
+
+    v_denied := FALSE;
+    BEGIN
+        EXECUTE 'SELECT 1 FROM public.audit_telemetry_purge_policy LIMIT 1';
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED (F1): audit_maintenance_login unexpectedly accessed public.audit_telemetry_purge_policy!';
     END IF;
 
     -- 3. Authorized append-only execution record INSERT & SELECT on audit_maintenance_runs
+    --    (valid full metadata + empty '{}' succeed; sensitive/invalid payloads raise 23514)
     INSERT INTO public.audit_maintenance_runs (
         id,
         event_type,
@@ -114,8 +167,59 @@ BEGIN
         0,
         0,
         v_fixture_log_id,
-        '{"batchLimit": 500, "mode": "role_check"}'::jsonb
+        '{"batchLimit": 500, "batchIndex": 1, "mode": "role_check", "phase": "anonymize", "durationMs": 15, "exitCode": 0, "attemptCount": 1, "skippedLocked": false, "dryRun": false, "lockAcquired": true, "lockBackend": "redis_and_pg_xact", "sqlState": "40P01"}'::jsonb
     );
+
+    INSERT INTO public.audit_maintenance_runs (
+        event_type, execution_status, worker_instance_id, started_at, operational_metadata
+    ) VALUES (
+        'audit.maintenance_heartbeat', 'succeeded', 'ci-role-check-worker-01', CURRENT_TIMESTAMP, '{}'::jsonb
+    );
+
+    v_bad_meta_payloads := ARRAY[
+        '{"mode": {"password": "Secret"}}'::jsonb,
+        '{"extra": {"api_key": "sk_test_123"}}'::jsonb,
+        '{"api_key": "sk_test_123"}'::jsonb,
+        '{"Api-Key": "sk_test_123"}'::jsonb,
+        '{"Client_Secret": "super_secret"}'::jsonb,
+        '{"access_token": "tok_123"}'::jsonb,
+        '{"passwordHash": "argon2_hash"}'::jsonb,
+        '{"database_url": "postgres://user:pass@host/db"}'::jsonb,
+        '{"REDIS_URL": "rediss://:pass@redis:6380"}'::jsonb,
+        '{"Set-Cookie": "sid=abc"}'::jsonb,
+        '{"actor_email": "admin@mytravelroad.local"}'::jsonb,
+        '{"ip_address": "192.0.2.50"}'::jsonb,
+        '{"Batch_Limit": 500}'::jsonb,
+        '{"mode": "Bearer eyJhbGciOiJIUzI1NiJ9.a.b"}'::jsonb,
+        '{"sqlState": "postgres://u:p@h/db"}'::jsonb,
+        '{"mode": "admin@mytravelroad.local"}'::jsonb,
+        '{"phase": "192.0.2.50"}'::jsonb,
+        '{"batchLimit": "500"}'::jsonb,
+        '{"batchLimit": 1.5}'::jsonb,
+        '{"durationMs": -1}'::jsonb,
+        '{"skippedLocked": "true"}'::jsonb,
+        '[]'::jsonb,
+        '"raw-string"'::jsonb,
+        '123'::jsonb,
+        'null'::jsonb,
+        jsonb_build_object('oversizedNote', repeat('A', 9000))
+    ];
+
+    FOREACH v_bad_meta IN ARRAY v_bad_meta_payloads LOOP
+        v_constraint_rejected := FALSE;
+        BEGIN
+            INSERT INTO public.audit_maintenance_runs (
+                event_type, execution_status, worker_instance_id, started_at, operational_metadata
+            ) VALUES (
+                'audit.maintenance_cycle', 'succeeded', 'bad-meta-worker', CURRENT_TIMESTAMP, v_bad_meta
+            );
+        EXCEPTION WHEN check_violation THEN
+            v_constraint_rejected := TRUE;
+        END;
+        IF NOT v_constraint_rejected THEN
+            RAISE EXCEPTION 'ROLE CHECK FAILED (F2): audit_maintenance_runs accepted unsafe operational_metadata payload: %', v_bad_meta::text;
+        END IF;
+    END LOOP;
 
     SELECT execution_status INTO v_run_status
     FROM public.audit_maintenance_runs

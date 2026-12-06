@@ -28,7 +28,7 @@ END;
 $$;
 
 -- ------------------------------------------------------------------------------
--- Test 2: Verify Schema Inventory (16 Tables and 2 Views)
+-- Test 2: Verify Schema Inventory (17 Tables and 2 Views)
 -- ------------------------------------------------------------------------------
 DO $$
 DECLARE
@@ -50,7 +50,8 @@ DECLARE
         'saved_destinations',
         'audit_logs',
         'audit_log_telemetry',
-        'audit_maintenance_runs'
+        'audit_maintenance_runs',
+        'audit_telemetry_purge_policy'
     ];
     v_expected_views TEXT[] := ARRAY[
         'v_public_destination_locations',
@@ -78,7 +79,7 @@ BEGIN
         RAISE EXCEPTION 'TEST 2 FAILED: Missing views: %', v_missing_views;
     END IF;
 
-    RAISE NOTICE 'Test 2 PASSED: All 16 core tables and 2 secure views exist.';
+    RAISE NOTICE 'Test 2 PASSED: All 17 core tables and 2 secure views exist.';
 END;
 $$;
 
@@ -738,11 +739,11 @@ BEGIN
               'destination_locations', 'destination_media', 'destination_opening_hours',
               'destination_verifications', 'verification_evidence', 'verification_records',
               'saved_destinations', 'audit_logs', 'audit_log_telemetry',
-              'audit_maintenance_runs'
+              'audit_maintenance_runs', 'audit_telemetry_purge_policy'
           )
           AND tableowner <> 'migration_owner'
     ) THEN
-        RAISE EXCEPTION 'TEST 16 FAILED: All 16 application tables must be owned exclusively by migration_owner!';
+        RAISE EXCEPTION 'TEST 16 FAILED: All 17 application tables must be owned exclusively by migration_owner!';
     END IF;
 
     IF EXISTS (
@@ -891,6 +892,79 @@ BEGIN
         RAISE EXCEPTION 'TEST 16 FAILED: EXECUTE on trg_prevent_audit_maintenance_runs_mutation() must be revoked from PUBLIC!';
     END IF;
 
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        JOIN pg_roles owner_r ON owner_r.oid = p.proowner
+        WHERE n.nspname = 'public'
+          AND p.proname = 'purge_eligible_audit_log_telemetry'
+          AND pg_get_function_identity_arguments(p.oid) = 'p_batch_limit integer'
+          AND p.prosecdef = TRUE
+          AND owner_r.rolname = 'migration_owner'
+          AND p.proconfig IS NOT NULL
+          AND EXISTS (
+              SELECT 1
+              FROM unnest(p.proconfig) AS cfg
+              WHERE replace(replace(cfg, ' ', ''), '"', '') = 'search_path=pg_catalog,public'
+          )
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: purge_eligible_audit_log_telemetry(integer) must execute as SECURITY DEFINER owned by migration_owner with pinned pg_catalog, public search_path!';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        JOIN pg_roles owner_r ON owner_r.oid = p.proowner
+        WHERE n.nspname = 'public'
+          AND p.proname = 'is_valid_audit_maintenance_metadata'
+          AND pg_get_function_identity_arguments(p.oid) = 'p_metadata jsonb'
+          AND p.prosecdef = FALSE
+          AND p.provolatile = 'i'
+          AND owner_r.rolname = 'migration_owner'
+          AND p.proconfig IS NOT NULL
+          AND EXISTS (
+              SELECT 1
+              FROM unnest(p.proconfig) AS cfg
+              WHERE replace(replace(cfg, ' ', ''), '"', '') = 'search_path=pg_catalog,public'
+          )
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: is_valid_audit_maintenance_metadata(jsonb) must be IMMUTABLE INVOKER owned by migration_owner with pinned pg_catalog, public search_path!';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS acl
+        WHERE n.nspname = 'public'
+          AND p.proname IN ('purge_eligible_audit_log_telemetry', 'is_valid_audit_maintenance_metadata')
+          AND acl.grantee = 0::oid
+          AND acl.privilege_type = 'EXECUTE'
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: EXECUTE on purge/metadata functions must be revoked from PUBLIC!';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint con
+        JOIN pg_class c ON c.oid = con.conrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relname = 'audit_maintenance_runs'
+          AND con.conname = 'ck_audit_maint_runs_metadata_safe'
+          AND con.contype = 'c'
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: ck_audit_maint_runs_metadata_safe missing on public.audit_maintenance_runs!';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM public.audit_telemetry_purge_policy
+        WHERE id = 1 AND (purge_enabled IS TRUE OR purge_grace_days IS NOT NULL OR requires_anonymized IS NOT TRUE)
+    ) OR NOT EXISTS (SELECT 1 FROM public.audit_telemetry_purge_policy WHERE id = 1) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: audit_telemetry_purge_policy singleton must be seeded fail-closed (purge_enabled = FALSE, purge_grace_days = NULL)!';
+    END IF;
+
     RAISE NOTICE 'Test 16 PASSED: View redaction, 9-role LOGIN/NOLOGIN inventory, memberships, ownership, and trigger hardening verified.';
 END;
 $$;
@@ -938,15 +1012,24 @@ BEGIN
        OR NOT has_table_privilege('admin_service_login', 'audit_maintenance_runs', 'SELECT')
        OR has_table_privilege('admin_service_login', 'audit_maintenance_runs', 'INSERT')
        OR has_table_privilege('admin_service_login', 'audit_maintenance_runs', 'UPDATE')
-       OR has_table_privilege('admin_service_login', 'audit_maintenance_runs', 'DELETE') THEN
+       OR has_table_privilege('admin_service_login', 'audit_maintenance_runs', 'DELETE')
+       OR NOT has_table_privilege('admin_service_login', 'audit_telemetry_purge_policy', 'SELECT')
+       OR has_table_privilege('admin_service_login', 'audit_telemetry_purge_policy', 'INSERT')
+       OR has_table_privilege('admin_service_login', 'audit_telemetry_purge_policy', 'UPDATE')
+       OR has_table_privilege('admin_service_login', 'audit_telemetry_purge_policy', 'DELETE')
+       OR has_function_privilege('admin_service_login', 'public.purge_eligible_audit_log_telemetry(integer)', 'EXECUTE') THEN
         RAISE EXCEPTION 'TEST 17A FAILED: admin_service_role/admin_service_login credential or audit catalog boundary violated!';
     END IF;
 
     IF has_table_privilege('app_user_login', 'audit_maintenance_runs', 'SELECT')
        OR has_table_privilege('app_user_login', 'audit_maintenance_runs', 'INSERT')
        OR has_table_privilege('auth_service_login', 'audit_maintenance_runs', 'SELECT')
-       OR has_table_privilege('auth_service_login', 'audit_maintenance_runs', 'INSERT') THEN
-        RAISE EXCEPTION 'TEST 17A FAILED: app_user_login / auth_service_login must have ZERO privileges on audit_maintenance_runs!';
+       OR has_table_privilege('auth_service_login', 'audit_maintenance_runs', 'INSERT')
+       OR has_table_privilege('app_user_login', 'audit_telemetry_purge_policy', 'SELECT')
+       OR has_table_privilege('auth_service_login', 'audit_telemetry_purge_policy', 'SELECT')
+       OR has_function_privilege('app_user_login', 'public.purge_eligible_audit_log_telemetry(integer)', 'EXECUTE')
+       OR has_function_privilege('auth_service_login', 'public.purge_eligible_audit_log_telemetry(integer)', 'EXECUTE') THEN
+        RAISE EXCEPTION 'TEST 17A FAILED: app_user_login / auth_service_login must have ZERO privileges on audit_maintenance_runs, audit_telemetry_purge_policy, or purge function!';
     END IF;
 
     IF has_table_privilege('audit_maintenance_login', 'audit_logs', 'SELECT')
@@ -959,7 +1042,13 @@ BEGIN
        OR has_table_privilege('audit_maintenance_login', 'v_domain_audit_logs', 'DELETE')
        OR has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'INSERT')
        OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'SELECT')
-       OR NOT has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'DELETE')
+       OR has_table_privilege('audit_maintenance_login', 'audit_log_telemetry', 'DELETE')
+       OR NOT has_function_privilege('audit_maintenance_login', 'public.purge_eligible_audit_log_telemetry(integer)', 'EXECUTE')
+       OR NOT has_function_privilege('audit_maintenance_login', 'public.is_valid_audit_maintenance_metadata(jsonb)', 'EXECUTE')
+       OR has_table_privilege('audit_maintenance_login', 'audit_telemetry_purge_policy', 'SELECT')
+       OR has_table_privilege('audit_maintenance_login', 'audit_telemetry_purge_policy', 'INSERT')
+       OR has_table_privilege('audit_maintenance_login', 'audit_telemetry_purge_policy', 'UPDATE')
+       OR has_table_privilege('audit_maintenance_login', 'audit_telemetry_purge_policy', 'DELETE')
        OR has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'retention_expires_at', 'UPDATE')
        OR has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'audit_log_id', 'UPDATE')
        OR NOT has_column_privilege('audit_maintenance_login', 'audit_log_telemetry', 'actor_email', 'UPDATE')
@@ -1025,6 +1114,7 @@ BEGIN
         'audit_logs',
         'audit_log_telemetry',
         'audit_maintenance_runs',
+        'audit_telemetry_purge_policy',
         'v_domain_audit_logs'
     ] LOOP
         IF NOT EXISTS (

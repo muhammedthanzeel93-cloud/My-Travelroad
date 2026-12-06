@@ -30,9 +30,9 @@ This document establishes the production-grade relational database architecture 
 
 ## 3. Stage A Table Specifications
 
-Stage A + Phase 7 Audit Hardening encompasses:
+Stage A + Phase 7/8 Audit Hardening encompasses:
 - **13 Core Domain Tables** representing primary entities.
-- **2 Audit Extension / Worker Execution Tables** (`audit_log_telemetry` for privacy lifecycle and telemetry management; `audit_maintenance_runs` as an append-only execution ledger for background sweeps).
+- **3 Audit Extension / Worker Governance Tables** (`audit_log_telemetry` for privacy lifecycle and telemetry management; `audit_maintenance_runs` as an append-only execution ledger for background sweeps; `audit_telemetry_purge_policy` as a singleton `migration_owner`-controlled fail-closed policy gate for Stage 2 purging).
 - **1 Junction Table** (`destination_secondary_categories`) for secondary taxonomy associations.
 
 The 13 Stage A Core Domain Tables:
@@ -881,12 +881,16 @@ CREATE TABLE public.audit_maintenance_runs (
 );
 ```
 
-- **Bounded Schema & Immutability Guarantees:**
-  - Enforces SQL `CHECK` allowlists on `event_type` (`audit.telemetry_anonymize_batch`, `audit.telemetry_purge_batch`, `audit.telemetry_erasure_batch`, `audit.maintenance_cycle`, `audit.maintenance_heartbeat`) and `execution_status` (`succeeded`, `partial_failure`, `failed`, `skipped_locked`), non-empty `worker_instance_id`, chronological `completed_at >= started_at`, non-negative counters, and object-shaped `operational_metadata` bounded to `<= 8192` bytes.
+- **Bounded Schema, Metadata Safety & Immutability Guarantees:**
+  - Enforces SQL `CHECK` allowlists on `event_type` (`audit.telemetry_anonymize_batch`, `audit.telemetry_purge_batch`, `audit.telemetry_erasure_batch`, `audit.maintenance_cycle`, `audit.maintenance_heartbeat`) and `execution_status` (`succeeded`, `partial_failure`, `failed`, `skipped_locked`), non-empty `worker_instance_id`, chronological `completed_at >= started_at`, non-negative counts, and `operational_metadata` bounded to `<= 8192` bytes and strictly validated by `ck_audit_maint_runs_metadata_safe` (`public.is_valid_audit_maintenance_metadata(operational_metadata)`).
+  - Permitted scalar metadata keys (closed schema): `mode` (`'once' | 'cron' | 'daemon' | 'dry_run' | 'role_check' | 'integration_test'`), `phase` (`'anonymize' | 'purge' | 'erasure' | 'cycle' | 'heartbeat' | 'lock_acquire' | 'lock_release'`), `lockBackend` (`'redis_and_pg_xact' | 'pg_xact_only' | 'none'`), `sqlState` (`^[A-Z0-9]{5}$`), `batchLimit` (`1..10000`), `batchIndex` (`0..1000000`), `durationMs` (`0..86400000`), `exitCode` (`0..255`), `attemptCount` (`0..100`), `skippedLocked` (`boolean`), `dryRun` (`boolean`), `lockAcquired` (`boolean`), or `{}`. Nested objects/arrays, mixed-case/separator variants, unknown keys, secret/PII strings, and non-object JSON fail closed (`23514`) without silently stripping bad values; future worker code (`TASK 02-B3-D`) must additionally validate/sanitize metadata prior to DB persistence. *(Deferred/unresolved metadata families such as `AMW-10` WORM archival manifests and free-text notes remain excluded until explicitly specified.)*
   - Protected by statement-level trigger `trg_audit_maintenance_runs_immutable` (`BEFORE UPDATE OR DELETE`, executing `trg_prevent_audit_maintenance_runs_mutation()` owned by `migration_owner`) alongside revoked `UPDATE`/`DELETE` SQL privileges.
 - **Authoritative Domain Events vs. Worker Execution Records:**
   - `audit_logs` + `audit_log_telemetry` remain strictly reserved for **authoritative human/API governance events** (written transactionally by `admin_service_role`).
   - `audit_maintenance_runs` captures **operational worker execution records** (batch counts, watermarks, worker instance IDs, and bounded non-PII execution metadata). Neither `actor_account_id` nor `actor_role = 'super_admin'` attribution exists on `audit_maintenance_runs`.
+
+### 3.17 `audit_telemetry_purge_policy` & Stage 2 Purge Function (Phase 8 / `TASK 02-B3-C1-R1`)
+Direct `DELETE ON public.audit_log_telemetry` is revoked from all runtime roles (including `audit_maintenance_role`). Physical telemetry deletion is permitted solely via `public.purge_eligible_audit_log_telemetry(p_batch_limit INTEGER DEFAULT 500)` (`SECURITY DEFINER`, owned by `migration_owner`, `SET search_path = pg_catalog, public`, `EXECUTE` granted exclusively to `audit_maintenance_role`), gated on singleton table `public.audit_telemetry_purge_policy` (`id = 1`). Because `AUDIT_TELEMETRY_PURGE_GRACE_DAYS` is not yet established in approved platform retention policy (`AMW-10`), migration `000008` seeds `purge_enabled = FALSE, purge_grace_days = NULL` so physical purge **fails closed** (`P0001`) until an approved policy migration configures and enables it; runtime roles cannot modify `audit_telemetry_purge_policy` (`42501`).
 
 #### Editorial Curation vs. Future Moderation Boundary Note:
 Stage A editorial workflows (destination approval, rejection, fact auditing, and corrections) are strictly governed by `destination_verifications`, `verification_records`, and `audit_logs`. The general-purpose user-generated content moderation entity (`moderation_records`) is deferred to **Section 11 (Future-Phase Database Boundaries)** alongside `user_reports`, `community_posts`, and `destination_reviews`.
@@ -1717,12 +1721,12 @@ BEFORE UPDATE OR DELETE ON audit_logs
 FOR EACH ROW EXECUTE FUNCTION trg_prevent_audit_log_mutation();
 ```
 
-#### 2. Auxiliary Privacy Telemetry & Maintenance Ledger Privileges (`audit_log_telemetry` & `audit_maintenance_runs` — Hardened in `000007`)
+#### 2. Auxiliary Privacy Telemetry & Maintenance Ledger Privileges (`audit_log_telemetry`, `audit_maintenance_runs`, & `audit_telemetry_purge_policy` — Hardened in `000007` & `000008`)
 Personal telemetry and state snapshots live in `audit_log_telemetry`, while worker execution summaries live separately in `audit_maintenance_runs`:
 
 ```sql
--- Restrict telemetry and audit tables/views from PUBLIC and standard web/auth pools
-REVOKE ALL ON audit_logs, audit_log_telemetry, v_domain_audit_logs, audit_maintenance_runs FROM PUBLIC, app_user, auth_service_role;
+-- Restrict telemetry and audit tables/views/policies from PUBLIC and standard web/auth pools
+REVOKE ALL ON audit_logs, audit_log_telemetry, v_domain_audit_logs, audit_maintenance_runs, audit_telemetry_purge_policy FROM PUBLIC, app_user, auth_service_role;
 
 -- Why audit_logs INSERT/SELECT and v_domain_audit_logs SELECT are revoked from audit_maintenance_role (AMW-11 / TASK 02-B3-C1):
 -- Direct INSERT on audit_logs let a compromised worker forge permanently immutable `actor_role = 'super_admin'`
@@ -1730,15 +1734,15 @@ REVOKE ALL ON audit_logs, audit_log_telemetry, v_domain_audit_logs, audit_mainte
 -- telemetry sweeps and would expose human admin UUIDs. Both are fully revoked (SQLSTATE 42501).
 REVOKE ALL ON audit_logs, v_domain_audit_logs FROM audit_maintenance_role;
 
--- Administrative service can insert domain audit events + read maintenance run telemetry
+-- Administrative service can insert domain audit events + read maintenance run telemetry & purge policy
 GRANT SELECT, INSERT ON audit_logs TO admin_service_role;
 GRANT SELECT, INSERT ON audit_log_telemetry TO admin_service_role;
 GRANT SELECT ON v_domain_audit_logs TO admin_service_role;
-GRANT SELECT ON audit_maintenance_runs TO admin_service_role;
+GRANT SELECT ON audit_maintenance_runs, audit_telemetry_purge_policy TO admin_service_role;
 
--- Narrowed column-level maintenance role: retention truncation & GDPR erasure only
+-- Narrowed maintenance role (000008): SELECT + column-level anonymization UPDATE only; direct DELETE revoked (`42501`)
 REVOKE ALL ON audit_log_telemetry FROM audit_maintenance_role;
-GRANT SELECT, DELETE ON audit_log_telemetry TO audit_maintenance_role;
+GRANT SELECT ON audit_log_telemetry TO audit_maintenance_role;
 GRANT UPDATE (
     actor_email,
     ip_address,
@@ -1749,12 +1753,13 @@ GRANT UPDATE (
     is_anonymized,
     anonymized_at
 ) ON audit_log_telemetry TO audit_maintenance_role;
+GRANT EXECUTE ON FUNCTION public.purge_eligible_audit_log_telemetry(INTEGER) TO audit_maintenance_role;
 
 -- Append-only maintenance execution ledger
 GRANT SELECT, INSERT ON audit_maintenance_runs TO audit_maintenance_role;
 ```
-- `audit_maintenance_role` (`audit_maintenance_login`) holds zero `SELECT`/`INSERT`/`UPDATE`/`DELETE` privileges on `audit_logs`, `v_domain_audit_logs`, or `accounts`, and cannot modify `audit_log_telemetry.retention_expires_at` or `audit_log_id` (`42501`).
-- Neither `app_user`, `auth_service_role`, nor `admin_service_role` has `INSERT`/`UPDATE`/`DELETE` on `audit_log_telemetry` mutations or `audit_maintenance_runs` (`admin_service_role` holds strictly `SELECT` on `audit_maintenance_runs`).
+- `audit_maintenance_role` (`audit_maintenance_login`) holds zero `SELECT`/`INSERT`/`UPDATE`/`DELETE` privileges on `audit_logs`, `v_domain_audit_logs`, `audit_telemetry_purge_policy`, or `accounts`, cannot execute direct `DELETE` on `audit_log_telemetry` (`42501`), and cannot modify `audit_log_telemetry.retention_expires_at` or `audit_log_id` (`42501`). Physical purging runs strictly through `public.purge_eligible_audit_log_telemetry(INTEGER)` (`SECURITY DEFINER`, fail-closed until `purge_enabled = TRUE` and an approved `purge_grace_days` value are set by `migration_owner`).
+- Neither `app_user`, `auth_service_role`, nor `admin_service_role` has `INSERT`/`UPDATE`/`DELETE` on `audit_log_telemetry` mutations or `audit_maintenance_runs`, nor `EXECUTE` on `public.purge_eligible_audit_log_telemetry(INTEGER)` (`admin_service_role` holds strictly `SELECT` on `audit_maintenance_runs` and `audit_telemetry_purge_policy`).
 - Because `audit_logs` is untouched during anonymization and `audit_maintenance_runs` carries its own `BEFORE UPDATE OR DELETE` trigger (`trg_audit_maintenance_runs_immutable`), governance history and worker execution logs both remain append-only.
 
 #### 3. Remaining Scheduled Audit Remediation Work

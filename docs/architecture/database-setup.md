@@ -4,7 +4,7 @@
 
 **My Travelroad** utilizes **PostgreSQL 16** with the **PostGIS 3.4** spatial extension as its primary relational and geospatial datastore. The database layer strictly implements the Stage A domain model and database architecture approved in [`docs/architecture/database-architecture.md`](./database-architecture.md) and [`docs/architecture/domain-model.md`](./domain-model.md).
 
-### Stage A + Audit Ledger Hardening Schema Scope (16 Tables)
+### Stage A + Audit Ledger Hardening Schema Scope (17 Tables)
 1. `accounts` — Central identity registry decoupled from public profiles.
 2. `account_security_credentials` — Isolated 1:1 authentication secrets and security lockouts.
 3. `tourist_profiles` — Public and private user profile attributes and travel preferences.
@@ -18,9 +18,10 @@
 11. `verification_records` — Granular historical fact audit stamps per field (`location_coordinates`, `opening_hours`, etc.).
 12. `saved_destinations` — Traveler bookmarks and trip staging (strictly one bookmark per account/destination).
 13. `audit_logs` — Strictly append-only, immutable regulatory and administrative event ledger (writable by `admin_service_role` only; revoked from `audit_maintenance_role`).
-14. `audit_log_telemetry` — Auxiliary privacy-protected audit telemetry (actor email, IP address, user agent, state snapshots; column-scoped anonymization `UPDATE` + `SELECT`/`DELETE` for `audit_maintenance_role` excluding `retention_expires_at` and `audit_log_id`).
+14. `audit_log_telemetry` — Auxiliary privacy-protected audit telemetry (actor email, IP address, user agent, state snapshots; `SELECT` + column-scoped anonymization `UPDATE` for `audit_maintenance_role` excluding `retention_expires_at` and `audit_log_id`; direct `DELETE` revoked `42501`, physical purge permitted solely via `purge_eligible_audit_log_telemetry(INTEGER)`).
 15. `destination_secondary_categories` — Many-to-many junction table supporting secondary cross-cutting category tags.
-16. `audit_maintenance_runs` — Strictly append-only operational execution ledger for automated maintenance runs (`SELECT, INSERT` for `audit_maintenance_role`, `SELECT` for `admin_service_role`).
+16. `audit_maintenance_runs` — Strictly append-only operational execution ledger for automated maintenance runs (`SELECT, INSERT` for `audit_maintenance_role`, `SELECT` for `admin_service_role`; `operational_metadata` validated by `ck_audit_maint_runs_metadata_safe`).
+17. `audit_telemetry_purge_policy` — Singleton `migration_owner`-controlled Stage 2 purge policy gate (`purge_enabled = FALSE, purge_grace_days = NULL` fail-closed default until `AUDIT_TELEMETRY_PURGE_GRACE_DAYS` is approved).
 
 ---
 
@@ -144,6 +145,8 @@ Every unique constraint, composite unique constraint, and foreign key relationsh
 | `trg_guard_system_type_transition` | Trigger | Prevents non-system accounts from transitioning to `system` if child records exist |
 | `trg_audit_logs_immutable` | Trigger | Enforces append-only immutability on `audit_logs` (blocks `UPDATE` and `DELETE`) |
 | `trg_audit_maintenance_runs_immutable` | Trigger | Enforces append-only immutability on `audit_maintenance_runs` (blocks `UPDATE` and `DELETE`) |
+| `purge_eligible_audit_log_telemetry(INTEGER)` | Function (`SECURITY DEFINER`) | `migration_owner`-owned bounded Stage 2 purge entrypoint (`EXECUTE` strictly for `audit_maintenance_role`, fail-closed on `audit_telemetry_purge_policy`) |
+| `is_valid_audit_maintenance_metadata(JSONB)` | Function (`IMMUTABLE`) | Validates strict scalar operational allowlist & secret/PII exclusion for `ck_audit_maint_runs_metadata_safe` |
 | `v_public_destination_locations` | View | Projects sanitized 3-Tier public coordinates and masked locality names |
 | `v_domain_audit_logs` | View | Reconstructs composite domain audit log model with telemetry (`admin_service_role` read only post-Phase 7) |
 | `app_user`, `auth_service_role`, `admin_service_role`, `audit_maintenance_role` | Group Roles (`NOLOGIN`, `NOINHERIT`) | Least-privilege capability groups holding all table/view/column grants |
@@ -153,7 +156,7 @@ Every unique constraint, composite unique constraint, and foreign key relationsh
 ### Complete Object Ownership Model
 - **Schema `public`**: `PUBLIC` and all 8 runtime roles hold `CREATE` revoked (runtime roles hold `USAGE` only). `migration_owner` holds explicit `USAGE, CREATE ON SCHEMA public` (plus `USAGE` on `extensions` if separate).
 - **PostGIS & Extensions (`uuid-ossp`, `postgis`)**: Pre-enabled once by provider/bootstrap owner (`postgres`/`rdsadmin`); `spatial_ref_sys`, `geometry_columns`, and `geography_columns` remain owned by the extension owner and are never altered to runtime roles.
-- **Application Objects Owned by Non-Superuser `migration_owner`**: Bootstrap Phase 6 (`000006`) transferred all initial `15` tables (+ `_prisma_migrations`), `2` views, and `4` trigger functions (`6` triggers) to `migration_owner`; subsequent post-bootstrap migrations (`000007+` such as `audit_maintenance_runs` and `trg_prevent_audit_maintenance_runs_mutation()` / `trg_audit_maintenance_runs_immutable` for `16` tables, `2` views, `5` trigger functions, `7` triggers) are created directly as `migration_owner`, including `v_public_destination_locations` (`security_barrier=true`, `security_invoker=false`) and `trg_prevent_system_account_child_records()` (`SECURITY DEFINER SET search_path = pg_catalog, public`). Because `migration_owner` owns existing relations and holds `CREATE` on `public`, subsequent Prisma migrations execute cleanly without `SUPERUSER`.
+- **Application Objects Owned by Non-Superuser `migration_owner`**: Bootstrap Phase 6 (`000006`) transferred all initial `15` tables (+ `_prisma_migrations`), `2` views, and `4` trigger functions (`6` triggers) to `migration_owner`; subsequent post-bootstrap migrations (`000007`–`000008`, adding `audit_maintenance_runs`, `audit_telemetry_purge_policy`, `trg_prevent_audit_maintenance_runs_mutation()`, `purge_eligible_audit_log_telemetry(INTEGER)`, and `is_valid_audit_maintenance_metadata(JSONB)` for `17` tables, `2` views, and `7` `migration_owner` functions) are created directly as `migration_owner`, including `v_public_destination_locations` (`security_barrier=true`, `security_invoker=false`), `trg_prevent_system_account_child_records()` (`SECURITY DEFINER SET search_path = pg_catalog, public`), and `purge_eligible_audit_log_telemetry(INTEGER)` (`SECURITY DEFINER SET search_path = pg_catalog, public`). Because `migration_owner` owns existing relations and holds `CREATE` on `public`, subsequent Prisma migrations execute cleanly without `SUPERUSER`.
 
 ---
 

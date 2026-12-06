@@ -103,6 +103,26 @@ BEGIN
 
     v_denied := FALSE;
     BEGIN
+        PERFORM public.purge_eligible_audit_log_telemetry(10);
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED: auth_service_login unexpectedly executed public.purge_eligible_audit_log_telemetry!';
+    END IF;
+
+    v_denied := FALSE;
+    BEGIN
+        EXECUTE 'SELECT 1 FROM public.audit_telemetry_purge_policy LIMIT 1';
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'ROLE CHECK FAILED: auth_service_login unexpectedly read public.audit_telemetry_purge_policy!';
+    END IF;
+
+    v_denied := FALSE;
+    BEGIN
         EXECUTE 'CREATE TABLE public._r5_unauth_auth_ddl (id INT)';
     EXCEPTION WHEN insufficient_privilege THEN
         v_denied := TRUE;

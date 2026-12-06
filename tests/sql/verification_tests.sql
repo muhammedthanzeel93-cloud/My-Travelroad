@@ -252,16 +252,44 @@ BEGIN
             RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login anonymized % telemetry rows instead of 1!', v_row_cnt;
         END IF;
 
-        DELETE FROM public.audit_log_telemetry WHERE audit_log_id = v_log_id;
-        GET DIAGNOSTICS v_row_cnt = ROW_COUNT;
-        IF v_row_cnt <> 1 THEN
-            RAISE EXCEPTION 'TEST 17B FAILED: audit_maintenance_login deleted % telemetry rows instead of 1!', v_row_cnt;
+        v_denied := FALSE;
+        BEGIN
+            DELETE FROM public.audit_log_telemetry WHERE audit_log_id = v_log_id;
+        EXCEPTION WHEN insufficient_privilege THEN
+            v_denied := TRUE;
+        END;
+        IF NOT v_denied THEN
+            RAISE EXCEPTION 'TEST 17B FAILED (F1): audit_maintenance_login unexpectedly holds direct DELETE on audit_log_telemetry!';
+        END IF;
+
+        v_denied := FALSE;
+        BEGIN
+            PERFORM public.purge_eligible_audit_log_telemetry(100);
+        EXCEPTION WHEN raise_exception THEN
+            v_denied := TRUE;
+        END;
+        IF NOT v_denied THEN
+            RAISE EXCEPTION 'TEST 17B FAILED (F1): purge_eligible_audit_log_telemetry succeeded while policy was disabled/unapproved!';
+        END IF;
+
+        v_denied := FALSE;
+        BEGIN
+            INSERT INTO public.audit_maintenance_runs (
+                event_type, execution_status, worker_instance_id, started_at, operational_metadata
+            ) VALUES (
+                'audit.maintenance_cycle', 'succeeded', 'test17b-bad-meta', CURRENT_TIMESTAMP, '{"secret_key":"leak"}'::jsonb
+            );
+        EXCEPTION WHEN check_violation THEN
+            v_denied := TRUE;
+        END;
+        IF NOT v_denied THEN
+            RAISE EXCEPTION 'TEST 17B FAILED (F2): audit_maintenance_runs accepted unsafe operational_metadata!';
         END IF;
 
         INSERT INTO public.audit_maintenance_runs (
-            id, event_type, execution_status, worker_instance_id, started_at, completed_at, batches_processed, rows_scanned, rows_anonymized, rows_purged
+            id, event_type, execution_status, worker_instance_id, started_at, completed_at, batches_processed, rows_scanned, rows_anonymized, rows_purged, operational_metadata
         ) VALUES (
-            v_sweep_log_id, 'audit.telemetry_anonymize_batch', 'succeeded', 'test17b-worker', CURRENT_TIMESTAMP - INTERVAL '1 second', CURRENT_TIMESTAMP, 1, 1, 1, 1
+            v_sweep_log_id, 'audit.telemetry_anonymize_batch', 'succeeded', 'test17b-worker', CURRENT_TIMESTAMP - INTERVAL '1 second', CURRENT_TIMESTAMP, 1, 1, 1, 0, '{"mode":"role_check","batchLimit":500}'::jsonb
         );
 
         v_denied := FALSE;
@@ -360,6 +388,71 @@ BEGIN
         RAISE;
     END;
     EXECUTE 'RESET ROLE';
+
+    -- 4b. Test 17B Purge Eligibility Boundary Proof (F1: 4 negative cohorts blocked + 1 eligible row purged)
+    DECLARE
+        v_c1_not_anon UUID := gen_random_uuid();
+        v_c2_null_anon_at UUID := gen_random_uuid();
+        v_c3_in_grace UUID := gen_random_uuid();
+        v_c4_policy_unexpired UUID := gen_random_uuid();
+        v_c5_eligible UUID := gen_random_uuid();
+        v_purged_cnt INT;
+        v_remaining_ineligible INT;
+        v_eligible_still_present BOOLEAN;
+        v_parent_logs_cnt INT;
+    BEGIN
+        INSERT INTO public.audit_logs (id, actor_account_id, actor_role, action, entity_type, entity_id)
+        VALUES
+            (v_c1_not_anon, '00000000-0000-4000-8000-000000000001'::uuid, 'super_admin', 'R8_COHORT_1', 'telemetry', v_c1_not_anon::text),
+            (v_c2_null_anon_at, '00000000-0000-4000-8000-000000000001'::uuid, 'super_admin', 'R8_COHORT_2', 'telemetry', v_c2_null_anon_at::text),
+            (v_c3_in_grace, '00000000-0000-4000-8000-000000000001'::uuid, 'super_admin', 'R8_COHORT_3', 'telemetry', v_c3_in_grace::text),
+            (v_c4_policy_unexpired, '00000000-0000-4000-8000-000000000001'::uuid, 'super_admin', 'R8_COHORT_4', 'telemetry', v_c4_policy_unexpired::text),
+            (v_c5_eligible, '00000000-0000-4000-8000-000000000001'::uuid, 'super_admin', 'R8_COHORT_5', 'telemetry', v_c5_eligible::text);
+
+        INSERT INTO public.audit_log_telemetry (audit_log_id, retention_expires_at, is_anonymized, anonymized_at)
+        VALUES
+            (v_c1_not_anon, CURRENT_TIMESTAMP - INTERVAL '40 days', FALSE, NULL),
+            (v_c2_null_anon_at, CURRENT_TIMESTAMP - INTERVAL '40 days', TRUE, NULL),
+            (v_c3_in_grace, CURRENT_TIMESTAMP - INTERVAL '40 days', TRUE, CURRENT_TIMESTAMP - INTERVAL '5 days'),
+            (v_c4_policy_unexpired, CURRENT_TIMESTAMP + INTERVAL '10 days', TRUE, CURRENT_TIMESTAMP - INTERVAL '40 days'),
+            (v_c5_eligible, CURRENT_TIMESTAMP - INTERVAL '40 days', TRUE, CURRENT_TIMESTAMP - INTERVAL '40 days');
+
+        UPDATE public.audit_telemetry_purge_policy
+        SET purge_enabled = TRUE, purge_grace_days = 30
+        WHERE id = 1;
+
+        EXECUTE 'SET LOCAL ROLE audit_maintenance_login';
+        BEGIN
+            SELECT public.purge_eligible_audit_log_telemetry(100) INTO v_purged_cnt;
+            IF v_purged_cnt <> 1 THEN
+                RAISE EXCEPTION 'TEST 17B FAILED (F1): Expected exactly 1 eligible telemetry row purged, got %!', v_purged_cnt;
+            END IF;
+
+            SELECT COUNT(*) INTO v_remaining_ineligible
+            FROM public.audit_log_telemetry
+            WHERE audit_log_id IN (v_c1_not_anon, v_c2_null_anon_at, v_c3_in_grace, v_c4_policy_unexpired);
+            IF v_remaining_ineligible <> 4 THEN
+                RAISE EXCEPTION 'TEST 17B FAILED (F1): Expected all 4 ineligible cohorts preserved, found %!', v_remaining_ineligible;
+            END IF;
+
+            SELECT EXISTS (SELECT 1 FROM public.audit_log_telemetry WHERE audit_log_id = v_c5_eligible)
+            INTO v_eligible_still_present;
+            IF v_eligible_still_present THEN
+                RAISE EXCEPTION 'TEST 17B FAILED (F1): Eligible telemetry row was not purged!';
+            END IF;
+        EXCEPTION WHEN OTHERS THEN
+            EXECUTE 'RESET ROLE';
+            RAISE;
+        END;
+        EXECUTE 'RESET ROLE';
+
+        SELECT COUNT(*) INTO v_parent_logs_cnt
+        FROM public.audit_logs
+        WHERE id IN (v_c1_not_anon, v_c2_null_anon_at, v_c3_in_grace, v_c4_policy_unexpired, v_c5_eligible);
+        IF v_parent_logs_cnt <> 5 THEN
+            RAISE EXCEPTION 'TEST 17B FAILED (F1): Immutable parent audit_logs rows altered by telemetry purge (count=%)!', v_parent_logs_cnt;
+        END IF;
+    END;
 
     -- 5. migration_owner: non-superuser CREATE / ALTER / DROP DDL succeeds
     EXECUTE 'SET LOCAL ROLE migration_owner';

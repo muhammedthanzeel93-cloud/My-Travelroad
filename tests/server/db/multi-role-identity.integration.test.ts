@@ -1030,7 +1030,7 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       "audit_maintenance_login UPDATE audit_log_telemetry.audit_log_id"
     );
 
-    // 4. Approved Stage 1 anonymization UPDATE & Stage 2 DELETE succeed via audit_maintenance_login
+    // 4. Approved Stage 1 anonymization UPDATE succeeds; direct DELETE is denied (42501) and default purge fails closed
     const anonymizedCount = await auditClient.$executeRaw`
       UPDATE public.audit_log_telemetry
       SET is_anonymized = TRUE,
@@ -1044,6 +1044,23 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       WHERE audit_log_id = ${createdAuditLogId}::uuid
     `;
     expect(anonymizedCount).toBe(1);
+
+    await expectPostgresPermissionDenied(
+      auditClient.$executeRaw`
+        DELETE FROM public.audit_log_telemetry
+        WHERE audit_log_id = ${createdAuditLogId}::uuid
+      `,
+      "audit_maintenance_login direct DELETE audit_log_telemetry"
+    );
+
+    await expect(
+      auditClient.$queryRaw`SELECT public.purge_eligible_audit_log_telemetry(100) AS purged`
+    ).rejects.toThrow(/PURGE_POLICY_DISABLED|P0001/i);
+
+    await expectPostgresPermissionDenied(
+      auditClient.$queryRaw`SELECT 1 FROM public.audit_telemetry_purge_policy LIMIT 1`,
+      "audit_maintenance_login SELECT audit_telemetry_purge_policy"
+    );
 
     // Record bounded maintenance execution summary in append-only audit_maintenance_runs
     const startedAt = new Date(Date.now() - 1000);
@@ -1060,7 +1077,7 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
         rowsPurged: 0,
         poisonRowsSkipped: 0,
         watermarkAuditLogId: createdAuditLogId,
-        operationalMetadata: { integrationProbe: true },
+        operationalMetadata: { mode: "integration_test", batchLimit: 500 },
       },
     });
     expect(createdRun.eventType).toBe("audit.telemetry_anonymize_batch");
@@ -1071,17 +1088,17 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
     });
     expect(fetchedByAudit?.id).toBe(createdRun.id);
 
-    // Stage 2 telemetry DELETE preserves parent audit_logs entry
-    const deletedTelemetryCount = await auditClient.$executeRaw`
-      DELETE FROM public.audit_log_telemetry
-      WHERE audit_log_id = ${createdAuditLogId}::uuid
-    `;
-    expect(deletedTelemetryCount).toBe(1);
-
+    // Anonymized telemetry shell and immutable parent audit_logs entry both remain preserved
     const parentStillPresent = await clients.bootstrap.$queryRaw<Array<{ id: string }>>`
       SELECT id::text AS id FROM public.audit_logs WHERE id = ${createdAuditLogId}::uuid
     `;
     expect(parentStillPresent).toHaveLength(1);
+    const telemetryStillPresent = await clients.bootstrap.$queryRaw<Array<{ audit_log_id: string }>>`
+      SELECT audit_log_id::text AS audit_log_id
+      FROM public.audit_log_telemetry
+      WHERE audit_log_id = ${createdAuditLogId}::uuid
+    `;
+    expect(telemetryStillPresent).toHaveLength(1);
 
     // 5. Immutability & unauthorized runtime role boundaries on audit_maintenance_runs
     await expectPostgresPermissionDenied(
@@ -1141,5 +1158,277 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       clients.auth.auditMaintenanceRun.findFirst(),
       "auth_service_login SELECT audit_maintenance_runs"
     );
+  });
+
+  it("12. enforces database-level telemetry purge eligibility & maintenance operational_metadata safety (TASK 02-B3-C1-R1)", async () => {
+    expect(auditClient).toBeDefined();
+    if (!auditClient) {
+      throw new Error("Expected TEST_AUDIT_DATABASE_URL client to be initialized.");
+    }
+
+    // F1: Other runtime roles cannot invoke purge function or mutate purge policy
+    await expectPostgresPermissionDenied(
+      clients.app.$queryRaw`SELECT public.purge_eligible_audit_log_telemetry(10)`,
+      "app_user_login EXECUTE purge_eligible_audit_log_telemetry"
+    );
+    await expectPostgresPermissionDenied(
+      clients.auth.$queryRaw`SELECT public.purge_eligible_audit_log_telemetry(10)`,
+      "auth_service_login EXECUTE purge_eligible_audit_log_telemetry"
+    );
+    await expectPostgresPermissionDenied(
+      clients.admin.$queryRaw`SELECT public.purge_eligible_audit_log_telemetry(10)`,
+      "admin_service_login EXECUTE purge_eligible_audit_log_telemetry"
+    );
+    await expectPostgresPermissionDenied(
+      clients.admin.$executeRaw`UPDATE public.audit_telemetry_purge_policy SET purge_enabled = TRUE WHERE id = 1`,
+      "admin_service_login UPDATE audit_telemetry_purge_policy"
+    );
+    await expectPostgresPermissionDenied(
+      auditClient.$executeRaw`UPDATE public.audit_telemetry_purge_policy SET purge_enabled = TRUE WHERE id = 1`,
+      "audit_maintenance_login UPDATE audit_telemetry_purge_policy"
+    );
+
+    // Invalid batch_limit arguments reject with 22023
+    for (const invalidLimit of [0, -1, 1001]) {
+      await expect(
+        auditClient.$queryRaw`SELECT public.purge_eligible_audit_log_telemetry(${invalidLimit}::integer)`
+      ).rejects.toThrow(/INVALID_BATCH_LIMIT|22023/i);
+    }
+
+    const c1NotAnon = crypto.randomUUID();
+    const c2NullAnonAt = crypto.randomUUID();
+    const c3InGrace = crypto.randomUUID();
+    const c4PolicyUnexpired = crypto.randomUUID();
+    const c5Eligible = crypto.randomUUID();
+    const cohortIds = [c1NotAnon, c2NullAnonAt, c3InGrace, c4PolicyUnexpired, c5Eligible];
+
+    try {
+      for (const id of cohortIds) {
+        await clients.bootstrap.$executeRaw`
+          INSERT INTO public.audit_logs (
+            id, actor_account_id, actor_role, action, entity_type, entity_id
+          ) VALUES (
+            ${id}::uuid,
+            '00000000-0000-4000-8000-000000000001'::uuid,
+            'super_admin',
+            'C1R1_PURGE_COHORT_TEST',
+            'telemetry',
+            ${id}
+          )
+        `;
+      }
+
+      // 1. is_anonymized = FALSE
+      await clients.bootstrap.$executeRaw`
+        INSERT INTO public.audit_log_telemetry (audit_log_id, retention_expires_at, is_anonymized, anonymized_at)
+        VALUES (${c1NotAnon}::uuid, CURRENT_TIMESTAMP - INTERVAL '40 days', FALSE, NULL)
+      `;
+      // 2. is_anonymized = TRUE but anonymized_at IS NULL
+      await clients.bootstrap.$executeRaw`
+        INSERT INTO public.audit_log_telemetry (audit_log_id, retention_expires_at, is_anonymized, anonymized_at)
+        VALUES (${c2NullAnonAt}::uuid, CURRENT_TIMESTAMP - INTERVAL '40 days', TRUE, NULL)
+      `;
+      // 3. anonymized_at within 30-day test grace period
+      await clients.bootstrap.$executeRaw`
+        INSERT INTO public.audit_log_telemetry (audit_log_id, retention_expires_at, is_anonymized, anonymized_at)
+        VALUES (${c3InGrace}::uuid, CURRENT_TIMESTAMP - INTERVAL '40 days', TRUE, CURRENT_TIMESTAMP - INTERVAL '5 days')
+      `;
+      // 4. retention policy does not permit purge (future retention_expires_at)
+      await clients.bootstrap.$executeRaw`
+        INSERT INTO public.audit_log_telemetry (audit_log_id, retention_expires_at, is_anonymized, anonymized_at)
+        VALUES (${c4PolicyUnexpired}::uuid, CURRENT_TIMESTAMP + INTERVAL '10 days', TRUE, CURRENT_TIMESTAMP - INTERVAL '40 days')
+      `;
+      // 5. eligible: anonymized, non-null anonymized_at, retention expired, past 30-day test grace period
+      await clients.bootstrap.$executeRaw`
+        INSERT INTO public.audit_log_telemetry (audit_log_id, retention_expires_at, is_anonymized, anonymized_at)
+        VALUES (${c5Eligible}::uuid, CURRENT_TIMESTAMP - INTERVAL '40 days', TRUE, CURRENT_TIMESTAMP - INTERVAL '40 days')
+      `;
+
+      // Default unconfigured policy remains fail-closed even with eligible cohort row seeded
+      await expect(
+        auditClient.$queryRaw`SELECT public.purge_eligible_audit_log_telemetry(100) AS purged`
+      ).rejects.toThrow(/PURGE_POLICY_DISABLED|P0001/i);
+
+      // Enable isolated test purge policy cleanly inside try/finally
+      await clients.bootstrap.$executeRaw`
+        UPDATE public.audit_telemetry_purge_policy
+        SET purge_enabled = TRUE, purge_grace_days = 30
+        WHERE id = 1
+      `;
+
+      const purgeResult = await auditClient.$queryRaw<Array<{ purged: number }>>`
+        SELECT public.purge_eligible_audit_log_telemetry(100) AS purged
+      `;
+      expect(purgeResult[0]?.purged).toBe(1);
+
+      const remainingTelemetry = await clients.bootstrap.$queryRaw<Array<{ audit_log_id: string }>>`
+        SELECT audit_log_id::text AS audit_log_id
+        FROM public.audit_log_telemetry
+        WHERE audit_log_id IN (
+          ${c1NotAnon}::uuid,
+          ${c2NullAnonAt}::uuid,
+          ${c3InGrace}::uuid,
+          ${c4PolicyUnexpired}::uuid,
+          ${c5Eligible}::uuid
+        )
+      `;
+      const remainingSet = new Set(remainingTelemetry.map((row) => row.audit_log_id));
+      expect(remainingSet.has(c1NotAnon)).toBe(true);
+      expect(remainingSet.has(c2NullAnonAt)).toBe(true);
+      expect(remainingSet.has(c3InGrace)).toBe(true);
+      expect(remainingSet.has(c4PolicyUnexpired)).toBe(true);
+      expect(remainingSet.has(c5Eligible)).toBe(false);
+
+      // Parent audit_logs rows must remain completely intact and immutable
+      const parentLogs = await clients.bootstrap.$queryRaw<Array<{ id: string }>>`
+        SELECT id::text AS id
+        FROM public.audit_logs
+        WHERE id IN (
+          ${c1NotAnon}::uuid,
+          ${c2NullAnonAt}::uuid,
+          ${c3InGrace}::uuid,
+          ${c4PolicyUnexpired}::uuid,
+          ${c5Eligible}::uuid
+        )
+      `;
+      expect(parentLogs).toHaveLength(5);
+
+      // Second invocation finds zero eligible rows and leaves all 4 ineligible cohorts untouched
+      const secondPurge = await auditClient.$queryRaw<Array<{ purged: number }>>`
+        SELECT public.purge_eligible_audit_log_telemetry(100) AS purged
+      `;
+      expect(secondPurge[0]?.purged).toBe(0);
+    } finally {
+      await clients.bootstrap.$executeRaw`
+        UPDATE public.audit_telemetry_purge_policy
+        SET purge_enabled = FALSE, purge_grace_days = NULL
+        WHERE id = 1
+      `;
+      await clients.bootstrap.$executeRaw`
+        DELETE FROM public.audit_log_telemetry
+        WHERE audit_log_id IN (
+          ${c1NotAnon}::uuid,
+          ${c2NullAnonAt}::uuid,
+          ${c3InGrace}::uuid,
+          ${c4PolicyUnexpired}::uuid,
+          ${c5Eligible}::uuid
+        )
+      `;
+    }
+
+    // F2: Valid operational metadata (full allowlist + empty {}) succeeds
+    const startedAt = new Date(Date.now() - 1000);
+    const validMeta = {
+      mode: "once",
+      phase: "purge",
+      lockBackend: "redis_and_pg_xact",
+      sqlState: "40P01",
+      batchLimit: 500,
+      batchIndex: 2,
+      durationMs: 42,
+      exitCode: 0,
+      attemptCount: 1,
+      skippedLocked: false,
+      dryRun: false,
+      lockAcquired: true,
+    };
+    const runWithFullMeta = await auditClient.auditMaintenanceRun.create({
+      data: {
+        eventType: "audit.telemetry_purge_batch",
+        executionStatus: "succeeded",
+        workerInstanceId: "c1r1-meta-valid-worker",
+        startedAt,
+        completedAt: new Date(),
+        batchesProcessed: 1,
+        rowsScanned: 1,
+        rowsAnonymized: 0,
+        rowsPurged: 1,
+        poisonRowsSkipped: 0,
+        operationalMetadata: validMeta,
+      },
+    });
+    expect(runWithFullMeta.operationalMetadata).toEqual(validMeta);
+
+    const runWithEmptyMeta = await auditClient.auditMaintenanceRun.create({
+      data: {
+        eventType: "audit.maintenance_heartbeat",
+        executionStatus: "succeeded",
+        workerInstanceId: "c1r1-meta-empty-worker",
+        startedAt,
+        operationalMetadata: {},
+      },
+    });
+    expect(runWithEmptyMeta.operationalMetadata).toEqual({});
+
+    // F2: Negative operational_metadata matrix must fail loudly (23514) without silent stripping
+    const rejectedPayloads: unknown[] = [
+      { mode: { password: "SecretPassword123" } },
+      { details: { api_key: "sk_live_secret_123" } },
+      { api_key: "sk_live_123" },
+      { "Api-Key": "sk_live_123" },
+      { client_secret: "secret_xyz" },
+      { "Client-Secret": "secret_xyz" },
+      { access_token: "tok_abc" },
+      { "Access-Token": "tok_abc" },
+      { refresh_token: "ref_abc" },
+      { passwordHash: "hash_val" },
+      { database_url: "postgres://user:pw@host:5432/db" },
+      { REDIS_URL: "rediss://:pw@redis:6380" },
+      { "Set-Cookie": "sid=secret" },
+      { actor_email: "admin@mytravelroad.local" },
+      { ip_address: "192.0.2.50" },
+      { Batch_Limit: 500 },
+      { mode: "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig" },
+      { sqlState: "postgres://u:p@h/d" },
+      { mode: "admin@mytravelroad.local" },
+      { phase: "192.0.2.50" },
+      { batchLimit: "500" },
+      { batchLimit: 1.5 },
+      { durationMs: -1 },
+      [],
+      "raw-string",
+      123,
+    ];
+
+    for (const payload of rejectedPayloads) {
+      await expect(
+        auditClient.$executeRaw`
+          INSERT INTO public.audit_maintenance_runs (
+            event_type, execution_status, worker_instance_id, started_at, operational_metadata
+          ) VALUES (
+            'audit.maintenance_cycle',
+            'succeeded',
+            'c1r1-meta-reject-worker',
+            CURRENT_TIMESTAMP,
+            ${JSON.stringify(payload)}::jsonb
+          )
+        `
+      ).rejects.toThrow(/ck_audit_maint_runs_metadata_safe|ck_audit_maint_runs_metadata_object_bounded|23514|check constraint/i);
+    }
+
+    // Explicit JSON null and > 8192 byte payloads must reject cleanly
+    await expect(
+      auditClient.$executeRaw`
+        INSERT INTO public.audit_maintenance_runs (
+          event_type, execution_status, worker_instance_id, started_at, operational_metadata
+        ) VALUES (
+          'audit.maintenance_cycle', 'succeeded', 'c1r1-meta-null-worker', CURRENT_TIMESTAMP, 'null'::jsonb
+        )
+      `
+    ).rejects.toThrow(/ck_audit_maint_runs_metadata_safe|ck_audit_maint_runs_metadata_object_bounded|23514|check constraint/i);
+
+    await expect(
+      auditClient.$executeRaw`
+        INSERT INTO public.audit_maintenance_runs (
+          event_type, execution_status, worker_instance_id, started_at, operational_metadata
+        ) VALUES (
+          'audit.maintenance_cycle',
+          'succeeded',
+          'c1r1-meta-oversized-worker',
+          CURRENT_TIMESTAMP,
+          jsonb_build_object('oversizedNote', repeat('X', 9000))
+        )
+      `
+    ).rejects.toThrow(/ck_audit_maint_runs_metadata_safe|ck_audit_maint_runs_metadata_object_bounded|23514|check constraint/i);
   });
 });
