@@ -43,6 +43,8 @@ import {
   connectAuditDatabase,
   disconnectAuditDatabase,
   hasActiveAuditClient,
+  isAuditConnectionInFlight,
+  isAuditDisconnectInFlight,
 } from "../../../src/lib/db";
 import { bootstrap } from "../../../src/server/index";
 
@@ -635,5 +637,328 @@ describe("Audit Maintenance Worker Foundation & Configuration (TASK 02-B3-D1)", 
     expect(dummyClient.$disconnect).toHaveBeenCalledTimes(1);
     expect(isAuditWorkerRunning()).toBe(false);
     expect(hasActiveAuditClient()).toBe(false);
+  });
+
+  it("15. Test A — cancels underlying connection on timeout and disconnects late $connect() / identity resolution without activating client (TASK 02-B3-D1-R1)", async () => {
+    vi.useFakeTimers();
+    try {
+      // Subcase A1: $connect() remains pending past connectTimeoutMs AND dbDisconnectTimeoutMs, then resolves late
+      const deferredConnect = createDeferred<void>();
+      const lateClient = makeMockAuditClient({
+        $connect: vi.fn(() => deferredConnect.promise),
+      });
+
+      const startPromise = startAuditMaintenanceWorker({
+        env: buildValidWorkerEnv({
+          AUDIT_WORKER_CONNECT_TIMEOUT_MS: "100",
+          AUDIT_WORKER_DB_DISCONNECT_TIMEOUT_MS: "120",
+        }),
+        connectOptions: {
+          clientFactory: () => lateClient,
+          identityExecutor: async () => VALID_AUDIT_IDENTITY,
+        },
+        privilegeVerifier: async () => VALID_PRIVILEGE_SNAPSHOT,
+      });
+      const timeoutAssertion = expect(startPromise).rejects.toThrow(
+        /AUDIT WORKER STARTUP TIMED OUT after 100ms/
+      );
+
+      // Expire connectTimeoutMs (100ms) -> initiates disconnectAuditDatabase() cancellation synchronously
+      await vi.advanceTimersByTimeAsync(100);
+      expect(isAuditWorkerShuttingDown()).toBe(true);
+      expect(isAuditConnectionInFlight()).toBe(true);
+
+      // Expire dbDisconnectTimeoutMs (120ms) while $connect() is still pending -> startup rejects with timeout error
+      await vi.advanceTimersByTimeAsync(120);
+      await timeoutAssertion;
+      expect(isAuditWorkerRunning()).toBe(false);
+      expect(isAuditWorkerStarting()).toBe(false);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(lateClient.$disconnect).not.toHaveBeenCalled();
+
+      // Resolve the underlying $connect() afterward -> late connection is immediately disconnected once and never activates
+      deferredConnect.resolve();
+      await vi.runAllTimersAsync();
+      await Promise.resolve();
+
+      expect(lateClient.$disconnect).toHaveBeenCalledTimes(1);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(isAuditWorkerRunning()).toBe(false);
+      expect(isAuditConnectionInFlight()).toBe(false);
+      expect(isAuditDisconnectInFlight()).toBe(false);
+
+      // Repeated disconnect calls do not re-invoke $disconnect()
+      await disconnectAuditDatabase(lateClient);
+      expect(lateClient.$disconnect).toHaveBeenCalledTimes(1);
+
+      // Subcase A2: $connect() succeeds, identity verification resolves late AFTER connectTimeoutMs
+      const deferredIdentity = createDeferred<typeof VALID_AUDIT_IDENTITY>();
+      const identityLateClient = makeMockAuditClient();
+
+      const startIdentityPromise = startAuditMaintenanceWorker({
+        env: buildValidWorkerEnv({
+          AUDIT_WORKER_CONNECT_TIMEOUT_MS: "100",
+          AUDIT_WORKER_DB_DISCONNECT_TIMEOUT_MS: "500",
+        }),
+        connectOptions: {
+          clientFactory: () => identityLateClient,
+          identityExecutor: () => deferredIdentity.promise,
+        },
+        privilegeVerifier: async () => VALID_PRIVILEGE_SNAPSHOT,
+      });
+      const identityTimeoutAssertion = expect(startIdentityPromise).rejects.toThrow(
+        /AUDIT WORKER STARTUP TIMED OUT after 100ms/
+      );
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(identityLateClient.$connect).toHaveBeenCalledTimes(1);
+      expect(isAuditWorkerShuttingDown()).toBe(true);
+
+      // Resolve identity check afterward inside bounded cleanup window
+      deferredIdentity.resolve(VALID_AUDIT_IDENTITY);
+      await vi.runAllTimersAsync();
+      await identityTimeoutAssertion;
+
+      expect(identityLateClient.$disconnect).toHaveBeenCalledTimes(1);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(isAuditWorkerRunning()).toBe(false);
+      expect(isAuditWorkerStarting()).toBe(false);
+      expect(isAuditConnectionInFlight()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("16. Test B — rejects cleanly on timeout and suppresses late $connect() rejection with zero unhandledRejections (TASK 02-B3-D1-R1)", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    vi.useFakeTimers();
+
+    try {
+      const deferredConnect = createDeferred<void>();
+      const rejectingClient = makeMockAuditClient({
+        $connect: vi.fn(() => deferredConnect.promise),
+      });
+
+      const startPromise = startAuditMaintenanceWorker({
+        env: buildValidWorkerEnv({
+          AUDIT_WORKER_CONNECT_TIMEOUT_MS: "100",
+          AUDIT_WORKER_DB_DISCONNECT_TIMEOUT_MS: "120",
+        }),
+        connectOptions: {
+          clientFactory: () => rejectingClient,
+          identityExecutor: async () => VALID_AUDIT_IDENTITY,
+        },
+        privilegeVerifier: async () => VALID_PRIVILEGE_SNAPSHOT,
+      });
+      const timeoutAssertion = expect(startPromise).rejects.toThrow(
+        /AUDIT WORKER STARTUP TIMED OUT after 100ms/
+      );
+
+      await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(120);
+      await timeoutAssertion;
+      expect(hasActiveAuditClient()).toBe(false);
+
+      // Reject the underlying $connect() afterward with embedded secret URL
+      deferredConnect.reject(
+        new Error(`Late ECONNRESET on postgresql://audit_maintenance_login:${TEST_SECRET}@db.example.com/prod`)
+      );
+      await vi.runAllTimersAsync();
+      await Promise.resolve();
+
+      expect(unhandled).toEqual([]);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(isAuditWorkerRunning()).toBe(false);
+      expect(isAuditWorkerStarting()).toBe(false);
+      expect(isAuditConnectionInFlight()).toBe(false);
+      expect(isAuditDisconnectInFlight()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("17. Test C — coalesces concurrent timeout and cancellation teardown to a single $disconnect() and clears lifecycle state (TASK 02-B3-D1-R1)", async () => {
+    vi.useFakeTimers();
+    try {
+      const deferredConnect = createDeferred<void>();
+      const raceClient = makeMockAuditClient({
+        $connect: vi.fn(() => deferredConnect.promise),
+      });
+      const disconnectSpy = vi.fn(disconnectAuditDatabase);
+
+      const startPromise = startAuditMaintenanceWorker({
+        env: buildValidWorkerEnv({
+          AUDIT_WORKER_CONNECT_TIMEOUT_MS: "100",
+          AUDIT_WORKER_DB_DISCONNECT_TIMEOUT_MS: "500",
+        }),
+        connectOptions: {
+          clientFactory: () => raceClient,
+          identityExecutor: async () => VALID_AUDIT_IDENTITY,
+        },
+        disconnectAuditFn: disconnectSpy,
+        privilegeVerifier: async () => VALID_PRIVILEGE_SNAPSHOT,
+      });
+      const timeoutAssertion = expect(startPromise).rejects.toThrow(
+        /AUDIT WORKER STARTUP TIMED OUT after 100ms/
+      );
+
+      // Trigger connection timeout AND concurrent stopAuditMaintenanceWorker() cancellation on same boundary
+      await vi.advanceTimersByTimeAsync(100);
+      const cancelPromise = stopAuditMaintenanceWorker({
+        signal: "SIGTERM",
+        timeoutMs: 500,
+      });
+      const secondCancelPromise = stopAuditMaintenanceWorker({
+        signal: "SIGINT",
+        timeoutMs: 500,
+      });
+
+      // Shared disconnectFn invoked strictly once despite both timeout & concurrent cancellations
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
+
+      deferredConnect.resolve();
+      await vi.runAllTimersAsync();
+      await timeoutAssertion;
+
+      const [stopRes1, stopRes2] = await Promise.all([cancelPromise, secondCancelPromise]);
+      expect(stopRes1.ok).toBe(true);
+      expect(stopRes1.abortedPartialStartup).toBe(true);
+      expect(stopRes2).toEqual(stopRes1);
+      expect(raceClient.$disconnect).toHaveBeenCalledTimes(1);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(isAuditWorkerRunning()).toBe(false);
+      expect(isAuditWorkerStarting()).toBe(false);
+      expect(isAuditConnectionInFlight()).toBe(false);
+      expect(isAuditDisconnectInFlight()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("18. Test D — preserves original timeout error when cancellation cleanup fails and scrubs logged credentials (TASK 02-B3-D1-R1)", async () => {
+    vi.useFakeTimers();
+    try {
+      const deferredConnect = createDeferred<void>();
+      const failingCleanupClient = makeMockAuditClient({
+        $connect: vi.fn(() => deferredConnect.promise),
+        $disconnect: vi
+          .fn()
+          .mockRejectedValue(
+            new Error(`Teardown EIO on postgresql://audit_maintenance_login:${TEST_SECRET}@db.example.com/prod`)
+          ),
+      });
+
+      const loggedRecords: Array<{ level: string; msg: string; payload?: unknown }> = [];
+      const capturedLog = {
+        info: (payload: unknown, msg?: string) =>
+          loggedRecords.push({ level: "info", msg: String(msg ?? payload), payload }),
+        error: (payload: unknown, msg?: string) =>
+          loggedRecords.push({ level: "error", msg: String(msg ?? payload), payload }),
+        fatal: (payload: unknown, msg?: string) =>
+          loggedRecords.push({ level: "fatal", msg: String(msg ?? payload), payload }),
+      };
+
+      const startPromise = startAuditMaintenanceWorker({
+        env: buildValidWorkerEnv({
+          AUDIT_WORKER_CONNECT_TIMEOUT_MS: "100",
+          AUDIT_WORKER_DB_DISCONNECT_TIMEOUT_MS: "500",
+        }),
+        connectOptions: {
+          clientFactory: () => failingCleanupClient,
+          identityExecutor: async () => VALID_AUDIT_IDENTITY,
+        },
+        privilegeVerifier: async () => VALID_PRIVILEGE_SNAPSHOT,
+        log: capturedLog,
+      });
+
+      let caughtError: unknown;
+      const caughtPromise = startPromise.catch((err) => {
+        caughtError = err;
+      });
+
+      await vi.advanceTimersByTimeAsync(100);
+      deferredConnect.resolve();
+      await vi.runAllTimersAsync();
+      await caughtPromise;
+
+      expect(caughtError).toBeInstanceOf(AuditWorkerLifecycleError);
+      expect((caughtError as Error).message).toMatch(/AUDIT WORKER STARTUP TIMED OUT after 100ms/);
+      expect((caughtError as Error).message).not.toContain("Teardown EIO");
+      expect((caughtError as Error).message).not.toContain(TEST_SECRET);
+
+      expect(failingCleanupClient.$disconnect).toHaveBeenCalledTimes(1);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(isAuditWorkerRunning()).toBe(false);
+      expect(isAuditWorkerStarting()).toBe(false);
+
+      const serializedLogs = JSON.stringify(loggedRecords);
+      expect(serializedLogs).toContain("worker.startup.cleanup_failed");
+      expect(serializedLogs).not.toContain(TEST_SECRET);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("19. Test E — allows a fresh worker with a new PrismaClient to start and shut down normally after timeout cancellation settles (TASK 02-B3-D1-R1)", async () => {
+    vi.useFakeTimers();
+    try {
+      const deferredConnect = createDeferred<void>();
+      const timedOutClient = makeMockAuditClient({
+        $connect: vi.fn(() => deferredConnect.promise),
+      });
+
+      const failedStart = startAuditMaintenanceWorker({
+        env: buildValidWorkerEnv({
+          AUDIT_WORKER_CONNECT_TIMEOUT_MS: "100",
+          AUDIT_WORKER_DB_DISCONNECT_TIMEOUT_MS: "500",
+        }),
+        connectOptions: {
+          clientFactory: () => timedOutClient,
+          identityExecutor: async () => VALID_AUDIT_IDENTITY,
+        },
+        privilegeVerifier: async () => VALID_PRIVILEGE_SNAPSHOT,
+      });
+      const timeoutAssertion = expect(failedStart).rejects.toThrow(
+        /AUDIT WORKER STARTUP TIMED OUT after 100ms/
+      );
+
+      await vi.advanceTimersByTimeAsync(100);
+      deferredConnect.resolve();
+      await vi.runAllTimersAsync();
+      await timeoutAssertion;
+
+      expect(timedOutClient.$disconnect).toHaveBeenCalledTimes(1);
+      expect(hasActiveAuditClient()).toBe(false);
+      expect(isAuditWorkerRunning()).toBe(false);
+      expect(isAuditWorkerStarting()).toBe(false);
+
+      // Fresh client recovers cleanly in a subsequent worker startup & shutdown cycle
+      const freshClient = makeMockAuditClient();
+      const recoveredWorker = await startAuditMaintenanceWorker({
+        env: buildValidWorkerEnv(),
+        connectOptions: {
+          clientFactory: () => freshClient,
+          identityExecutor: async () => VALID_AUDIT_IDENTITY,
+        },
+        privilegeVerifier: async () => VALID_PRIVILEGE_SNAPSHOT,
+      });
+
+      expect(isAuditWorkerRunning()).toBe(true);
+      expect(hasActiveAuditClient()).toBe(true);
+      expect(freshClient.$connect).toHaveBeenCalledTimes(1);
+      expect(recoveredWorker.getStatus().foundationOnly).toBe(true);
+
+      const closeRes = await recoveredWorker.close({ signal: "SIGTERM" });
+      expect(closeRes.ok).toBe(true);
+      expect(closeRes.exitCode).toBe(0);
+      expect(freshClient.$disconnect).toHaveBeenCalledTimes(1);
+      expect(isAuditWorkerRunning()).toBe(false);
+      expect(hasActiveAuditClient()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -154,7 +154,33 @@ interface InFlightWorkerStartup {
   log?: LifecycleLogSink;
   settlementPromise: Promise<void>;
   resolveSettlement: () => void;
+  disconnectPromise: Promise<void> | null;
+  dispatchedClientDisconnect: boolean;
+  disconnectedClients: WeakSet<PrismaClient>;
   teardownPromise: Promise<AuditWorkerShutdownResult> | null;
+}
+
+function runStartupDisconnectOnce(
+  startup: InFlightWorkerStartup,
+  timeoutMs: number
+): Promise<void> {
+  if (startup.disconnectPromise) {
+    return startup.disconnectPromise;
+  }
+
+  const targetClient = startup.connected?.auditPrisma;
+  if (targetClient !== undefined) {
+    startup.dispatchedClientDisconnect = true;
+    startup.disconnectedClients.add(targetClient);
+  }
+
+  const promise = Promise.resolve().then(() =>
+    startup.disconnectFn(targetClient, { timeoutMs })
+  );
+  // Prevent unhandledRejection when shared cleanup is awaited across concurrent paths or times out.
+  promise.catch(() => {});
+  startup.disconnectPromise = promise;
+  return promise;
 }
 
 let activeWorkerState: ActiveAuditWorkerState | null = null;
@@ -405,9 +431,7 @@ async function cancelInFlightStartup(
     let databaseClosed = false;
 
     try {
-      await startup.disconnectFn(startup.connected?.auditPrisma, {
-        timeoutMs: boundedTimeoutMs,
-      });
+      await runStartupDisconnectOnce(startup, boundedTimeoutMs);
       await raceWithTimeout(
         () => startup.settlementPromise,
         boundedTimeoutMs,
@@ -578,6 +602,9 @@ export async function startAuditMaintenanceWorker(
     log: options.log,
     settlementPromise,
     resolveSettlement,
+    disconnectPromise: null,
+    dispatchedClientDisconnect: false,
+    disconnectedClients: new WeakSet<PrismaClient>(),
     teardownPromise: null,
   };
   inFlightWorkerStartup = startupState;
@@ -687,6 +714,7 @@ export async function startAuditMaintenanceWorker(
 
   let connected: ConnectedAuditClient | null = null;
   let disconnectOnStartupError = false;
+  let connectTimedOut = false;
 
   try {
     if (startupState.cancelled) {
@@ -697,15 +725,52 @@ export async function startAuditMaintenanceWorker(
 
     // 2. Connect & verify audit_maintenance_login identity cleanly (bounded timeout)
     const rawConnectPromise = connectFn(sourceEnv, options.connectOptions);
-    rawConnectPromise.catch(() => {});
+    rawConnectPromise.then(
+      (lateConnected) => {
+        if (connectTimedOut || startupState.cancelled) {
+          startupState.connected = startupState.connected ?? lateConnected;
+          if (
+            startupState.disconnectPromise !== null &&
+            !startupState.dispatchedClientDisconnect &&
+            !startupState.disconnectedClients.has(lateConnected.auditPrisma)
+          ) {
+            startupState.dispatchedClientDisconnect = true;
+            startupState.disconnectedClients.add(lateConnected.auditPrisma);
+            void disconnectFn(lateConnected.auditPrisma, {
+              timeoutMs: config.dbDisconnectTimeoutMs,
+            }).catch((lateCleanupErr) => {
+              logWorkerEvent({
+                log: options.log,
+                level: "error",
+                phase: "startupRollback",
+                event: "worker.startup.late_cleanup_failed",
+                message:
+                  "Late audit database connection cleanup failed after startup timeout or cancellation",
+                componentError: lateCleanupErr,
+                metadata: () => ({
+                  workerInstanceId: config.workerInstanceId,
+                  cleanupErr: sanitizeErrorForLog(lateCleanupErr),
+                }),
+              });
+            });
+          }
+        }
+      },
+      () => {
+        // Handled by raceWithTimeout or neutralized cleanly after timeout/cancellation.
+      }
+    );
 
     connected = await raceWithTimeout(
       () => rawConnectPromise,
       config.connectTimeoutMs,
-      () =>
-        new AuditWorkerLifecycleError(
+      () => {
+        connectTimedOut = true;
+        startupState.cancelled = true;
+        return new AuditWorkerLifecycleError(
           `AUDIT WORKER STARTUP TIMED OUT after ${config.connectTimeoutMs}ms waiting for audit database connection.`
-        )
+        );
+      }
     );
     disconnectOnStartupError = true;
     startupState.connected = connected;
@@ -821,12 +886,11 @@ export async function startAuditMaintenanceWorker(
     }
 
     let cleanupOk = true;
-    const shouldDisconnect = disconnectOnStartupError || startupState.cancelled;
+    const shouldDisconnect =
+      disconnectOnStartupError || startupState.cancelled || connectTimedOut;
     if (shouldDisconnect) {
       try {
-        await disconnectFn(connected?.auditPrisma, {
-          timeoutMs: config.dbDisconnectTimeoutMs,
-        });
+        await runStartupDisconnectOnce(startupState, config.dbDisconnectTimeoutMs);
       } catch (cleanupErr) {
         cleanupOk = false;
         logWorkerEvent({
