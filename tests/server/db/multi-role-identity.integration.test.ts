@@ -2321,7 +2321,8 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
     await clients.bootstrap.$executeRawUnsafe(`CREATE SCHEMA ${probeSchema}`);
     try {
       // Simulate pre-Phase-10 audit_maintenance_runs table + historical succeeded record
-      await clients.bootstrap.$executeRawUnsafe(`
+      const prePhase10Stmts = [
+        `
         CREATE TABLE ${probeSchema}.audit_maintenance_runs (
           id UUID NOT NULL DEFAULT gen_random_uuid(),
           event_type VARCHAR(64) NOT NULL,
@@ -2341,9 +2342,9 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
           CONSTRAINT ${probeSchema}_pk PRIMARY KEY (id),
           CONSTRAINT ck_audit_maint_runs_status CHECK (execution_status IN ('succeeded', 'partial_failure', 'skipped_locked')),
           CONSTRAINT ck_audit_maint_runs_completed_after_started CHECK (completed_at >= started_at)
-        );
-      `);
-      await clients.bootstrap.$executeRawUnsafe(`
+        )
+        `,
+        `
         INSERT INTO ${probeSchema}.audit_maintenance_runs (
           id, event_type, execution_status, worker_instance_id, started_at, completed_at
         ) VALUES (
@@ -2353,31 +2354,48 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
           'legacy-worker-01',
           CURRENT_TIMESTAMP - INTERVAL '1 hour',
           CURRENT_TIMESTAMP - INTERVAL '59 minutes'
-        );
-      `);
+        )
+        `,
+      ];
+      for (const stmt of prePhase10Stmts) {
+        await clients.bootstrap.$executeRawUnsafe(stmt);
+      }
 
       // Forward migration DDL applied cleanly to non-empty probe table
-      await clients.bootstrap.$executeRawUnsafe(`
+      const forwardStmts = [
+        `
         ALTER TABLE ${probeSchema}.audit_maintenance_runs
           ADD COLUMN run_id UUID NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
           ALTER COLUMN completed_at DROP NOT NULL,
-          ALTER COLUMN completed_at DROP DEFAULT;
+          ALTER COLUMN completed_at DROP DEFAULT
+        `,
+        `
         CREATE UNIQUE INDEX uq_probe_one_started
           ON ${probeSchema}.audit_maintenance_runs (run_id)
-          WHERE execution_status = 'started';
+          WHERE execution_status = 'started'
+        `,
+        `
         CREATE UNIQUE INDEX uq_probe_one_terminal
           ON ${probeSchema}.audit_maintenance_runs (run_id)
-          WHERE execution_status IN ('completed', 'failed', 'succeeded', 'partial_failure', 'skipped_locked');
+          WHERE execution_status IN ('completed', 'failed', 'succeeded', 'partial_failure', 'skipped_locked')
+        `,
+        `
         ALTER TABLE ${probeSchema}.audit_maintenance_runs
           DROP CONSTRAINT ck_audit_maint_runs_status,
-          DROP CONSTRAINT ck_audit_maint_runs_completed_after_started;
+          DROP CONSTRAINT ck_audit_maint_runs_completed_after_started
+        `,
+        `
         ALTER TABLE ${probeSchema}.audit_maintenance_runs
           ADD CONSTRAINT ck_audit_maint_runs_status CHECK (execution_status IN ('started', 'completed', 'failed', 'succeeded', 'partial_failure', 'skipped_locked')),
           ADD CONSTRAINT ck_audit_maint_runs_lifecycle_timestamps CHECK (
             (execution_status = 'started' AND completed_at IS NULL)
             OR (execution_status IN ('completed', 'failed', 'succeeded', 'partial_failure', 'skipped_locked') AND completed_at IS NOT NULL AND completed_at >= started_at)
-          );
-      `);
+          )
+        `,
+      ];
+      for (const stmt of forwardStmts) {
+        await clients.bootstrap.$executeRawUnsafe(stmt);
+      }
 
       // Verify seeded row received non-null run_id & preserved status
       const forwardRows = await clients.bootstrap.$queryRawUnsafe<
@@ -2390,20 +2408,27 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       expect(forwardRows[0].execution_status).toBe("succeeded");
 
       // Rollback DDL cleanly restores pre-Phase-10 schema when returning from Phase 10
-      await clients.bootstrap.$executeRawUnsafe(`
-        DELETE FROM ${probeSchema}.audit_maintenance_runs WHERE execution_status = 'started';
-        DROP INDEX IF EXISTS ${probeSchema}.uq_probe_one_started;
-        DROP INDEX IF EXISTS ${probeSchema}.uq_probe_one_terminal;
+      const rollbackStmts = [
+        `DELETE FROM ${probeSchema}.audit_maintenance_runs WHERE execution_status = 'started'`,
+        `DROP INDEX IF EXISTS ${probeSchema}.uq_probe_one_started`,
+        `DROP INDEX IF EXISTS ${probeSchema}.uq_probe_one_terminal`,
+        `
         ALTER TABLE ${probeSchema}.audit_maintenance_runs
           DROP CONSTRAINT IF EXISTS ck_audit_maint_runs_status,
-          DROP CONSTRAINT IF EXISTS ck_audit_maint_runs_lifecycle_timestamps;
+          DROP CONSTRAINT IF EXISTS ck_audit_maint_runs_lifecycle_timestamps
+        `,
+        `
         ALTER TABLE ${probeSchema}.audit_maintenance_runs
           DROP COLUMN run_id,
           ALTER COLUMN completed_at SET DEFAULT CURRENT_TIMESTAMP,
           ALTER COLUMN completed_at SET NOT NULL,
           ADD CONSTRAINT ck_audit_maint_runs_status CHECK (execution_status IN ('succeeded', 'partial_failure', 'skipped_locked')),
-          ADD CONSTRAINT ck_audit_maint_runs_completed_after_started CHECK (completed_at >= started_at);
-      `);
+          ADD CONSTRAINT ck_audit_maint_runs_completed_after_started CHECK (completed_at >= started_at)
+        `,
+      ];
+      for (const stmt of rollbackStmts) {
+        await clients.bootstrap.$executeRawUnsafe(stmt);
+      }
 
       const rolledBackRows = await clients.bootstrap.$queryRawUnsafe<
         Array<{ id: string; execution_status: string }>

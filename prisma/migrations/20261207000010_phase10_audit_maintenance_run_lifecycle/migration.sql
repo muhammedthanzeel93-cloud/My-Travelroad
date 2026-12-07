@@ -210,7 +210,7 @@ BEGIN
         END IF;
 
         IF NEW.completed_at IS NULL THEN
-            NEW.completed_at := pg_catalog.GREATEST(NEW.started_at, pg_catalog.clock_timestamp());
+            NEW.completed_at := GREATEST(NEW.started_at, pg_catalog.clock_timestamp());
         END IF;
 
         RETURN NEW;
@@ -380,7 +380,7 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
-    v_completed_at := pg_catalog.GREATEST(v_start_row.started_at, pg_catalog.clock_timestamp());
+    v_completed_at := GREATEST(v_start_row.started_at, pg_catalog.clock_timestamp());
 
     RETURN QUERY
     INSERT INTO public.audit_maintenance_runs (
@@ -496,7 +496,7 @@ BEGIN
             USING ERRCODE = 'P0001';
     END IF;
 
-    v_completed_at := pg_catalog.GREATEST(v_start_row.started_at, pg_catalog.clock_timestamp());
+    v_completed_at := GREATEST(v_start_row.started_at, pg_catalog.clock_timestamp());
 
     RETURN QUERY
     INSERT INTO public.audit_maintenance_runs (
