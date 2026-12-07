@@ -38,8 +38,10 @@ import { errorHandler } from "../../../src/server/middleware/error-handler";
 import { hasActiveAuditClient } from "../../../src/lib/db";
 import {
   AuditWorkerExecutionDisabledError,
+  AuditWorkerLedgerTransitionError,
   isAuditWorkerRunning,
   startAuditMaintenanceWorker,
+  startTrackedAuditMaintenanceRun,
   stopAuditMaintenanceWorker,
 } from "../../../src/workers/audit-maintenance";
 import { loginRateLimiter, registrationRateLimiter } from "../../../src/server/middleware/rate-limiter";
@@ -2114,6 +2116,303 @@ describe("Multi-Role PostgreSQL Identity & Least-Privilege Regression Suite (TAS
       expect(hasActiveAuditClient()).toBe(false);
     } finally {
       await stopAuditMaintenanceWorker();
+    }
+  });
+
+  it("17. persists real PG 16 run lifecycle (started->completed, started->failed), rejects concurrent duplicate completions, and blocks non-audit role EXECUTE with 42501 (TASK 02-B3-D2)", async () => {
+    expect(auditClient).toBeDefined();
+    expect(process.env.TEST_AUDIT_DATABASE_URL).toBeDefined();
+
+    try {
+      const worker = await startAuditMaintenanceWorker({
+        env: {
+          NODE_ENV: "test",
+          AUDIT_WORKER_ENABLED: "true",
+          AUDIT_WORKER_INSTANCE_ID: "ci-pg-worker-d2-test",
+          DATABASE_AUDIT_URL: process.env.TEST_AUDIT_DATABASE_URL,
+        },
+      });
+
+      const okOutcome = await worker.recordLedgerOperation({
+        startMetadata: { mode: "integration_test", phase: "heartbeat" },
+        completionMetadata: { exitCode: 0, durationMs: 11 },
+      });
+
+      const okRows = await auditClient.$queryRaw<
+        Array<{
+          run_id: string;
+          execution_status: string;
+          completed_at: Date | null;
+          error_code: string | null;
+        }>
+      >`
+        SELECT run_id::text AS run_id, execution_status, completed_at, error_code
+        FROM public.audit_maintenance_runs
+        WHERE run_id = ${okOutcome.runId}::uuid
+        ORDER BY created_at ASC, id ASC
+      `;
+      expect(okRows).toHaveLength(2);
+      expect(okRows[0]).toMatchObject({
+        run_id: okOutcome.runId,
+        execution_status: "started",
+        completed_at: null,
+        error_code: null,
+      });
+      expect(okRows[1]).toMatchObject({
+        run_id: okOutcome.runId,
+        execution_status: "completed",
+        error_code: null,
+      });
+      expect(okRows[1].completed_at).toBeInstanceOf(Date);
+
+      // Failed heartbeat run preserves original operational error while writing sanitized error_code
+      const primaryErr = Object.assign(
+        new Error("Simulated failure for postgresql://audit:SuperSecretPass@db.internal/prod"),
+        { code: "57P01" }
+      );
+      let recordedFailRunId: string | undefined;
+      await expect(
+        worker.recordLedgerOperation({
+          startMetadata: { mode: "integration_test", phase: "heartbeat" },
+          failureMetadata: { exitCode: 1 },
+          operation: async ({ runId }) => {
+            recordedFailRunId = runId;
+            throw primaryErr;
+          },
+        })
+      ).rejects.toBe(primaryErr);
+
+      expect(recordedFailRunId).toBeDefined();
+      const failRows = await auditClient.$queryRaw<
+        Array<{
+          execution_status: string;
+          error_code: string | null;
+        }>
+      >`
+        SELECT execution_status, error_code
+        FROM public.audit_maintenance_runs
+        WHERE run_id = ${recordedFailRunId}::uuid
+        ORDER BY created_at ASC, id ASC
+      `;
+      expect(failRows).toEqual([
+        { execution_status: "started", error_code: null },
+        { execution_status: "failed", error_code: "SQLSTATE_57P01" },
+      ]);
+
+      // Real PG concurrent completion race: both handle-level & raw SQL concurrent calls allow strictly 1 terminal row
+      const raceHandle = await startTrackedAuditMaintenanceRun(auditClient, {
+        eventType: "audit.maintenance_heartbeat",
+        workerInstanceId: "ci-pg-worker-d2-test",
+        metadata: { mode: "integration_test", phase: "heartbeat" },
+      });
+      const handleRaceResults = await Promise.allSettled([
+        raceHandle.complete({ rowsScanned: 2 }, { exitCode: 0 }),
+        raceHandle.complete({ rowsScanned: 2 }, { exitCode: 0 }),
+      ]);
+      expect(handleRaceResults.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      const rejectedHandleRace = handleRaceResults.find((r) => r.status === "rejected");
+      expect(rejectedHandleRace?.status).toBe("rejected");
+      if (rejectedHandleRace?.status === "rejected") {
+        expect(rejectedHandleRace.reason).toBeInstanceOf(AuditWorkerLedgerTransitionError);
+      }
+
+      const rawRaceRunRows = await auditClient.$queryRaw<Array<{ run_id: string }>>`
+        SELECT run_id::text AS run_id
+        FROM public.start_audit_maintenance_run(
+          'audit.maintenance_heartbeat'::varchar,
+          'ci-pg-worker-d2-race'::varchar,
+          '{"mode":"integration_test"}'::jsonb,
+          NULL::uuid
+        )
+      `;
+      const rawRaceRunId = rawRaceRunRows[0].run_id;
+      const sqlRaceResults = await Promise.allSettled([
+        auditClient.$queryRaw`
+          SELECT * FROM public.complete_audit_maintenance_run(
+            ${rawRaceRunId}::uuid, 0, 0, 0, 0, 0, NULL::uuid, '{}'::jsonb
+          )
+        `,
+        auditClient.$queryRaw`
+          SELECT * FROM public.complete_audit_maintenance_run(
+            ${rawRaceRunId}::uuid, 0, 0, 0, 0, 0, NULL::uuid, '{}'::jsonb
+          )
+        `,
+      ]);
+      expect(sqlRaceResults.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+      expect(sqlRaceResults.filter((r) => r.status === "rejected")).toHaveLength(1);
+
+      const terminalCountRows = await auditClient.$queryRaw<Array<{ cnt: bigint }>>`
+        SELECT count(*)::bigint AS cnt
+        FROM public.audit_maintenance_runs
+        WHERE run_id = ${rawRaceRunId}::uuid AND execution_status <> 'started'
+      `;
+      expect(Number(terminalCountRows[0].cnt)).toBe(1);
+
+      // Append-only & AMW-11 boundaries remain strictly enforced
+      await expectPostgresPermissionDenied(
+        auditClient.$executeRaw`
+          UPDATE public.audit_maintenance_runs
+          SET error_code = 'FORGED'
+          WHERE run_id = ${okOutcome.runId}::uuid
+        `,
+        "audit_maintenance_login direct UPDATE public.audit_maintenance_runs"
+      );
+      await expectPostgresPermissionDenied(
+        auditClient.$executeRaw`
+          DELETE FROM public.audit_maintenance_runs
+          WHERE run_id = ${okOutcome.runId}::uuid
+        `,
+        "audit_maintenance_login direct DELETE public.audit_maintenance_runs"
+      );
+      await expectPostgresPermissionDenied(
+        auditClient.$executeRaw`
+          INSERT INTO public.audit_logs (id, actor_role, action, entity_type, entity_id)
+          VALUES (gen_random_uuid(), 'super_admin', 'spoof', 'telemetry', '1')
+        `,
+        "audit_maintenance_login direct INSERT public.audit_logs"
+      );
+
+      // Non-audit runtime roles (app, auth, admin) must be denied EXECUTE on Phase 10 ledger functions (42501)
+      for (const [roleName, roleClient] of [
+        ["app_user_login", clients.app],
+        ["auth_service_login", clients.auth],
+        ["admin_service_login", clients.admin],
+      ] as const) {
+        await expectPostgresPermissionDenied(
+          roleClient.$queryRaw`
+            SELECT * FROM public.start_audit_maintenance_run(
+              'audit.maintenance_heartbeat'::varchar,
+              'spoof-worker'::varchar,
+              '{}'::jsonb,
+              NULL::uuid
+            )
+          `,
+          `${roleName} start_audit_maintenance_run`
+        );
+        await expectPostgresPermissionDenied(
+          roleClient.$queryRaw`
+            SELECT * FROM public.complete_audit_maintenance_run(
+              ${okOutcome.runId}::uuid, 0, 0, 0, 0, 0, NULL::uuid, '{}'::jsonb
+            )
+          `,
+          `${roleName} complete_audit_maintenance_run`
+        );
+        await expectPostgresPermissionDenied(
+          roleClient.$queryRaw`
+            SELECT * FROM public.fail_audit_maintenance_run(
+              ${okOutcome.runId}::uuid, 'FORGED'::varchar, 0, 0, 0, 0, 0, NULL::uuid, '{}'::jsonb
+            )
+          `,
+          `${roleName} fail_audit_maintenance_run`
+        );
+      }
+
+      const shutdown = await worker.close({ signal: "SIGTERM" });
+      expect(shutdown.ok).toBe(true);
+    } finally {
+      await stopAuditMaintenanceWorker();
+    }
+  });
+
+  it("18. verifies Phase 10 migration deploy and rollback safety in isolated temporary PostgreSQL schema (TASK 02-B3-D2)", async () => {
+    const probeSchema = `d2_rollback_probe_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const seededRowId = "99999999-9999-4999-8999-999999999901";
+
+    await clients.bootstrap.$executeRawUnsafe(`CREATE SCHEMA ${probeSchema}`);
+    try {
+      // Simulate pre-Phase-10 audit_maintenance_runs table + historical succeeded record
+      await clients.bootstrap.$executeRawUnsafe(`
+        CREATE TABLE ${probeSchema}.audit_maintenance_runs (
+          id UUID NOT NULL DEFAULT gen_random_uuid(),
+          event_type VARCHAR(64) NOT NULL,
+          execution_status VARCHAR(32) NOT NULL,
+          worker_instance_id VARCHAR(128) NOT NULL,
+          started_at TIMESTAMPTZ(6) NOT NULL,
+          completed_at TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          batches_processed INTEGER NOT NULL DEFAULT 0,
+          rows_scanned INTEGER NOT NULL DEFAULT 0,
+          rows_anonymized INTEGER NOT NULL DEFAULT 0,
+          rows_purged INTEGER NOT NULL DEFAULT 0,
+          poison_rows_skipped INTEGER NOT NULL DEFAULT 0,
+          watermark_audit_log_id UUID,
+          error_code VARCHAR(64),
+          operational_metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+          created_at TIMESTAMPTZ(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          CONSTRAINT ${probeSchema}_pk PRIMARY KEY (id),
+          CONSTRAINT ck_audit_maint_runs_status CHECK (execution_status IN ('succeeded', 'partial_failure', 'skipped_locked')),
+          CONSTRAINT ck_audit_maint_runs_completed_after_started CHECK (completed_at >= started_at)
+        );
+      `);
+      await clients.bootstrap.$executeRawUnsafe(`
+        INSERT INTO ${probeSchema}.audit_maintenance_runs (
+          id, event_type, execution_status, worker_instance_id, started_at, completed_at
+        ) VALUES (
+          '${seededRowId}'::uuid,
+          'audit.maintenance_heartbeat',
+          'succeeded',
+          'legacy-worker-01',
+          CURRENT_TIMESTAMP - INTERVAL '1 hour',
+          CURRENT_TIMESTAMP - INTERVAL '59 minutes'
+        );
+      `);
+
+      // Forward migration DDL applied cleanly to non-empty probe table
+      await clients.bootstrap.$executeRawUnsafe(`
+        ALTER TABLE ${probeSchema}.audit_maintenance_runs
+          ADD COLUMN run_id UUID NOT NULL DEFAULT pg_catalog.gen_random_uuid(),
+          ALTER COLUMN completed_at DROP NOT NULL,
+          ALTER COLUMN completed_at DROP DEFAULT;
+        CREATE UNIQUE INDEX uq_probe_one_started
+          ON ${probeSchema}.audit_maintenance_runs (run_id)
+          WHERE execution_status = 'started';
+        CREATE UNIQUE INDEX uq_probe_one_terminal
+          ON ${probeSchema}.audit_maintenance_runs (run_id)
+          WHERE execution_status IN ('completed', 'failed', 'succeeded', 'partial_failure', 'skipped_locked');
+        ALTER TABLE ${probeSchema}.audit_maintenance_runs
+          DROP CONSTRAINT ck_audit_maint_runs_status,
+          DROP CONSTRAINT ck_audit_maint_runs_completed_after_started;
+        ALTER TABLE ${probeSchema}.audit_maintenance_runs
+          ADD CONSTRAINT ck_audit_maint_runs_status CHECK (execution_status IN ('started', 'completed', 'failed', 'succeeded', 'partial_failure', 'skipped_locked')),
+          ADD CONSTRAINT ck_audit_maint_runs_lifecycle_timestamps CHECK (
+            (execution_status = 'started' AND completed_at IS NULL)
+            OR (execution_status IN ('completed', 'failed', 'succeeded', 'partial_failure', 'skipped_locked') AND completed_at IS NOT NULL AND completed_at >= started_at)
+          );
+      `);
+
+      // Verify seeded row received non-null run_id & preserved status
+      const forwardRows = await clients.bootstrap.$queryRawUnsafe<
+        Array<{ run_id: string | null; execution_status: string }>
+      >(
+        `SELECT run_id::text AS run_id, execution_status FROM ${probeSchema}.audit_maintenance_runs WHERE id = '${seededRowId}'::uuid`
+      );
+      expect(forwardRows).toHaveLength(1);
+      expect(forwardRows[0].run_id).toMatch(/^[0-9a-f-]{36}$/i);
+      expect(forwardRows[0].execution_status).toBe("succeeded");
+
+      // Rollback DDL cleanly restores pre-Phase-10 schema when returning from Phase 10
+      await clients.bootstrap.$executeRawUnsafe(`
+        DELETE FROM ${probeSchema}.audit_maintenance_runs WHERE execution_status = 'started';
+        DROP INDEX IF EXISTS ${probeSchema}.uq_probe_one_started;
+        DROP INDEX IF EXISTS ${probeSchema}.uq_probe_one_terminal;
+        ALTER TABLE ${probeSchema}.audit_maintenance_runs
+          DROP CONSTRAINT IF EXISTS ck_audit_maint_runs_status,
+          DROP CONSTRAINT IF EXISTS ck_audit_maint_runs_lifecycle_timestamps;
+        ALTER TABLE ${probeSchema}.audit_maintenance_runs
+          DROP COLUMN run_id,
+          ALTER COLUMN completed_at SET DEFAULT CURRENT_TIMESTAMP,
+          ALTER COLUMN completed_at SET NOT NULL,
+          ADD CONSTRAINT ck_audit_maint_runs_status CHECK (execution_status IN ('succeeded', 'partial_failure', 'skipped_locked')),
+          ADD CONSTRAINT ck_audit_maint_runs_completed_after_started CHECK (completed_at >= started_at);
+      `);
+
+      const rolledBackRows = await clients.bootstrap.$queryRawUnsafe<
+        Array<{ id: string; execution_status: string }>
+      >(
+        `SELECT id::text AS id, execution_status FROM ${probeSchema}.audit_maintenance_runs WHERE id = '${seededRowId}'::uuid`
+      );
+      expect(rolledBackRows).toEqual([{ id: seededRowId, execution_status: "succeeded" }]);
+    } finally {
+      await clients.bootstrap.$executeRawUnsafe(`DROP SCHEMA IF EXISTS ${probeSchema} CASCADE`);
     }
   });
 });

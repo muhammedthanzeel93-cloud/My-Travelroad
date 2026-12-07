@@ -1133,6 +1133,121 @@ BEGIN
         RAISE EXCEPTION 'TEST 16 FAILED: audit_telemetry_purge_policy singleton must be seeded fail-closed (purge_enabled = FALSE, purge_grace_days = NULL)!';
     END IF;
 
+    -- Phase 10 (TASK 02-B3-D2): Run lifecycle schema, indexes, constraints, trigger & SECURITY DEFINER functions
+    IF NOT EXISTS (
+        SELECT 1
+        FROM information_schema.columns c_run
+        JOIN information_schema.columns c_comp
+          ON c_comp.table_schema = c_run.table_schema
+         AND c_comp.table_name = c_run.table_name
+        WHERE c_run.table_schema = 'public'
+          AND c_run.table_name = 'audit_maintenance_runs'
+          AND c_run.column_name = 'run_id'
+          AND c_run.udt_name = 'uuid'
+          AND c_run.is_nullable = 'NO'
+          AND c_comp.column_name = 'completed_at'
+          AND c_comp.is_nullable = 'YES'
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: audit_maintenance_runs must define NOT NULL UUID run_id and nullable completed_at!';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_class cls
+        JOIN pg_namespace n ON n.oid = cls.relnamespace
+        JOIN pg_index idx ON idx.indexrelid = cls.oid
+        WHERE n.nspname = 'public' AND cls.relname = 'idx_audit_maint_runs_run_lifecycle'
+          AND idx.indisvalid = TRUE AND idx.indisready = TRUE
+    ) OR NOT EXISTS (
+        SELECT 1 FROM pg_class cls
+        JOIN pg_namespace n ON n.oid = cls.relnamespace
+        JOIN pg_index idx ON idx.indexrelid = cls.oid
+        WHERE n.nspname = 'public' AND cls.relname = 'uq_audit_maint_runs_one_started'
+          AND idx.indisunique = TRUE AND idx.indisvalid = TRUE AND idx.indisready = TRUE AND idx.indpred IS NOT NULL
+    ) OR NOT EXISTS (
+        SELECT 1 FROM pg_class cls
+        JOIN pg_namespace n ON n.oid = cls.relnamespace
+        JOIN pg_index idx ON idx.indexrelid = cls.oid
+        WHERE n.nspname = 'public' AND cls.relname = 'uq_audit_maint_runs_one_terminal'
+          AND idx.indisunique = TRUE AND idx.indisvalid = TRUE AND idx.indisready = TRUE AND idx.indpred IS NOT NULL
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: Phase 10 run lifecycle indexes missing, non-unique, or invalid on audit_maintenance_runs!';
+    END IF;
+
+    IF (
+        SELECT count(*)
+        FROM pg_constraint con
+        JOIN pg_class c ON c.oid = con.conrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relname = 'audit_maintenance_runs'
+          AND con.contype = 'c'
+          AND con.conname IN (
+              'ck_audit_maint_runs_status',
+              'ck_audit_maint_runs_worker_id_safe',
+              'ck_audit_maint_runs_lifecycle_timestamps',
+              'ck_audit_maint_runs_error_code_safe'
+          )
+    ) <> 4 THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: One or more Phase 10 CHECK constraints missing on audit_maintenance_runs!';
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_trigger t
+        JOIN pg_class c ON c.oid = t.tgrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_proc p ON p.oid = t.tgfoid
+        WHERE n.nspname = 'public'
+          AND c.relname = 'audit_maintenance_runs'
+          AND t.tgname = 'trg_enforce_audit_maintenance_run_lifecycle'
+          AND p.proname = 'trg_validate_audit_maintenance_run_transition'
+          AND NOT t.tgisinternal
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: trg_enforce_audit_maintenance_run_lifecycle trigger missing on public.audit_maintenance_runs!';
+    END IF;
+
+    IF (
+        SELECT count(*)
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        JOIN pg_roles owner_r ON owner_r.oid = p.proowner
+        WHERE n.nspname = 'public'
+          AND p.prosecdef = TRUE
+          AND owner_r.rolname = 'migration_owner'
+          AND p.proconfig IS NOT NULL
+          AND EXISTS (
+              SELECT 1
+              FROM unnest(p.proconfig) AS cfg
+              WHERE replace(replace(cfg, ' ', ''), '"', '') = 'search_path=pg_catalog,public'
+          )
+          AND (
+              (p.proname = 'trg_validate_audit_maintenance_run_transition' AND pg_get_function_identity_arguments(p.oid) = '')
+              OR (p.proname = 'start_audit_maintenance_run' AND pg_get_function_identity_arguments(p.oid) = 'p_event_type character varying, p_worker_instance_id character varying, p_operational_metadata jsonb, p_run_id uuid')
+              OR (p.proname = 'complete_audit_maintenance_run' AND pg_get_function_identity_arguments(p.oid) = 'p_run_id uuid, p_batches_processed integer, p_rows_scanned integer, p_rows_anonymized integer, p_rows_purged integer, p_poison_rows_skipped integer, p_watermark_audit_log_id uuid, p_operational_metadata jsonb')
+              OR (p.proname = 'fail_audit_maintenance_run' AND pg_get_function_identity_arguments(p.oid) = 'p_run_id uuid, p_error_code character varying, p_batches_processed integer, p_rows_scanned integer, p_rows_anonymized integer, p_rows_purged integer, p_poison_rows_skipped integer, p_watermark_audit_log_id uuid, p_operational_metadata jsonb')
+          )
+    ) <> 4 THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: Phase 10 lifecycle functions must be SECURITY DEFINER owned by migration_owner with pinned pg_catalog, public search_path!';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        CROSS JOIN LATERAL aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) AS acl
+        WHERE n.nspname = 'public'
+          AND p.proname IN (
+              'trg_validate_audit_maintenance_run_transition',
+              'start_audit_maintenance_run',
+              'complete_audit_maintenance_run',
+              'fail_audit_maintenance_run'
+          )
+          AND acl.grantee = 0::oid
+          AND acl.privilege_type = 'EXECUTE'
+    ) THEN
+        RAISE EXCEPTION 'TEST 16 FAILED: EXECUTE on Phase 10 run lifecycle functions must be revoked from PUBLIC!';
+    END IF;
+
     RAISE NOTICE 'Test 16 PASSED: View redaction, 9-role LOGIN/NOLOGIN inventory, memberships, ownership, and trigger hardening verified.';
 END;
 $$;
@@ -1185,7 +1300,11 @@ BEGIN
        OR has_table_privilege('admin_service_login', 'audit_telemetry_purge_policy', 'INSERT')
        OR has_table_privilege('admin_service_login', 'audit_telemetry_purge_policy', 'UPDATE')
        OR has_table_privilege('admin_service_login', 'audit_telemetry_purge_policy', 'DELETE')
-       OR has_function_privilege('admin_service_login', 'public.purge_eligible_audit_log_telemetry(integer)', 'EXECUTE') THEN
+       OR has_function_privilege('admin_service_login', 'public.purge_eligible_audit_log_telemetry(integer)', 'EXECUTE')
+       OR has_function_privilege('admin_service_login', 'public.start_audit_maintenance_run(character varying, character varying, jsonb, uuid)', 'EXECUTE')
+       OR has_function_privilege('admin_service_login', 'public.complete_audit_maintenance_run(uuid, integer, integer, integer, integer, integer, uuid, jsonb)', 'EXECUTE')
+       OR has_function_privilege('admin_service_login', 'public.fail_audit_maintenance_run(uuid, character varying, integer, integer, integer, integer, integer, uuid, jsonb)', 'EXECUTE')
+       OR has_function_privilege('admin_service_login', 'public.trg_validate_audit_maintenance_run_transition()', 'EXECUTE') THEN
         RAISE EXCEPTION 'TEST 17A FAILED: admin_service_role/admin_service_login credential or audit catalog boundary violated!';
     END IF;
 
@@ -1196,8 +1315,14 @@ BEGIN
        OR has_table_privilege('app_user_login', 'audit_telemetry_purge_policy', 'SELECT')
        OR has_table_privilege('auth_service_login', 'audit_telemetry_purge_policy', 'SELECT')
        OR has_function_privilege('app_user_login', 'public.purge_eligible_audit_log_telemetry(integer)', 'EXECUTE')
-       OR has_function_privilege('auth_service_login', 'public.purge_eligible_audit_log_telemetry(integer)', 'EXECUTE') THEN
-        RAISE EXCEPTION 'TEST 17A FAILED: app_user_login / auth_service_login must have ZERO privileges on audit_maintenance_runs, audit_telemetry_purge_policy, or purge function!';
+       OR has_function_privilege('auth_service_login', 'public.purge_eligible_audit_log_telemetry(integer)', 'EXECUTE')
+       OR has_function_privilege('app_user_login', 'public.start_audit_maintenance_run(character varying, character varying, jsonb, uuid)', 'EXECUTE')
+       OR has_function_privilege('auth_service_login', 'public.start_audit_maintenance_run(character varying, character varying, jsonb, uuid)', 'EXECUTE')
+       OR has_function_privilege('app_user_login', 'public.complete_audit_maintenance_run(uuid, integer, integer, integer, integer, integer, uuid, jsonb)', 'EXECUTE')
+       OR has_function_privilege('auth_service_login', 'public.complete_audit_maintenance_run(uuid, integer, integer, integer, integer, integer, uuid, jsonb)', 'EXECUTE')
+       OR has_function_privilege('app_user_login', 'public.fail_audit_maintenance_run(uuid, character varying, integer, integer, integer, integer, integer, uuid, jsonb)', 'EXECUTE')
+       OR has_function_privilege('auth_service_login', 'public.fail_audit_maintenance_run(uuid, character varying, integer, integer, integer, integer, integer, uuid, jsonb)', 'EXECUTE') THEN
+        RAISE EXCEPTION 'TEST 17A FAILED: app_user_login / auth_service_login must have ZERO privileges on audit_maintenance_runs, audit_telemetry_purge_policy, or purge/lifecycle functions!';
     END IF;
 
     IF has_table_privilege('audit_maintenance_login', 'audit_logs', 'SELECT')
@@ -1231,6 +1356,10 @@ BEGIN
        OR NOT has_table_privilege('audit_maintenance_login', 'audit_maintenance_runs', 'INSERT')
        OR has_table_privilege('audit_maintenance_login', 'audit_maintenance_runs', 'UPDATE')
        OR has_table_privilege('audit_maintenance_login', 'audit_maintenance_runs', 'DELETE')
+       OR NOT has_function_privilege('audit_maintenance_login', 'public.start_audit_maintenance_run(character varying, character varying, jsonb, uuid)', 'EXECUTE')
+       OR NOT has_function_privilege('audit_maintenance_login', 'public.complete_audit_maintenance_run(uuid, integer, integer, integer, integer, integer, uuid, jsonb)', 'EXECUTE')
+       OR NOT has_function_privilege('audit_maintenance_login', 'public.fail_audit_maintenance_run(uuid, character varying, integer, integer, integer, integer, integer, uuid, jsonb)', 'EXECUTE')
+       OR has_function_privilege('audit_maintenance_login', 'public.trg_validate_audit_maintenance_run_transition()', 'EXECUTE')
        OR has_table_privilege('audit_maintenance_login', 'v_public_destination_locations', 'SELECT') THEN
         RAISE EXCEPTION 'TEST 17A FAILED: audit_maintenance_role/audit_maintenance_login hardened audit catalog boundary violated!';
     END IF;

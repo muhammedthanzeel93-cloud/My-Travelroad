@@ -1723,8 +1723,8 @@ BEFORE UPDATE OR DELETE ON audit_logs
 FOR EACH ROW EXECUTE FUNCTION trg_prevent_audit_log_mutation();
 ```
 
-#### 2. Auxiliary Privacy Telemetry & Maintenance Ledger Privileges (`audit_log_telemetry`, `audit_maintenance_runs`, & `audit_telemetry_purge_policy` — Hardened in `000007` & `000008`)
-Personal telemetry and state snapshots live in `audit_log_telemetry`, while worker execution summaries live separately in `audit_maintenance_runs`:
+#### 2. Auxiliary Privacy Telemetry & Maintenance Ledger Privileges (`audit_log_telemetry`, `audit_maintenance_runs`, & `audit_telemetry_purge_policy` — Hardened in `000007`, `000008`, & `000010`)
+Personal telemetry and state snapshots live in `audit_log_telemetry`, while worker execution lifecycle rows (`started -> completed | failed` across stable `run_id` UUIDs plus legacy summary rows) live separately in `audit_maintenance_runs`:
 
 ```sql
 -- Restrict telemetry and audit tables/views/policies from PUBLIC and standard web/auth pools
@@ -1741,6 +1741,14 @@ GRANT SELECT, INSERT ON audit_logs TO admin_service_role;
 GRANT SELECT, INSERT ON audit_log_telemetry TO admin_service_role;
 GRANT SELECT ON v_domain_audit_logs TO admin_service_role;
 GRANT SELECT ON audit_maintenance_runs, audit_telemetry_purge_policy TO admin_service_role;
+
+-- Phase 10 (TASK 02-B3-D2): Run lifecycle tracking uses append-only INSERT-only rows paired by run_id:
+-- - Partial unique indexes `uq_audit_maint_runs_one_started` and `uq_audit_maint_runs_one_terminal`
+-- - BEFORE INSERT trigger `trg_enforce_audit_maintenance_run_lifecycle` (pg_advisory_xact_lock per run_id)
+-- - Narrow `migration_owner`-owned SECURITY DEFINER functions (SET search_path = pg_catalog, public):
+--     `public.start_audit_maintenance_run(...)`, `public.complete_audit_maintenance_run(...)`,
+--     `public.fail_audit_maintenance_run(...)` — EXECUTE granted exclusively to `audit_maintenance_role`.
+```
 
 -- Narrowed maintenance role (000008): SELECT + column-level anonymization UPDATE only; direct DELETE revoked (`42501`)
 REVOKE ALL ON audit_log_telemetry FROM audit_maintenance_role;
@@ -1837,8 +1845,10 @@ GRANT SELECT, INSERT ON audit_maintenance_runs TO audit_maintenance_role;
 17. Harden `v_public_destination_locations` with `WITH (security_barrier = true)` and conditional redaction of `postal_code`, `nearest_transit_hub`, and `formatted_address`, pin `trg_prevent_system_account_child_records()` as `SECURITY DEFINER` with `search_path = pg_catalog, public`, enforce two-layer RBAC separating `NOLOGIN` group roles from runtime `*_login` service accounts (`app_user_login`, `auth_service_login`, `admin_service_login`, `audit_maintenance_login`), harden `migration_owner` (`LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`) with `USAGE, CREATE` on `public`, and enforce `migration_owner` ownership across all domain tables, `_prisma_migrations`, views, and trigger functions without runtime or superuser privileges.
 18. Enforce fail-closed multi-session SQL security verification (`tests/sql/catalog_verification.sql`, `tests/sql/verification_tests.sql`, `tests/sql/roles/*.sql`, and `tests/sql/run_verification.ts`) so runtime-role authentication probes (`app_user_login`, `auth_service_login`, `admin_service_login`, `audit_maintenance_login`) and `migration_owner` DDL tests execute against real isolated test connections without silent role skipping, while explicitly classifying `SQL catalog inspection`, `Live runtime-role authentication tests`, `Migration-owner DDL tests`, `PostgreSQL/PostGIS integration tests`, and `Redis integration tests`.
 
-### Future Social & UGC Moderation Expansion (Deferred Milestone)
-18. Provision `business_profiles`, `community_posts`, `destination_reviews`, `user_reports`, and `moderation_records`.
+### Phase 7–10: Audit Ledger Hardening, Retention Indexing & Run Lifecycle (`TASK 02-B3-C1`–`D2`)
+19. Harden audit ledger isolation (`000007`, `000008`): revoke `SELECT`/`INSERT`/`DELETE` on `audit_logs`, `v_domain_audit_logs`, and direct `audit_log_telemetry` `DELETE` from `audit_maintenance_role`, provision append-only `public.audit_maintenance_runs` (`SELECT, INSERT`), closed-schema `public.is_valid_audit_maintenance_metadata(JSONB)`, and fail-closed `public.audit_telemetry_purge_policy` + `public.purge_eligible_audit_log_telemetry(INTEGER)`.
+20. Provision exact Stage 1/Stage 2 partial retention indexes (`000009`: `idx_telemetry_expiry_batch`, `idx_telemetry_anonymized_purge`) verified via PostgreSQL catalog structural equality.
+21. Extend `public.audit_maintenance_runs` (`000010`, `TASK 02-B3-D2`) with `run_id UUID NOT NULL`, nullable `completed_at`, partial unique lifecycle indexes (`uq_audit_maint_runs_one_started`, `uq_audit_maint_runs_one_terminal`), `BEFORE INSERT` transition trigger `trg_enforce_audit_maintenance_run_lifecycle`, and `migration_owner`-owned `SECURITY DEFINER` lifecycle functions (`start_audit_maintenance_run`, `complete_audit_maintenance_run`, `fail_audit_maintenance_run`) executable solely by `audit_maintenance_role`.
 
 ### Zero-Downtime Schema Expansion Rules
 - New columns must be added as `NULL` or with safe default values.

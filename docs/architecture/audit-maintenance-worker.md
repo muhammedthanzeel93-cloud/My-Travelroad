@@ -1,6 +1,6 @@
-# Audit Maintenance Worker Architecture & Operations (`TASK 02-B3-D1`)
+# Audit Maintenance Worker Architecture & Operations (`TASK 02-B3-D1` & `D2`)
 
-- **Document Status:** Foundation-Only Runtime Implemented (**Maintenance Execution Disabled**)
+- **Document Status:** Worker Foundation + Append-Only Run Ledger Implemented (**Maintenance Execution Disabled**)
 - **Repository:** `muhammedthanzeel93-cloud/My-Travelroad`
 - **Branch:** `feat/task-12-destination-verification`
 - **Foundational Tasks Integrated:**
@@ -8,6 +8,8 @@
   - `TASK 02-B3-B` & `R1`–`R4` (`DATABASE_AUDIT_URL`, `connectAuditDatabase`, failed-client lifecycle guards)
   - `TASK 02-B3-C1` & `R1` (`public.audit_maintenance_runs`, `purge_eligible_audit_log_telemetry`, `DELETE` revocation)
   - `TASK 02-B3-C2` & `R1`–`R2` (`idx_telemetry_expiry_batch`, `idx_telemetry_anonymized_purge`, provenance-safe backfill readiness)
+  - `TASK 02-B3-D1` & `R1` (worker foundation, timeout cancellation & late-completion cleanup)
+  - `TASK 02-B3-D2` (append-only run lifecycle ledger & worker ledger integration)
 
 ---
 
@@ -23,7 +25,8 @@
 
 - **Module Layout:**
   - [`src/workers/audit-maintenance/worker.config.ts`](../../src/workers/audit-maintenance/worker.config.ts) — Strict fail-closed configuration validation & bounds
-  - [`src/workers/audit-maintenance/worker.lifecycle.ts`](../../src/workers/audit-maintenance/worker.lifecycle.ts) — Startup/shutdown controller, privilege checks, signal handling, and foundation-only execution barriers
+  - [`src/workers/audit-maintenance/worker.lifecycle.ts`](../../src/workers/audit-maintenance/worker.lifecycle.ts) — Startup/shutdown controller, privilege checks, signal handling, ledger operation tracking & shutdown drain, and foundation-only execution barriers
+  - [`src/workers/audit-maintenance/run-ledger.ts`](../../src/workers/audit-maintenance/run-ledger.ts) — Append-only `started -> completed | failed` run ledger client wrapper & closed-schema validator
   - [`src/workers/audit-maintenance/worker.entry.ts`](../../src/workers/audit-maintenance/worker.entry.ts) — Dedicated CLI entry point (`npm run worker:audit`) guarded by `require.main === module`
   - [`src/workers/audit-maintenance/index.ts`](../../src/workers/audit-maintenance/index.ts) — Public exports
 - **Process Separation:**
@@ -92,5 +95,21 @@ Intentionally **not implemented** in `TASK 02-B3-D1`:
 3. Stage 1 bounded PII anonymization batches (`runAnonymizationBatch()`).
 4. Stage 2 `purge_eligible_audit_log_telemetry(INTEGER)` calls (`runPurgeBatch()`) and purge grace policy configuration.
 5. Explicit GDPR right-to-erasure batch handlers (`runErasureBatch()`).
-6. Recursive poison-batch bisection, DLQ recording, and `public.audit_maintenance_runs` row persistence.
+6. Recursive poison-batch bisection, DLQ recording, and Stage 1/Stage 2 batch counters on `complete_audit_maintenance_run`.
 7. Cron/daemon scheduling loops (`runMaintenanceCycle()`).
+
+---
+
+## 5. Run Ledger Architecture & Lifecycle Guarantees (`TASK 02-B3-D2`)
+
+- **Database Migration:** `20261207000010_phase10_audit_maintenance_run_lifecycle` extends `public.audit_maintenance_runs` (without weakening `trg_audit_maintenance_runs_immutable` or changing `audit_logs` denials) with `run_id UUID NOT NULL`, nullable `completed_at`, partial unique indexes (`uq_audit_maint_runs_one_started`, `uq_audit_maint_runs_one_terminal`), CHECK constraints (`ck_audit_maint_runs_status`, `ck_audit_maint_runs_worker_id_safe`, `ck_audit_maint_runs_lifecycle_timestamps`, `ck_audit_maint_runs_error_code_safe`), and `BEFORE INSERT` trigger `trg_enforce_audit_maintenance_run_lifecycle`.
+- **SECURITY DEFINER Privilege Boundary:** Three `migration_owner`-owned `SECURITY DEFINER` functions (`SET search_path = pg_catalog, public`) handle run persistence:
+  - `public.start_audit_maintenance_run(event_type, worker_instance_id, operational_metadata, run_id)`
+  - `public.complete_audit_maintenance_run(run_id, batches_processed, rows_scanned, rows_anonymized, rows_purged, poison_rows_skipped, watermark_audit_log_id, operational_metadata)`
+  - `public.fail_audit_maintenance_run(run_id, error_code, ...)`
+  `EXECUTE` is revoked from `PUBLIC`, `app_user_login`, `auth_service_login`, `admin_service_login`, and direct trigger function invocation is denied (`42501`); only `audit_maintenance_role` (`audit_maintenance_login`) holds `EXECUTE` on the three lifecycle functions.
+- **Input Validation & Fail-Closed Guarantees:**
+  - `run-ledger.ts` enforces exact lowercase `event_type` allowlists, exact 1-to-1 closed metadata validation matching DB `public.is_valid_audit_maintenance_metadata(jsonb)` (rejecting unknown, nested, oversized, or credential-bearing keys without silently stripping fields), and explicit rejection of arbitrary actor/role attribution fields.
+  - `worker.recordLedgerOperation()` uses strictly the dedicated `auditPrisma` client, allows only `audit.maintenance_heartbeat` while `executionMode === "disabled"`, rejects anonymization/purge/erasure/cycle operations with `AuditWorkerExecutionDisabledError`, and drains active ledger operations cleanly on `close()`.
+  - `classifyAuditWorkerErrorCode()` maps operational failures into strictly bounded `^[A-Z0-9_.:-]{1,64}$` codes (never persisting raw connection strings, credentials, or PII), and `executeLedgerRecordedOperation()` preserves primary operational errors intact if terminal `fail_audit_maintenance_run` persistence also fails.
+- **Operational Limitations:** Scheduled maintenance sweeps remain disabled (`AUDIT_WORKER_EXECUTION_MODE="disabled"`); historical `000007`/`000008` single-row summary inserts (`succeeded`/`partial_failure`/`skipped_locked`) remain supported only when 0 prior lifecycle rows share `run_id`.

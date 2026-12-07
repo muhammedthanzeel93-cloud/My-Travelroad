@@ -31,6 +31,14 @@ import {
   type SafeAuditWorkerConfigSummary,
   type ValidatedAuditWorkerConfig,
 } from "./worker.config";
+import {
+  assertPermittedLedgerOnlyEventType,
+  executeLedgerRecordedOperation,
+  type AuditMaintenanceMetadata,
+  type AuditMaintenanceRunEventType,
+  type AuditMaintenanceRunRecord,
+  type ExecuteLedgerOperationOutcome,
+} from "./run-ledger";
 
 const WORKER_LOGGER_FALLBACK_EVENT = "audit_worker_logger_failure";
 
@@ -106,12 +114,23 @@ export interface AuditWorkerRuntimeStatus {
   workerInstanceId: string;
 }
 
+export interface RecordLedgerOperationOptions {
+  eventType?: AuditMaintenanceRunEventType;
+  startMetadata?: AuditMaintenanceMetadata;
+  completionMetadata?: AuditMaintenanceMetadata;
+  failureMetadata?: AuditMaintenanceMetadata;
+  operation?: (ctx: { runId: string; startedAt: Date }) => Promise<void> | void;
+}
+
 export interface AuditMaintenanceWorkerHandle {
   readonly configSummary: SafeAuditWorkerConfigSummary;
   readonly identity: PostgresServerRoleIdentity;
   readonly privileges: AuditWorkerPrivilegeSnapshot;
   getStatus: () => AuditWorkerRuntimeStatus;
   close: (options?: { timeoutMs?: number; signal?: string }) => Promise<AuditWorkerShutdownResult>;
+  recordLedgerOperation: (
+    options?: RecordLedgerOperationOptions
+  ) => Promise<ExecuteLedgerOperationOutcome<void>>;
   runDryRun: () => Promise<never>;
   runAnonymizationBatch: () => Promise<never>;
   runPurgeBatch: () => Promise<never>;
@@ -141,6 +160,7 @@ interface ActiveAuditWorkerState {
   log?: LifecycleLogSink;
   shuttingDown: boolean;
   shutdownPromise: Promise<AuditWorkerShutdownResult> | null;
+  activeLedgerOperations: Set<Promise<unknown>>;
   detachHandlers: () => void;
 }
 
@@ -344,6 +364,32 @@ async function disconnectActiveState(
   const promise = (async (): Promise<AuditWorkerShutdownResult> => {
     const errors: AuditWorkerShutdownComponentError[] = [];
     let databaseClosed = false;
+
+    if (state.activeLedgerOperations.size > 0) {
+      const pendingOps = Array.from(state.activeLedgerOperations);
+      await raceWithTimeout(
+        () => Promise.allSettled(pendingOps),
+        boundedTimeoutMs,
+        () =>
+          new AuditWorkerLifecycleError(
+            `Timed out waiting ${boundedTimeoutMs}ms for active ledger run recording to settle before disconnect.`
+          )
+      ).catch((drainErr) => {
+        logWorkerEvent({
+          log: state.log,
+          level: "error",
+          phase: "shutdown",
+          event: "worker.shutdown.ledger_drain_timeout",
+          message: "Active ledger operation drain exceeded shutdown budget; proceeding with disconnect",
+          componentError: drainErr,
+          metadata: () => ({
+            workerInstanceId: state.config.workerInstanceId,
+            signal: options.signal,
+            err: sanitizeErrorForLog(drainErr),
+          }),
+        });
+      });
+    }
 
     try {
       await state.disconnectFn(state.connected.auditPrisma, {
@@ -819,6 +865,7 @@ export async function startAuditMaintenanceWorker(
       log: options.log,
       shuttingDown: false,
       shutdownPromise: null,
+      activeLedgerOperations: new Set<Promise<unknown>>(),
       detachHandlers,
     };
     activeWorkerState = activeState;
@@ -842,6 +889,59 @@ export async function startAuditMaintenanceWorker(
       throw blockedErr;
     };
 
+    const recordLedgerOperation = async (
+      ledgerOpts: RecordLedgerOperationOptions = {}
+    ): Promise<ExecuteLedgerOperationOutcome<void>> => {
+      const targetEventType = ledgerOpts.eventType ?? "audit.maintenance_heartbeat";
+      if (
+        typeof targetEventType === "string" &&
+        targetEventType !== "audit.maintenance_heartbeat" &&
+        [
+          "audit.telemetry_anonymize_batch",
+          "audit.telemetry_purge_batch",
+          "audit.telemetry_erasure_batch",
+          "audit.maintenance_cycle",
+        ].includes(targetEventType)
+      ) {
+        const opMap: Record<string, AuditWorkerOperationName> = {
+          "audit.telemetry_anonymize_batch": "anonymization",
+          "audit.telemetry_purge_batch": "purge",
+          "audit.telemetry_erasure_batch": "erasure",
+          "audit.maintenance_cycle": "maintenanceCycle",
+        };
+        return blockOperation(opMap[targetEventType]);
+      }
+
+      if (activeWorkerState !== activeState || activeState.shuttingDown) {
+        throw new AuditWorkerLifecycleError(
+          "AUDIT WORKER LIFECYCLE ERROR: Cannot record ledger operation while worker is stopped or shutting down."
+        );
+      }
+
+      const permittedEventType = assertPermittedLedgerOnlyEventType(targetEventType);
+
+      const trackedOp = executeLedgerRecordedOperation<void>(
+        {
+          client: activeState.connected.auditPrisma,
+          eventType: permittedEventType,
+          workerInstanceId: config.workerInstanceId,
+          startMetadata: ledgerOpts.startMetadata,
+          completionMetadata: ledgerOpts.completionMetadata,
+          failureMetadata: ledgerOpts.failureMetadata,
+          allowMaintenanceExecution: false,
+          log: options.log,
+        },
+        ledgerOpts.operation
+      );
+
+      activeState.activeLedgerOperations.add(trackedOp);
+      try {
+        return await trackedOp;
+      } finally {
+        activeState.activeLedgerOperations.delete(trackedOp);
+      }
+    };
+
     const handle: AuditMaintenanceWorkerHandle = {
       configSummary,
       identity: connected.identity,
@@ -858,6 +958,7 @@ export async function startAuditMaintenanceWorker(
         workerInstanceId: config.workerInstanceId,
       }),
       close: (closeOpts) => disconnectActiveState(activeState, closeOpts),
+      recordLedgerOperation,
       runDryRun: () => blockOperation("dryRun"),
       runAnonymizationBatch: () => blockOperation("anonymization"),
       runPurgeBatch: () => blockOperation("purge"),

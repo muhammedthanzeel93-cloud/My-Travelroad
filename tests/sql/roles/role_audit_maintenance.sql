@@ -244,6 +244,156 @@ BEGIN
         RAISE EXCEPTION 'ROLE CHECK FAILED: audit_maintenance_runs accepted arbitrary domain event_type instead of raising 23514!';
     END IF;
 
+    -- 3c. Phase 10 SECURITY DEFINER lifecycle: started -> completed & started -> failed
+    DECLARE
+        v_lc_run_ok UUID;
+        v_lc_run_fail UUID;
+        v_lc_status VARCHAR(32);
+        v_lc_err_code VARCHAR(64);
+        v_lc_completed_at TIMESTAMPTZ(6);
+        v_lc_started_at TIMESTAMPTZ(6);
+        v_lc_rejected BOOLEAN;
+    BEGIN
+        SELECT s.run_id, s.execution_status, s.completed_at, s.started_at
+        INTO v_lc_run_ok, v_lc_status, v_lc_completed_at, v_lc_started_at
+        FROM public.start_audit_maintenance_run(
+            'audit.maintenance_heartbeat',
+            'role-check-worker-d2',
+            '{"mode":"role_check","phase":"heartbeat"}'::jsonb,
+            NULL
+        ) AS s;
+
+        IF v_lc_run_ok IS NULL OR v_lc_status IS DISTINCT FROM 'started' OR v_lc_completed_at IS NOT NULL THEN
+            RAISE EXCEPTION 'ROLE CHECK FAILED: start_audit_maintenance_run did not create started run with NULL completed_at!';
+        END IF;
+
+        SELECT c.execution_status, c.completed_at
+        INTO v_lc_status, v_lc_completed_at
+        FROM public.complete_audit_maintenance_run(
+            v_lc_run_ok, 1, 5, 0, 0, 0, NULL, '{"exitCode":0,"durationMs":12}'::jsonb
+        ) AS c;
+
+        IF v_lc_status IS DISTINCT FROM 'completed' OR v_lc_completed_at IS NULL THEN
+            RAISE EXCEPTION 'ROLE CHECK FAILED: complete_audit_maintenance_run did not record terminal completed row!';
+        END IF;
+
+        -- Duplicate completion must fail cleanly (P0001)
+        v_lc_rejected := FALSE;
+        BEGIN
+            PERFORM 1 FROM public.complete_audit_maintenance_run(v_lc_run_ok, 1, 5, 0, 0, 0, NULL, '{}'::jsonb);
+        EXCEPTION WHEN raise_exception THEN
+            v_lc_rejected := TRUE;
+        END;
+        IF NOT v_lc_rejected THEN
+            RAISE EXCEPTION 'ROLE CHECK FAILED: Duplicate complete_audit_maintenance_run on terminated run was not rejected!';
+        END IF;
+
+        -- Started -> failed transition
+        SELECT s.run_id
+        INTO v_lc_run_fail
+        FROM public.start_audit_maintenance_run(
+            'audit.maintenance_heartbeat',
+            'role-check-worker-d2',
+            '{"mode":"role_check","phase":"heartbeat"}'::jsonb,
+            NULL
+        ) AS s;
+
+        SELECT f.execution_status, f.error_code
+        INTO v_lc_status, v_lc_err_code
+        FROM public.fail_audit_maintenance_run(
+            v_lc_run_fail, 'ROLE_TEST_TRANSIENT_FAILURE', 0, 0, 0, 0, 0, NULL, '{"exitCode":1}'::jsonb
+        ) AS f;
+
+        IF v_lc_status IS DISTINCT FROM 'failed' OR v_lc_err_code IS DISTINCT FROM 'ROLE_TEST_TRANSIENT_FAILURE' THEN
+            RAISE EXCEPTION 'ROLE CHECK FAILED: fail_audit_maintenance_run did not record failed run with sanitized error_code!';
+        END IF;
+
+        -- Reopening failed run as started or completed must fail (P0001)
+        v_lc_rejected := FALSE;
+        BEGIN
+            PERFORM 1 FROM public.start_audit_maintenance_run(
+                'audit.maintenance_heartbeat',
+                'role-check-worker-d2',
+                '{}'::jsonb,
+                v_lc_run_fail
+            );
+        EXCEPTION WHEN raise_exception THEN
+            v_lc_rejected := TRUE;
+        END;
+        IF NOT v_lc_rejected THEN
+            RAISE EXCEPTION 'ROLE CHECK FAILED: start_audit_maintenance_run reopened a terminated run_id!';
+        END IF;
+
+        v_lc_rejected := FALSE;
+        BEGIN
+            PERFORM 1 FROM public.complete_audit_maintenance_run(v_lc_run_fail, 0, 0, 0, 0, 0, NULL, '{}'::jsonb);
+        EXCEPTION WHEN raise_exception THEN
+            v_lc_rejected := TRUE;
+        END;
+        IF NOT v_lc_rejected THEN
+            RAISE EXCEPTION 'ROLE CHECK FAILED: complete_audit_maintenance_run succeeded on failed run!';
+        END IF;
+
+        -- Orphaned completion for non-existent run_id must fail (P0001)
+        v_lc_rejected := FALSE;
+        BEGIN
+            PERFORM 1 FROM public.complete_audit_maintenance_run(gen_random_uuid(), 0, 0, 0, 0, 0, NULL, '{}'::jsonb);
+        EXCEPTION WHEN raise_exception THEN
+            v_lc_rejected := TRUE;
+        END;
+        IF NOT v_lc_rejected THEN
+            RAISE EXCEPTION 'ROLE CHECK FAILED: orphaned complete_audit_maintenance_run did not raise P0001!';
+        END IF;
+
+        -- Mismatched event_type via direct INSERT for started run must fail (P0001)
+        SELECT s.run_id, s.started_at
+        INTO v_lc_run_fail, v_lc_started_at
+        FROM public.start_audit_maintenance_run(
+            'audit.maintenance_heartbeat',
+            'role-check-worker-d2',
+            '{}'::jsonb,
+            NULL
+        ) AS s;
+
+        v_lc_rejected := FALSE;
+        BEGIN
+            INSERT INTO public.audit_maintenance_runs (
+                run_id, event_type, execution_status, worker_instance_id, started_at, completed_at
+            ) VALUES (
+                v_lc_run_fail, 'audit.telemetry_purge_batch', 'completed', 'role-check-worker-d2', v_lc_started_at, clock_timestamp()
+            );
+        EXCEPTION WHEN raise_exception THEN
+            v_lc_rejected := TRUE;
+        END;
+        IF NOT v_lc_rejected THEN
+            RAISE EXCEPTION 'ROLE CHECK FAILED: event_type mismatch on terminal transition was not blocked!';
+        END IF;
+
+        -- Unsafe / non-sanitized error_code via fail_audit_maintenance_run must fail (23514)
+        v_lc_rejected := FALSE;
+        BEGIN
+            PERFORM 1 FROM public.fail_audit_maintenance_run(
+                v_lc_run_fail, 'postgres://secret@host/db', 0, 0, 0, 0, 0, NULL, '{}'::jsonb
+            );
+        EXCEPTION WHEN check_violation THEN
+            v_lc_rejected := TRUE;
+        END;
+        IF NOT v_lc_rejected THEN
+            RAISE EXCEPTION 'ROLE CHECK FAILED: fail_audit_maintenance_run accepted raw URL as error_code!';
+        END IF;
+
+        -- Direct EXECUTE of trigger function must be denied (42501)
+        v_lc_rejected := FALSE;
+        BEGIN
+            PERFORM public.trg_validate_audit_maintenance_run_transition();
+        EXCEPTION WHEN insufficient_privilege THEN
+            v_lc_rejected := TRUE;
+        END;
+        IF NOT v_lc_rejected THEN
+            RAISE EXCEPTION 'ROLE CHECK FAILED: audit_maintenance_login was able to directly EXECUTE trigger function!';
+        END IF;
+    END;
+
     -- 4. Mandatory AMW-11 Negative Tests: Direct audit_logs INSERT & SELECT denied (42501)
     v_denied := FALSE;
     BEGIN

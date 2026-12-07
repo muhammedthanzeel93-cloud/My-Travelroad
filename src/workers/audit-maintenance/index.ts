@@ -47,6 +47,31 @@ export {
   type AuditWorkerShutdownComponentError,
   type AuditWorkerShutdownResult,
   type AuditWorkerStartOptions,
+  type RecordLedgerOperationOptions,
 } from "./worker.lifecycle";
+
+export {
+  AUDIT_MAINTENANCE_RUN_EVENT_TYPES,
+  AUDIT_MAINTENANCE_RUN_STATES,
+  AuditWorkerLedgerTransitionError,
+  AuditWorkerLedgerValidationError,
+  LEDGER_ONLY_PERMITTED_EVENT_TYPES,
+  assertPermittedLedgerOnlyEventType,
+  classifyAuditWorkerErrorCode,
+  executeLedgerRecordedOperation,
+  startTrackedAuditMaintenanceRun,
+  validateAuditMaintenanceEventType,
+  validateAuditMaintenanceMetadata,
+  type AuditMaintenanceMetadata,
+  type AuditMaintenanceRunEventType,
+  type AuditMaintenanceRunHandle,
+  type AuditMaintenanceRunLifecycleState,
+  type AuditMaintenanceRunMetrics,
+  type AuditMaintenanceRunRecord,
+  type ExecuteLedgerOperationOutcome,
+  type ExecuteLedgerOperationParams,
+  type LedgerOnlyPermittedEventType,
+  type StartAuditRunInput,
+} from "./run-ledger";
 
 export { runAuditMaintenanceWorkerCli } from "./worker.entry";

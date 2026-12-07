@@ -383,24 +383,26 @@ model AuditLogTelemetry {
 }
 
 model AuditMaintenanceRun {
-  id                  String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  eventType           String   @map("event_type") @db.VarChar(64)
-  executionStatus     String   @map("execution_status") @db.VarChar(32)
-  workerInstanceId    String   @map("worker_instance_id") @db.VarChar(128)
-  startedAt           DateTime @map("started_at") @db.Timestamptz(6)
-  completedAt         DateTime @default(now()) @map("completed_at") @db.Timestamptz(6)
-  batchesProcessed    Int      @default(0) @map("batches_processed")
-  rowsScanned         Int      @default(0) @map("rows_scanned")
-  rowsAnonymized      Int      @default(0) @map("rows_anonymized")
-  rowsPurged          Int      @default(0) @map("rows_purged")
-  poisonRowsSkipped   Int      @default(0) @map("poison_rows_skipped")
-  watermarkAuditLogId String?  @map("watermark_audit_log_id") @db.Uuid
-  errorCode           String?  @map("error_code") @db.VarChar(64)
-  operationalMetadata Json     @default("{}") @map("operational_metadata") @db.JsonB
-  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  runId               String    @default(dbgenerated("gen_random_uuid()")) @map("run_id") @db.Uuid
+  eventType           String    @map("event_type") @db.VarChar(64)
+  executionStatus     String    @map("execution_status") @db.VarChar(32)
+  workerInstanceId    String    @map("worker_instance_id") @db.VarChar(128)
+  startedAt           DateTime  @map("started_at") @db.Timestamptz(6)
+  completedAt         DateTime? @map("completed_at") @db.Timestamptz(6)
+  batchesProcessed    Int       @default(0) @map("batches_processed")
+  rowsScanned         Int       @default(0) @map("rows_scanned")
+  rowsAnonymized      Int       @default(0) @map("rows_anonymized")
+  rowsPurged          Int       @default(0) @map("rows_purged")
+  poisonRowsSkipped   Int       @default(0) @map("poison_rows_skipped")
+  watermarkAuditLogId String?   @map("watermark_audit_log_id") @db.Uuid
+  errorCode           String?   @map("error_code") @db.VarChar(64)
+  operationalMetadata Json      @default("{}") @map("operational_metadata") @db.JsonB
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
 
   @@index([completedAt(sort: Desc)], name: "idx_audit_maint_runs_completed_at")
   @@index([eventType, executionStatus], name: "idx_audit_maint_runs_event_status")
+  @@index([runId, createdAt, id], name: "idx_audit_maint_runs_run_lifecycle")
   @@map("audit_maintenance_runs")
 }
 

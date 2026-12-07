@@ -243,7 +243,7 @@ jobs:
           npx tsc --noEmit --incremental false
           npm run lint
           npm run test:db
-          npx vitest run tests/server/sql-verification-runner.unit.test.ts tests/server/migration-owner-deploy-verifier.unit.test.ts tests/server/db/multi-role-test-harness.unit.test.ts tests/server/db/production-client-wiring.unit.test.ts tests/server/db/postgres-pool-policy.unit.test.ts tests/server/db/audit-worker-config.unit.test.ts tests/server/workers/audit-maintenance-worker.unit.test.ts tests/server/destinations/destination-audit-safety.unit.test.ts tests/server/app.test.ts tests/server/db-lifecycle.test.ts tests/server/env.test.ts tests/server/health.test.ts tests/server/logging.test.ts tests/server/server-lifecycle.unit.test.ts
+          npx vitest run tests/server/sql-verification-runner.unit.test.ts tests/server/migration-owner-deploy-verifier.unit.test.ts tests/server/db/multi-role-test-harness.unit.test.ts tests/server/db/production-client-wiring.unit.test.ts tests/server/db/postgres-pool-policy.unit.test.ts tests/server/db/audit-worker-config.unit.test.ts tests/server/workers/audit-maintenance-worker.unit.test.ts tests/server/workers/audit-maintenance-run-ledger.unit.test.ts tests/server/destinations/destination-audit-safety.unit.test.ts tests/server/app.test.ts tests/server/db-lifecycle.test.ts tests/server/env.test.ts tests/server/health.test.ts tests/server/logging.test.ts tests/server/server-lifecycle.unit.test.ts
 
       - name: Verify PostgreSQL 16, PostGIS availability, and isolated database
         run: |
