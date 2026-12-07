@@ -369,24 +369,27 @@ BEGIN
             RAISE EXCEPTION 'ROLE CHECK FAILED: event_type mismatch on terminal transition was not blocked!';
         END IF;
 
-        -- Unsafe / non-sanitized error_code via fail_audit_maintenance_run must fail (23514)
+        -- Unsafe / non-sanitized error_code via fail_audit_maintenance_run must fail (22023)
         v_lc_rejected := FALSE;
         BEGIN
             PERFORM 1 FROM public.fail_audit_maintenance_run(
                 v_lc_run_fail, 'postgres://secret@host/db', 0, 0, 0, 0, 0, NULL, '{}'::jsonb
             );
-        EXCEPTION WHEN check_violation THEN
+        EXCEPTION WHEN invalid_parameter_value OR check_violation THEN
             v_lc_rejected := TRUE;
         END;
         IF NOT v_lc_rejected THEN
             RAISE EXCEPTION 'ROLE CHECK FAILED: fail_audit_maintenance_run accepted raw URL as error_code!';
         END IF;
 
-        -- Direct EXECUTE of trigger function must be denied (42501)
+        -- Direct EXECUTE of trigger function must be denied (42501 / catalog check)
+        IF has_function_privilege(current_user, 'public.trg_validate_audit_maintenance_run_transition()', 'EXECUTE') THEN
+            RAISE EXCEPTION 'ROLE CHECK FAILED: audit_maintenance_login unexpectedly holds EXECUTE on trigger function!';
+        END IF;
         v_lc_rejected := FALSE;
         BEGIN
-            PERFORM public.trg_validate_audit_maintenance_run_transition();
-        EXCEPTION WHEN insufficient_privilege THEN
+            EXECUTE 'SELECT public.trg_validate_audit_maintenance_run_transition()';
+        EXCEPTION WHEN insufficient_privilege OR feature_not_supported THEN
             v_lc_rejected := TRUE;
         END;
         IF NOT v_lc_rejected THEN
